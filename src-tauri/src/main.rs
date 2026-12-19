@@ -9,6 +9,7 @@ mod latex;
 mod library;
 mod markdown;
 mod protocol;
+mod docx;
 mod sheets;
 mod synctex;
 mod theme;
@@ -30,6 +31,7 @@ fn main() {
             let roots = st.roots();
             app.manage(st);
             app.manage(protocol::PreviewStore::default());
+            app.manage(protocol::DocMediaStore::default());
             app.manage(std::sync::Arc::new(sheets::SheetCache::default()));
             app.manage(std::sync::Arc::new(latex::LatexJobs::default()));
             for root in roots {
@@ -72,6 +74,7 @@ fn main() {
         commands::markdown_css,
         commands::set_preview,
         commands::drop_preview,
+        commands::render_docx,
         commands::highlight_code,
         commands::sheet_info,
         commands::read_sheet_window,
@@ -130,6 +133,7 @@ fn main() {
         commands::markdown_css,
         commands::set_preview,
         commands::drop_preview,
+        commands::render_docx,
         commands::highlight_code,
         commands::sheet_info,
         commands::read_sheet_window,

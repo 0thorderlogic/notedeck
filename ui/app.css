@@ -970,11 +970,36 @@ mark.nd-find-hit.nd-find-active,
 /* ---------------------------------------------------------- docx */
 .doc-wrap, .sheet-wrap, .slides-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .docx-scroll { flex: 1; overflow: auto; background: var(--bg-sunken); user-select: text; }
-.docx-scroll .docx-wrapper { background: transparent !important; padding: 28px !important; }
-.docx-scroll .docx-wrapper > section.docx {
-  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.18) !important;
-  margin-bottom: 24px !important;
+/* Pages rendered by docx.rs: Word documents assume paper, so pages stay white in dark mode. */
+.docx-doc { padding: 28px; }
+.docx-page {
+  box-sizing: border-box;
+  max-width: 100%;
+  margin: 0 auto 24px;
+  background: #fff;
+  color: #000;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.18);
+  font-family: Carlito, Calibri, "Liberation Sans", Arial, sans-serif;
+  line-height: 1.15;
+  overflow-wrap: break-word;
 }
+.docx-page p, .docx-page h1, .docx-page h2, .docx-page h3, .docx-page h4, .docx-page h5, .docx-page h6 {
+  margin: 0; font-size: inherit; font-weight: inherit; line-height: inherit;
+}
+.docx-page .docx-p { display: block; }
+.docx-page .docx-header { margin-bottom: 1.5em; color: #444; }
+.docx-page .docx-footer { margin-top: 1.5em; color: #444; }
+.docx-page .docx-marker { display: inline-block; min-width: 1.6em; margin-left: -1.6em; }
+.docx-page .docx-tab { display: inline-block; width: 3em; }
+.docx-page .docx-img { max-width: 100%; height: auto; vertical-align: bottom; }
+.docx-page .docx-noimg { color: #777; font-style: italic; }
+.docx-page .docx-textbox { display: inline-block; vertical-align: top; max-width: 100%; border: 1px solid #ccc; padding: 4px 8px; }
+.docx-page .docx-math { font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", serif; font-style: italic; }
+.docx-page a { color: #0563c1; }
+.docx-page .docx-table { border-collapse: collapse; margin: 4px 0; max-width: 100%; }
+.docx-page .docx-table td { border: 1px solid #bfbfbf; padding: 2px 6px; vertical-align: top; }
+.docx-page .docx-notes { margin-top: 2em; border-top: 1px solid #bfbfbf; padding-top: .5em; font-size: .85em; }
+.docx-page .docx-notes ol { margin: 0; padding-left: 1.6em; }
 
 /* ---------------------------------------------------------- sheets */
 .sheet-scroll { flex: 1; overflow: auto; background: var(--bg); user-select: text; }

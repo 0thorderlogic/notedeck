@@ -9,6 +9,8 @@
 //! - `/__nd/frame-bridge.js` serves the preview bridge script.
 //! - `/__nd/vendor/katex/{katex.min.js,katex.inline.css}` serve KaTeX for Markdown math.
 //! - `/__preview/<token>` serves HTML the UI staged with `set_preview`.
+//! - `/__docx/<token>/<zip entry>` serves an image of a Word document rendered by `render_docx`;
+//!   only entries that document's HTML references are served ([`DocMediaStore`]).
 //!
 //! HTML responses carry their own CSP ([`NOTE_CSP`]). Notes are shown in
 //! sandboxed frames loaded from this scheme rather than `srcdoc`, because a
@@ -16,14 +18,15 @@
 //! scripts and `notefile:` stylesheets.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use percent_encoding::percent_decode_str;
 use tauri::http::{header, Request, Response, StatusCode};
 use tauri::{AppHandle, Manager};
 
-use crate::markdown;
+use crate::{docx, markdown};
 use crate::state::AppState;
 
 const ALLOWED_ORIGINS: &[&str] = &[
@@ -97,6 +100,57 @@ impl PreviewStore {
     }
 }
 
+/// Base URL of this protocol as the webview sees it (`ui/util.js` picks the same one).
+pub const NOTEFILE_BASE: &str = if cfg!(windows) { "http://notefile.localhost/" } else { "notefile://localhost/" };
+
+/// Most rendered Word documents whose images stay servable.
+const MAX_DOC_MEDIA: usize = 24;
+
+/// Images of rendered Word documents: token -> (.docx path, zip entries its HTML uses).
+/// Images are read from the .docx on request instead of being held in memory.
+#[derive(Default)]
+pub struct DocMediaStore {
+    inner: Mutex<(HashMap<String, (PathBuf, HashSet<String>)>, VecDeque<String>)>,
+}
+
+impl DocMediaStore {
+    pub fn set(&self, token: String, path: PathBuf, entries: HashSet<String>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0.insert(token.clone(), (path, entries)).is_none() {
+            g.1.push_back(token);
+        }
+        while g.1.len() > MAX_DOC_MEDIA {
+            if let Some(old) = g.1.pop_front() {
+                g.0.remove(&old);
+            }
+        }
+    }
+
+    /// The .docx holding `entry`, if `token` is live and its document uses that entry.
+    pub fn lookup(&self, token: &str, entry: &str) -> Option<PathBuf> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.0.get(token).filter(|(_, set)| set.contains(entry)).map(|(p, _)| p.clone())
+    }
+
+    pub fn remove(&self, token: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0.remove(token).is_some() {
+            g.1.retain(|t| t != token);
+        }
+    }
+}
+
+fn serve_doc_media(app: &AppHandle, rest: &str, origin: Option<&'static str>) -> Response<Cow<'static, [u8]>> {
+    let Some((token, entry)) = rest.split_once('/') else { return not_found("no such image", origin) };
+    let path = app.try_state::<DocMediaStore>().and_then(|st| st.lookup(token, entry));
+    let Some(bytes) = path.and_then(|p| docx::read_media(&p, entry)) else {
+        return not_found("no such image", origin);
+    };
+    let mime = mime_guess::from_path(entry).first_or_octet_stream();
+    // SVG is served as an image only (no CSP needed: <img> never runs its scripts).
+    respond(StatusCode::OK, mime.essence_str(), bytes, origin)
+}
+
 fn allowed_origin(req: &Request<Vec<u8>>) -> Option<&'static str> {
     let origin = req.headers().get(header::ORIGIN)?.to_str().ok()?;
     ALLOWED_ORIGINS.iter().copied().find(|&o| o == origin)
@@ -149,6 +203,9 @@ pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Cow<'static, 
             Some(a) => respond(StatusCode::OK, &a.mime_type, a.bytes.to_vec(), origin),
             None => not_found("no such file", origin),
         };
+    }
+    if let Some(rest) = trimmed.strip_prefix("__docx/") {
+        return serve_doc_media(app, rest, origin);
     }
     if let Some(token) = trimmed.strip_prefix("__preview/") {
         let html = app.try_state::<PreviewStore>().and_then(|st| st.get(token));
@@ -222,6 +279,23 @@ mod tests {
         assert_eq!(st.get("nd-5").as_deref(), Some("new"));
         st.remove("nd-5");
         assert!(st.get("nd-5").is_none());
+    }
+
+    #[test]
+    fn doc_media_store_serves_only_listed_entries() {
+        let st = DocMediaStore::default();
+        let entries: HashSet<String> = ["word/media/a.png".to_string()].into();
+        st.set("docx-1".into(), PathBuf::from("/x/a.docx"), entries.clone());
+        assert_eq!(st.lookup("docx-1", "word/media/a.png"), Some(PathBuf::from("/x/a.docx")));
+        assert!(st.lookup("docx-1", "word/document.xml").is_none());
+        assert!(st.lookup("docx-2", "word/media/a.png").is_none());
+        st.remove("docx-1");
+        assert!(st.lookup("docx-1", "word/media/a.png").is_none());
+        for i in 0..MAX_DOC_MEDIA + 2 {
+            st.set(format!("t{i}"), PathBuf::from("/x"), entries.clone());
+        }
+        assert!(st.lookup("t0", "word/media/a.png").is_none());
+        assert!(st.lookup(&format!("t{}", MAX_DOC_MEDIA + 1), "word/media/a.png").is_some());
     }
 
     fn req_with_origin(origin: Option<&str>) -> Request<Vec<u8>> {

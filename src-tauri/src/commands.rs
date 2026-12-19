@@ -12,7 +12,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::library::{self, check_name, move_path, unique_path, Node};
 use crate::state::{to_rel, AppState, Config, Root, TabRef};
-use crate::{convert, db, indexer, latex, markdown, protocol, sheets, synctex, theme, watcher};
+use crate::{convert, db, docx, indexer, latex, markdown, protocol, sheets, synctex, theme, watcher};
 
 type R<T> = Result<T, String>;
 
@@ -480,8 +480,27 @@ pub fn set_preview(store: State<protocol::PreviewStore>, token: String, html: St
 }
 
 #[tauri::command]
-pub fn drop_preview(store: State<protocol::PreviewStore>, token: String) {
+pub fn drop_preview(store: State<protocol::PreviewStore>, media: State<protocol::DocMediaStore>, token: String) {
     store.remove(&token);
+    media.remove(&token);
+}
+
+/// Render a Word document to HTML in Rust. Its images are served under the returned token
+/// (see `protocol::DocMediaStore`) until `drop_preview(token)`.
+#[tauri::command]
+pub async fn render_docx(
+    state: State<'_, AppState>,
+    media: State<'_, protocol::DocMediaStore>,
+    root: u32,
+    path: String,
+) -> R<docx::DocxPreview> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let abs = state.resolve(root, &path)?;
+    let token = format!("docx-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let (abs2, token2) = (abs.clone(), token.clone());
+    let rendered = blocking(move || docx::render(&abs2, &token2, protocol::NOTEFILE_BASE)).await?;
+    media.set(token, abs, rendered.media);
+    Ok(rendered.preview)
 }
 
 #[tauri::command]

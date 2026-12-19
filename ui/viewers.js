@@ -1007,53 +1007,50 @@ export async function pdfView(ctx, data, note = "", { mount = ctx.el, compact = 
   };
 }
 
-// ------------------------------------------------------------------ DOCX (lazy-loaded docx-preview + jszip)
-
-let docxLoadPromise = null;
-function loadScript(src) {
-  return new Promise((resolve, reject) => {
-    const s = document.createElement("script");
-    s.src = src;
-    s.async = false;
-    s.onload = () => resolve();
-    s.onerror = () => reject(new Error(`Failed to load ${src}`));
-    document.head.appendChild(s);
-  });
-}
-
-function loadDocxLibs() {
-  if (window.JSZip && window.docx) return Promise.resolve();
-  if (!docxLoadPromise) {
-    docxLoadPromise = loadScript("vendor/jszip.min.js")
-      .then(() => loadScript("vendor/docx-preview.min.js"))
-      .catch((err) => {
-        docxLoadPromise = null;
-        throw err;
-      });
-  }
-  return docxLoadPromise;
-}
+// ------------------------------------------------------------------ DOCX (rendered in Rust: docx.rs)
+//
+// render_docx returns escaped HTML (no scripts, whitelisted inline styles), so it goes straight
+// into the viewer. Images are served by the notefile protocol under doc.token until drop_preview.
 
 async function docxView(ctx) {
   let currentPath = ctx.path;
   const wrap = h(`<div class="doc-wrap">
     <div class="sub-toolbar"><span class="note-badge">Preview</span><span class="muted">Word documents are read-only here — use “Open externally” to edit.</span></div>
-    <div class="docx-scroll"><div class="docx-host"><div class="empty-state"><div class="spinner"></div><p>Loading document viewer…</p></div></div></div>
+    <div class="docx-scroll"><div class="docx-host"><div class="empty-state"><div class="spinner"></div><p>Loading document…</p></div></div></div>
   </div>`);
   ctx.el.appendChild(wrap);
   const host = wrap.querySelector(".docx-host");
-  const [, data] = await Promise.all([loadDocxLibs(), readBytes(ctx)]);
-  host.replaceChildren();
-  await window.docx.renderAsync(data, host, null, {
-    className: "docx", inWrapper: true, breakPages: true, ignoreLastRenderedPageBreak: true,
-    experimental: true, renderHeaders: true, renderFooters: true, renderFootnotes: true, useBase64URL: true,
+  const doc = await invoke("render_docx", { root: ctx.root, path: currentPath });
+  host.innerHTML = doc.html;
+  ctx.onStats?.(doc.stats);
+  ctx.onOutlineChange?.(doc.outline);
+
+  // Links must never navigate the app window: external ones open in the browser.
+  host.addEventListener("click", (e) => {
+    const a = e.target.closest("a[href]");
+    if (!a) return;
+    e.preventDefault();
+    const href = a.getAttribute("href") || "";
+    if (href.startsWith("#")) {
+      host.querySelector(`[id="${CSS.escape(href.slice(1))}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    } else if (/^(https?:|mailto:)/i.test(href)) {
+      invoke("plugin:opener|open_url", { url: href }).catch((err) => toast(String(err), "error"));
+    }
   });
+
   const finder = createDomFinder(() => host, ctx.onFindCount);
   return {
     canEdit: false,
     setPath(newPath) { currentPath = newPath; },
     find: (q, opts) => finder.find(q, opts),
     clearFind: () => finder.clear(),
+    getWordStats: () => doc.stats,
+    getOutline: () => doc.outline,
+    jumpToHeading(idxOrSlug) {
+      const hit = typeof idxOrSlug === "number" ? doc.outline[idxOrSlug] : doc.outline.find((x) => x.slug === idxOrSlug);
+      if (hit) host.querySelector(`[id="${CSS.escape(hit.slug)}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    },
+    destroy() { invoke("drop_preview", { token: doc.token }).catch(() => {}); },
   };
 }
 

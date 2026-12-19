@@ -789,12 +789,13 @@ async function renderFile() {
   c.hasNote = !!meta.has_note;
   const editable = EDITABLE.has(c.kind);
   const isMd = c.kind === "markdown";
+  const hasOutline = isMd || c.kind === "docx";
 
   const actions = h(`<div class="tb-actions">
     <div class="tags-edit">${meta.tags.map((t) => `<span class="tag chip">#${esc(t)}<button data-rm="${esc(t)}" title="Remove tag">${icon("x")}</button></span>`).join("")}
       <input class="tag-input" list="tag-options" placeholder="Add tag" spellcheck="false"></div>
     <button class="icon-btn ${meta.favorite ? "fav-on" : ""}" id="tb-fav" title="Favorite">${icon("star")}</button>
-    ${isMd ? `<button class="icon-btn ${S.outlineOpen ? "active" : ""}" id="tb-outline" title="Table of contents">${icon("outline")}</button>` : ""}
+    ${hasOutline ? `<button class="icon-btn ${S.outlineOpen ? "active" : ""}" id="tb-outline" title="Table of contents">${icon("outline")}</button>` : ""}
     <button class="tb-note-btn ${S.notesOpen ? "active" : ""} ${c.hasNote ? "has-note" : ""}" id="tb-notes" title="Companion note (Alt+N)">
       ${icon("note")}<span>Notes</span><span class="note-dot"></span>
     </button>
@@ -826,7 +827,7 @@ async function renderFile() {
     $("#tb-fav")?.classList.toggle("fav-on", on);
     loadOverview();
   };
-  if (isMd) $("#tb-outline", actions).onclick = toggleOutline;
+  if (hasOutline) $("#tb-outline", actions).onclick = toggleOutline;
   $("#tb-notes", actions).onclick = toggleNotes;
   if (editable) {
     $("#tb-view", actions).onclick = () => setEdit(false);
