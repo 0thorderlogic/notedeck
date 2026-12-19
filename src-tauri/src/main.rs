@@ -30,6 +30,7 @@ fn main() {
             let roots = st.roots();
             app.manage(st);
             app.manage(protocol::PreviewStore::default());
+            app.manage(std::sync::Arc::new(sheets::SheetCache::default()));
             app.manage(std::sync::Arc::new(latex::LatexJobs::default()));
             for root in roots {
                 if root.path.is_dir() {
@@ -72,7 +73,9 @@ fn main() {
         commands::set_preview,
         commands::drop_preview,
         commands::highlight_code,
-        commands::read_sheet,
+        commands::sheet_info,
+        commands::read_sheet_window,
+        commands::search_sheet,
         commands::write_sheet,
         commands::convert_to_pdf,
         commands::has_libreoffice,
@@ -128,7 +131,9 @@ fn main() {
         commands::set_preview,
         commands::drop_preview,
         commands::highlight_code,
-        commands::read_sheet,
+        commands::sheet_info,
+        commands::read_sheet_window,
+        commands::search_sheet,
         commands::write_sheet,
         commands::convert_to_pdf,
         commands::has_libreoffice,

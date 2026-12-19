@@ -3,13 +3,22 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use calamine::{open_workbook_auto, Data, ExcelDateTime, Reader};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_ROWS: usize = 2000;
-pub const MAX_COLS: usize = 200;
+/// Excel's own limits: nothing beyond them is read.
+pub const MAX_ROWS: usize = 1_048_576;
+pub const MAX_COLS: usize = 16_384;
+/// Non-empty cells kept in memory per workbook; past this the book is marked truncated.
+pub const MAX_CELLS: usize = 1_000_000;
+/// Largest window one `read_sheet_window` call returns.
+pub const MAX_WINDOW_ROWS: usize = 1000;
+pub const MAX_WINDOW_COLS: usize = 500;
+/// Most hits one `search_sheet` call returns.
+pub const MAX_SEARCH_HITS: usize = 50_000;
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct SheetCell {
@@ -25,20 +34,140 @@ pub struct SheetCell {
     pub kind: &'static str,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
-pub struct SheetData {
+impl SheetCell {
+    /// The text the grid shows: the value, or `=formula` when there is no cached value.
+    fn shown(&self) -> std::borrow::Cow<'_, str> {
+        match &self.formula {
+            Some(f) if self.value.is_empty() => format!("={f}").into(),
+            _ => self.value.as_str().into(),
+        }
+    }
+}
+
+/// One parsed sheet: non-empty cells by row, each row sorted by column.
+#[derive(Clone, Debug, Default)]
+pub struct Sheet {
     pub name: String,
     pub rows: usize,
     pub cols: usize,
-    pub cells: Vec<SheetCell>,
+    pub cells: BTreeMap<usize, Vec<SheetCell>>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
-pub struct SheetBook {
+impl Sheet {
+    fn from_cells(name: String, rows: usize, cols: usize, cells: impl IntoIterator<Item = SheetCell>) -> Self {
+        let mut by_row: BTreeMap<usize, Vec<SheetCell>> = BTreeMap::new();
+        for cell in cells {
+            by_row.entry(cell.r).or_default().push(cell);
+        }
+        for row in by_row.values_mut() {
+            row.sort_by_key(|c| c.c);
+        }
+        Sheet { name, rows, cols, cells: by_row }
+    }
+
+    /// Non-empty cells in `rows × cols`, row-major.
+    pub fn window(&self, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) -> Vec<SheetCell> {
+        let mut out = Vec::new();
+        for row in self.cells.range(rows).map(|(_, v)| v) {
+            let start = row.partition_point(|c| c.c < cols.start);
+            out.extend(row[start..].iter().take_while(|c| c.c < cols.end).cloned());
+        }
+        out
+    }
+
+    /// `(row, col)` of cells whose shown text contains `query` (case-insensitive), row-major.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<[usize; 2]> {
+        let q = query.to_lowercase();
+        if q.is_empty() {
+            return vec![];
+        }
+        self.cells
+            .values()
+            .flatten()
+            .filter(|c| c.shown().to_lowercase().contains(&q))
+            .map(|c| [c.r, c.c])
+            .take(limit)
+            .collect()
+    }
+}
+
+/// A whole parsed workbook, kept in `SheetCache` while it is being viewed.
+#[derive(Clone, Debug)]
+pub struct Book {
     pub writable: bool,
     pub format: String,
     pub truncated: bool,
-    pub sheets: Vec<SheetData>,
+    pub sheets: Vec<Sheet>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct SheetInfo {
+    pub name: String,
+    pub total_rows: usize,
+    pub total_cols: usize,
+}
+
+/// What the viewer needs before it asks for any cells.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct BookInfo {
+    pub writable: bool,
+    pub format: String,
+    pub truncated: bool,
+    pub sheets: Vec<SheetInfo>,
+}
+
+impl Book {
+    pub fn info(&self) -> BookInfo {
+        BookInfo {
+            writable: self.writable,
+            format: self.format.clone(),
+            truncated: self.truncated,
+            sheets: self
+                .sheets
+                .iter()
+                .map(|s| SheetInfo { name: s.name.clone(), total_rows: s.rows, total_cols: s.cols })
+                .collect(),
+        }
+    }
+
+    pub fn sheet(&self, index: usize) -> Result<&Sheet, String> {
+        self.sheets.get(index).ok_or_else(|| format!("No sheet number {}", index + 1))
+    }
+}
+
+/// Parsed workbooks, so scrolling and find don't re-read the file. A cached book is used only
+/// while the file's mtime and size are unchanged; `invalidate` drops it after a save.
+#[derive(Default)]
+pub struct SheetCache {
+    books: Mutex<Vec<(PathBuf, (i64, i64), Arc<Book>)>>,
+}
+
+const CACHED_BOOKS: usize = 3;
+
+impl SheetCache {
+    pub fn get(&self, path: &Path) -> Result<Arc<Book>, String> {
+        let stamp = crate::library::stamp(path).ok_or("Cannot read file")?;
+        {
+            let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = books.iter().position(|(p, s, _)| p == path && *s == stamp) {
+                let entry = books.remove(i);
+                let book = entry.2.clone();
+                books.insert(0, entry);
+                return Ok(book);
+            }
+        }
+        // Parse outside the lock: big workbooks take a while.
+        let book = Arc::new(load_book(path)?);
+        let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
+        books.retain(|(p, _, _)| p != path);
+        books.insert(0, (path.to_path_buf(), stamp, book.clone()));
+        books.truncate(CACHED_BOOKS);
+        Ok(book)
+    }
+
+    pub fn invalidate(&self, path: &Path) {
+        self.books.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
+    }
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -57,7 +186,7 @@ fn ext_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-pub fn read_sheet(path: &Path) -> Result<SheetBook, String> {
+pub fn load_book(path: &Path) -> Result<Book, String> {
     let ext = ext_of(path);
     match ext.as_str() {
         "csv" => read_delimited(path, ',', "csv"),
@@ -123,11 +252,12 @@ fn format_data(cell: &Data) -> (String, &'static str) {
     }
 }
 
-fn read_workbook(path: &Path, format: &str, writable: bool) -> Result<SheetBook, String> {
+fn read_workbook(path: &Path, format: &str, writable: bool) -> Result<Book, String> {
     let mut wb = open_workbook_auto(path).map_err(|e| format!("Cannot open spreadsheet: {e}"))?;
     let names = wb.sheet_names();
     let mut sheets = Vec::with_capacity(names.len());
     let mut truncated = false;
+    let mut budget = MAX_CELLS;
 
     for name in names {
         let range = wb.worksheet_range(&name).ok();
@@ -174,6 +304,10 @@ fn read_workbook(path: &Path, format: &str, writable: bool) -> Result<SheetBook,
                 if kind == "empty" {
                     continue;
                 }
+                if map.len() >= budget {
+                    truncated = true;
+                    break;
+                }
                 map.insert(
                     (r, c),
                     SheetCell {
@@ -198,6 +332,10 @@ fn read_workbook(path: &Path, format: &str, writable: bool) -> Result<SheetBook,
                 if r >= max_r || c >= max_c || f.is_empty() {
                     continue;
                 }
+                if map.len() >= budget && !map.contains_key(&(r, c)) {
+                    truncated = true;
+                    continue;
+                }
                 let entry = map.entry((r, c)).or_insert(SheetCell {
                     r,
                     c,
@@ -209,15 +347,11 @@ fn read_workbook(path: &Path, format: &str, writable: bool) -> Result<SheetBook,
             }
         }
 
-        sheets.push(SheetData {
-            name,
-            rows: max_r,
-            cols: max_c,
-            cells: map.into_values().collect(),
-        });
+        budget -= map.len();
+        sheets.push(Sheet::from_cells(name, max_r, max_c, map.into_values()));
     }
 
-    Ok(SheetBook {
+    Ok(Book {
         writable,
         format: format.to_string(),
         truncated,
@@ -351,7 +485,7 @@ fn format_delimited(rows: &[Vec<String>], delim: char) -> String {
     out
 }
 
-fn read_delimited(path: &Path, delim: char, format: &str) -> Result<SheetBook, String> {
+fn read_delimited(path: &Path, delim: char, format: &str) -> Result<Book, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("Cannot read file: {e}"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let parsed = parse_delimited(text, delim);
@@ -364,10 +498,14 @@ fn read_delimited(path: &Path, delim: char, format: &str) -> Result<SheetBook, S
     let rows = total_rows.min(MAX_ROWS);
     let cols = total_cols.min(MAX_COLS);
     let mut cells = Vec::new();
-    for (r, row) in parsed.into_iter().take(MAX_ROWS).enumerate() {
+    'rows: for (r, row) in parsed.into_iter().take(MAX_ROWS).enumerate() {
         for (c, val) in row.into_iter().take(MAX_COLS).enumerate() {
             if val.is_empty() {
                 continue;
+            }
+            if cells.len() >= MAX_CELLS {
+                truncated = true;
+                break 'rows;
             }
             let kind = if parse_strict_number(&val).is_some() {
                 "number"
@@ -389,16 +527,11 @@ fn read_delimited(path: &Path, delim: char, format: &str) -> Result<SheetBook, S
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Sheet1".to_string());
-    Ok(SheetBook {
+    Ok(Book {
         writable: true,
         format: format.to_string(),
         truncated,
-        sheets: vec![SheetData {
-            name,
-            rows,
-            cols,
-            cells,
-        }],
+        sheets: vec![Sheet::from_cells(name, rows, cols, cells)],
     })
 }
 
@@ -442,13 +575,13 @@ mod tests {
         let p = temp_path("roundtrip.csv");
         fs::write(&p, "Name,Note,Score\n\"Alice, B.\",\"He said \"\"hi\"\"\",42\n").unwrap();
 
-        let book = read_sheet(&p).unwrap();
+        let book = load_book(&p).unwrap();
         assert!(book.writable);
         assert_eq!(book.format, "csv");
         let s = &book.sheets[0];
-        assert_eq!(s.cells.iter().find(|c| c.r == 1 && c.c == 0).unwrap().value, "Alice, B.");
-        assert_eq!(s.cells.iter().find(|c| c.r == 1 && c.c == 1).unwrap().value, "He said \"hi\"");
-        assert_eq!(s.cells.iter().find(|c| c.r == 1 && c.c == 2).unwrap().kind, "number");
+        assert_eq!(s.cells.values().flatten().find(|c| c.r == 1 && c.c == 0).unwrap().value, "Alice, B.");
+        assert_eq!(s.cells.values().flatten().find(|c| c.r == 1 && c.c == 1).unwrap().value, "He said \"hi\"");
+        assert_eq!(s.cells.values().flatten().find(|c| c.r == 1 && c.c == 2).unwrap().kind, "number");
 
         write_sheet(
             &p,
@@ -459,10 +592,10 @@ mod tests {
         )
         .unwrap();
 
-        let updated = read_sheet(&p).unwrap();
+        let updated = load_book(&p).unwrap();
         let us = &updated.sheets[0];
-        assert_eq!(us.cells.iter().find(|c| c.r == 1 && c.c == 2).unwrap().value, "99");
-        assert_eq!(us.cells.iter().find(|c| c.r == 2 && c.c == 0).unwrap().value, "Bob");
+        assert_eq!(us.cells.values().flatten().find(|c| c.r == 1 && c.c == 2).unwrap().value, "99");
+        assert_eq!(us.cells.values().flatten().find(|c| c.r == 2 && c.c == 0).unwrap().value, "Bob");
         let _ = fs::remove_file(&p);
     }
 
@@ -480,13 +613,14 @@ mod tests {
         sheet.cell_mut((2, 3)).set_formula("SUM(B2:B2)");
         umya_spreadsheet::writer::xlsx::write(&wb, &p).unwrap();
 
-        let book = read_sheet(&p).unwrap();
+        let book = load_book(&p).unwrap();
         assert!(book.writable);
         assert_eq!(book.sheets[0].name, "Budget");
         assert_eq!(
             book.sheets[0]
                 .cells
-                .iter()
+                .values()
+                .flatten()
                 .find(|c| c.r == 2 && c.c == 1)
                 .unwrap()
                 .formula
@@ -505,14 +639,57 @@ mod tests {
         )
         .unwrap();
 
-        let updated = read_sheet(&p).unwrap();
+        let updated = load_book(&p).unwrap();
         let cells = &updated.sheets[0].cells;
-        assert_eq!(cells.iter().find(|c| c.r == 1 && c.c == 1).unwrap().value, "12.25");
+        assert_eq!(cells.values().flatten().find(|c| c.r == 1 && c.c == 1).unwrap().value, "12.25");
         assert_eq!(
-            cells.iter().find(|c| c.r == 2 && c.c == 1).unwrap().formula.as_deref(),
+            cells.values().flatten().find(|c| c.r == 2 && c.c == 1).unwrap().formula.as_deref(),
             Some("SUM(B2:B2)")
         );
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn window_search_and_cache() {
+        let p = temp_path("window.csv");
+        let mut text = String::new();
+        for r in 0..3000 {
+            text.push_str(&format!("r{r},{}{}\n", if r % 1000 == 7 { "Needle " } else { "" }, r * 2));
+        }
+        fs::write(&p, &text).unwrap();
+        let cache = SheetCache::default();
+        let book = cache.get(&p).unwrap();
+        let info = book.info();
+        assert!(!info.truncated, "3000 rows are no longer cut at 2000");
+        assert_eq!((info.sheets[0].total_rows, info.sheets[0].total_cols), (3000, 2));
+        let sheet = book.sheet(0).unwrap();
+        let w = sheet.window(2500..2502, 1..2);
+        assert_eq!(w.iter().map(|c| (c.r, c.c, c.value.as_str())).collect::<Vec<_>>(), [(2500, 1, "5000"), (2501, 1, "5002")]);
+        assert!(sheet.window(5000..6000, 0..2).is_empty());
+        assert_eq!(sheet.search("needle", 100), [[7, 1], [1007, 1], [2007, 1]]);
+        assert_eq!(sheet.search("NEEDLE", 2).len(), 2);
+        assert!(book.sheet(1).is_err());
+        // Same file, unchanged: the cached book is reused.
+        assert!(Arc::ptr_eq(&book, &cache.get(&p).unwrap()));
+        cache.invalidate(&p);
+        assert!(!Arc::ptr_eq(&book, &cache.get(&p).unwrap()));
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn search_matches_formula_text_when_no_cached_value() {
+        let sheet = Sheet::from_cells(
+            "S".into(),
+            2,
+            2,
+            vec![
+                SheetCell { r: 1, c: 1, value: String::new(), formula: Some("SUM(A1:A2)".into()), kind: "empty" },
+                SheetCell { r: 0, c: 0, value: "total".into(), formula: Some("X()".into()), kind: "string" },
+            ],
+        );
+        assert_eq!(sheet.search("=sum", 10), [[1, 1]]);
+        assert!(sheet.search("x()", 10).is_empty(), "a cell with a value is matched on its value");
+        assert_eq!(sheet.window(0..2, 0..2).iter().map(|c| (c.r, c.c)).collect::<Vec<_>>(), [(0, 0), (1, 1)]);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
 use tauri::ipc::{InvokeBody, Request, Response};
@@ -494,21 +494,76 @@ pub async fn highlight_code(path: String, text: String, theme: String) -> R<Stri
     blocking(move || Ok(markdown::highlight_code(&path, &text, &theme))).await
 }
 
+/// Sheet names and sizes; the cells are fetched with `read_sheet_window`.
 #[tauri::command]
-pub async fn read_sheet(state: State<'_, AppState>, root: u32, path: String) -> R<sheets::SheetBook> {
+pub async fn sheet_info(
+    state: State<'_, AppState>,
+    cache: State<'_, Arc<sheets::SheetCache>>,
+    root: u32,
+    path: String,
+) -> R<sheets::BookInfo> {
     let abs = state.resolve(root, &path)?;
-    blocking(move || sheets::read_sheet(&abs)).await
+    let cache = cache.inner().clone();
+    blocking(move || Ok(cache.get(&abs)?.info())).await
+}
+
+/// Non-empty cells of one rectangle of a sheet (row-major).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn read_sheet_window(
+    state: State<'_, AppState>,
+    cache: State<'_, Arc<sheets::SheetCache>>,
+    root: u32,
+    path: String,
+    sheet_index: usize,
+    row_start: usize,
+    row_count: usize,
+    col_start: usize,
+    col_count: usize,
+) -> R<Vec<sheets::SheetCell>> {
+    let abs = state.resolve(root, &path)?;
+    let cache = cache.inner().clone();
+    blocking(move || {
+        let book = cache.get(&abs)?;
+        let rows = row_start..row_start.saturating_add(row_count.min(sheets::MAX_WINDOW_ROWS));
+        let cols = col_start..col_start.saturating_add(col_count.min(sheets::MAX_WINDOW_COLS));
+        Ok(book.sheet(sheet_index)?.window(rows, cols))
+    })
+    .await
+}
+
+/// `[row, col]` of every cell of a sheet whose shown text contains `query` (case-insensitive).
+#[tauri::command]
+pub async fn search_sheet(
+    state: State<'_, AppState>,
+    cache: State<'_, Arc<sheets::SheetCache>>,
+    root: u32,
+    path: String,
+    sheet_index: usize,
+    query: String,
+) -> R<Vec<[usize; 2]>> {
+    let abs = state.resolve(root, &path)?;
+    let cache = cache.inner().clone();
+    blocking(move || Ok(cache.get(&abs)?.sheet(sheet_index)?.search(&query, sheets::MAX_SEARCH_HITS))).await
 }
 
 #[tauri::command]
 pub async fn write_sheet(
     state: State<'_, AppState>,
+    cache: State<'_, Arc<sheets::SheetCache>>,
     root: u32,
     path: String,
     edits: Vec<sheets::SheetEdit>,
 ) -> R<()> {
     let abs = state.resolve(root, &path)?;
-    blocking(move || sheets::write_sheet(&abs, &edits)).await
+    let cache = cache.inner().clone();
+    blocking(move || {
+        let res = sheets::write_sheet(&abs, &edits);
+        // Drop the parsed copy even on failure: the file may be half written.
+        cache.invalidate(&abs);
+        res
+    })
+    .await
 }
 
 #[tauri::command]

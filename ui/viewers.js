@@ -1057,9 +1057,15 @@ async function docxView(ctx) {
   };
 }
 
-// ------------------------------------------------------------------ Spreadsheets (Pure Rust via read_sheet / write_sheet)
+// ------------------------------------------------------------------ Spreadsheets (Rust: sheet_info / read_sheet_window / search_sheet / write_sheet)
+//
+// Virtualized grid: only the visible rows and columns (plus an overscan margin) are in the DOM,
+// with spacer rows/columns standing in for the rest. Cells are fetched from Rust in tiles; Rust
+// keeps the parsed workbook cached while the file is unchanged, so scrolling never re-parses it.
 
-const MAX_ROWS = 2000, MAX_COLS = 200;
+const ROW_H = 26, COL_W = 112, HEAD_W = 56;
+const TILE_R = 100, TILE_C = 50, MAX_TILES = 300;
+const OVERSCAN_R = 20, OVERSCAN_C = 4;
 
 function colLabel(c) {
   let s = "";
@@ -1073,98 +1079,292 @@ function colLabel(c) {
 
 async function sheetView(ctx) {
   let currentPath = ctx.path;
-  const data = await invoke("read_sheet", { root: ctx.root, path: currentPath });
-  const writable = !!data?.writable;
-  const format = String(data?.format || extOf(currentPath) || "").toUpperCase();
-  const truncated = !!data?.truncated;
+  const info = await invoke("sheet_info", { root: ctx.root, path: currentPath });
+  const writable = !!info?.writable;
+  const format = String(info?.format || extOf(currentPath) || "").toUpperCase();
+  const truncated = !!info?.truncated;
   const canEditCell = ctx.edit && writable;
-  const sheets = data?.sheets?.length ? data.sheets : [{ name: "Sheet1", rows: 0, cols: 0, cells: [] }];
-
-  // Index sparse cells per sheet: Map("r,c" -> { r, c, value, formula, kind })
-  const cellMaps = sheets.map((s) => {
-    const m = new Map();
-    for (const cell of s.cells || []) {
-      m.set(`${cell.r},${cell.c}`, cell);
-    }
-    return m;
-  });
+  const sheets = info?.sheets?.length
+    ? info.sheets.map((s) => ({ name: s.name, rows: s.total_rows || 0, cols: s.total_cols || 0 }))
+    : [{ name: "Sheet1", rows: 0, cols: 0 }];
   const edits = new Map(); // sheetIndex -> Map("r,c" -> rawValueString)
+  // `${sheet}:${tileRow}:${tileCol}` -> Map("r,c" -> cell), or "loading". Insertion order = LRU.
+  const tiles = new Map();
+  let destroyed = false;
 
   const badge = canEditCell
     ? `<span class="note-badge edit">Editing</span><span class="muted">Click a cell to change it. Ctrl+S saves.</span>`
     : !writable
       ? `<span class="note-badge">Read-only</span><span class="muted">${esc(format || "Legacy")} spreadsheets are view-only — use “Open externally” to edit.</span>`
       : `<span class="muted">${sheets.length} sheet${sheets.length > 1 ? "s" : ""}</span>`;
+  const truncNote = truncated ? `<span class="muted">· Very large workbook: only the first part is shown.</span>` : "";
 
   const wrap = h(`<div class="sheet-wrap">
-    <div class="sub-toolbar">${badge}</div>
-    <div class="sheet-scroll"></div>
+    <div class="sub-toolbar">${badge}${truncNote}</div>
+    <div class="sheet-scroll"><table class="grid virtual"><colgroup></colgroup><thead></thead><tbody></tbody></table></div>
     <div class="sheet-tabs"></div>
   </div>`);
   ctx.el.appendChild(wrap);
   const scroll = wrap.querySelector(".sheet-scroll");
+  const table = wrap.querySelector("table");
+  const colgroup = table.querySelector("colgroup");
+  const thead = table.querySelector("thead");
+  const tbody = table.querySelector("tbody");
   const tabs = wrap.querySelector(".sheet-tabs");
   let active = 0;
+  let extraRows = 0; // grows when Enter walks past the last row in edit mode
+  let rowH = ROW_H;
+  let win = null; // rendered window { si, r0, r1, c0, c1 }
+  let tdIndex = new Map(); // "r,c" -> td of the rendered window
+
+  // Find state (hits come from Rust, merged with unsaved edits)
+  let findQuery = "";
+  let hits = [];
+  let hitIdx = -1;
+  let hitSet = new Set();
+  let activeHit = null;
+  let findSeq = 0;
+
+  const dims = () => {
+    const s = sheets[active];
+    return {
+      rows: Math.max(s.rows, 1) + (canEditCell ? 20 + extraRows : 0),
+      cols: Math.max(s.cols, canEditCell ? 9 : 1),
+    };
+  };
+
+  // ---- tiles
+  const tileKey = (si, tr, tc) => `${si}:${tr}:${tc}`;
+  const getCell = (si, r, c) => {
+    const t = tiles.get(tileKey(si, Math.floor(r / TILE_R), Math.floor(c / TILE_C)));
+    return t instanceof Map ? t.get(`${r},${c}`) : undefined;
+  };
+  const loadTile = (si, tr, tc) => {
+    const k = tileKey(si, tr, tc);
+    const have = tiles.get(k);
+    if (have !== undefined) {
+      tiles.delete(k);
+      tiles.set(k, have);
+      return;
+    }
+    tiles.set(k, "loading");
+    invoke("read_sheet_window", {
+      root: ctx.root, path: currentPath, sheetIndex: si,
+      rowStart: tr * TILE_R, rowCount: TILE_R, colStart: tc * TILE_C, colCount: TILE_C,
+    }).then((cells) => {
+      if (destroyed || tiles.get(k) !== "loading") return;
+      const m = new Map();
+      for (const cell of cells) m.set(`${cell.r},${cell.c}`, cell);
+      tiles.set(k, m);
+      while (tiles.size > MAX_TILES) tiles.delete(tiles.keys().next().value);
+      if (si === active) fillTile(tr, tc);
+    }).catch((err) => {
+      if (tiles.get(k) === "loading") tiles.delete(k);
+      if (!destroyed) ctx.setStatus?.(`Could not read cells: ${err}`);
+    });
+  };
 
   const cellDisplay = (si, r, c) => {
     const edited = edits.get(si)?.get(`${r},${c}`);
     if (edited !== undefined) {
       const isFormula = edited.startsWith("=");
       const isNum = !isFormula && edited.trim() !== "" && !isNaN(Number(edited));
-      return {
-        txt: edited,
-        rawEdit: edited,
-        cls: (isNum ? "num " : "") + (isFormula ? "formula" : ""),
-        title: "",
-      };
+      return { txt: edited, rawEdit: edited, cls: (isNum ? "num " : "") + (isFormula ? "formula" : ""), title: isFormula ? edited : "" };
     }
-    const cell = cellMaps[si]?.get(`${r},${c}`);
+    const cell = getCell(si, r, c);
     if (!cell) return { txt: "", rawEdit: "", cls: "", title: "" };
     let txt = cell.value ?? "";
     const formulaOnly = cell.formula && txt === "";
     if (formulaOnly) txt = "=" + cell.formula;
     const isNum = cell.kind === "number";
     const isErr = cell.kind === "error";
-    const cls = (isNum ? "num " : "") + (isErr ? "err " : "") + (formulaOnly || cell.formula ? "formula" : "");
+    const cls = (isNum ? "num " : "") + (isErr ? "err " : "") + (cell.formula ? "formula" : "");
     const title = cell.formula ? (cell.formula.startsWith("=") ? cell.formula : "=" + cell.formula) : "";
     const rawEdit = cell.formula ? title : txt;
     return { txt, rawEdit, cls, title };
   };
 
-  const draw = () => {
-    const sheet = sheets[active];
-    const maxR = Math.min(Math.max(sheet.rows || 0, 1) - 1, MAX_ROWS - 1);
-    const maxC = Math.min(Math.max((sheet.cols || 0) - 1, canEditCell ? 8 : 0), MAX_COLS - 1);
-    const extra = canEditCell ? 20 : 0;
+  const hitCls = (k) => (hitSet.has(k) ? (k === activeHit ? " nd-cell-hit nd-cell-active" : " nd-cell-hit") : "");
 
-    let html = `<table class="grid"><thead><tr><th class="corner"></th>`;
-    for (let c = 0; c <= maxC; c++) html += `<th>${colLabel(c)}</th>`;
-    html += `</tr></thead><tbody>`;
-    for (let r = 0; r <= maxR + extra; r++) {
-      html += `<tr><th>${r + 1}</th>`;
-      for (let c = 0; c <= maxC; c++) {
-        const { txt, cls, title } = cellDisplay(active, r, c);
-        const titleAttr = title ? ` title="${esc(title)}"` : "";
-        html += `<td class="${cls}" data-r="${r}" data-c="${c}"${titleAttr}${canEditCell ? ' contenteditable="plaintext-only"' : ""}>${esc(txt)}</td>`;
-      }
-      html += `</tr>`;
-    }
-    html += `</tbody></table>`;
-    if (truncated || (sheet.rows || 0) >= MAX_ROWS || (sheet.cols || 0) >= MAX_COLS) {
-      html += `<p class="muted pad">Showing the first ${MAX_ROWS} rows and ${MAX_COLS} columns.</p>`;
-    }
-    scroll.innerHTML = html;
-    tabs.innerHTML = sheets.map((s, i) => `<button class="${i === active ? "active" : ""}" data-i="${i}">${esc(s.name)}</button>`).join("");
-    tabs.querySelectorAll("button").forEach((b) => (b.onclick = () => { active = +b.dataset.i; clearCellFind(); draw(); }));
+  const setTd = (td, r, c) => {
+    const d = cellDisplay(active, r, c);
+    td.textContent = d.txt;
+    td.className = d.cls + hitCls(`${r},${c}`);
+    if (d.title) td.title = d.title; else td.removeAttribute("title");
   };
-  draw();
+
+  // Fill freshly loaded cells into the rendered window, leaving a cell being edited alone.
+  const fillTile = (tr, tc) => {
+    if (!win || win.si !== active) return;
+    const ra = Math.max(win.r0, tr * TILE_R), rb = Math.min(win.r1, (tr + 1) * TILE_R);
+    const ca = Math.max(win.c0, tc * TILE_C), cb = Math.min(win.c1, (tc + 1) * TILE_C);
+    const focused = document.activeElement;
+    for (let r = ra; r < rb; r++) {
+      for (let c = ca; c < cb; c++) {
+        const td = tdIndex.get(`${r},${c}`);
+        if (td && td !== focused) setTd(td, r, c);
+      }
+    }
+  };
+
+  // ---- geometry
+  const visibleRange = () => {
+    const { rows, cols } = dims();
+    const headH = thead.offsetHeight || rowH;
+    const top = scroll.scrollTop, left = scroll.scrollLeft;
+    const viewH = Math.max(rowH, (scroll.clientHeight || 600) - headH);
+    const viewW = Math.max(COL_W, (scroll.clientWidth || 1000) - HEAD_W);
+    return {
+      r0: Math.min(rows, Math.floor(top / rowH)),
+      r1: Math.min(rows, Math.ceil((top + viewH) / rowH)),
+      c0: Math.min(cols, Math.floor(left / COL_W)),
+      c1: Math.min(cols, Math.ceil((left + viewW) / COL_W)),
+    };
+  };
+
+  const ensureVisible = (r, c, center = false) => {
+    const headH = thead.offsetHeight || rowH;
+    const viewH = scroll.clientHeight - headH, viewW = scroll.clientWidth - HEAD_W;
+    const y = r * rowH, x = c * COL_W;
+    if (center) {
+      scroll.scrollTop = Math.max(0, y - (viewH - rowH) / 2);
+      scroll.scrollLeft = Math.max(0, x - (viewW - COL_W) / 2);
+      return;
+    }
+    if (y < scroll.scrollTop) scroll.scrollTop = y;
+    else if (y + rowH > scroll.scrollTop + viewH) scroll.scrollTop = y + rowH - viewH;
+    if (x < scroll.scrollLeft) scroll.scrollLeft = x;
+    else if (x + COL_W > scroll.scrollLeft + viewW) scroll.scrollLeft = x + COL_W - viewW;
+  };
+
+  // ---- render
+  const render = (force = false) => {
+    if (destroyed) return;
+    const { rows, cols } = dims();
+    const vis = visibleRange();
+    if (!force && win && win.si === active && vis.r0 >= win.r0 && vis.r1 <= win.r1 && vis.c0 >= win.c0 && vis.c1 <= win.c1) return;
+
+    // A cell being edited is rebuilt below; keep what was typed and the focus.
+    const focused = document.activeElement?.closest?.("td[data-r]");
+    const draft = focused && tbody.contains(focused)
+      ? { r: +focused.dataset.r, c: +focused.dataset.c, text: focused.textContent }
+      : null;
+
+    const r0 = Math.max(0, vis.r0 - OVERSCAN_R), r1 = Math.min(rows, vis.r1 + OVERSCAN_R);
+    const c0 = Math.max(0, vis.c0 - OVERSCAN_C), c1 = Math.min(cols, vis.c1 + OVERSCAN_C);
+    win = { si: active, r0, r1, c0, c1 };
+
+    const padL = c0 * COL_W, padR = (cols - c1) * COL_W;
+    table.style.width = `${HEAD_W + cols * COL_W}px`;
+    colgroup.innerHTML = `<col style="width:${HEAD_W}px">`
+      + (padL ? `<col style="width:${padL}px">` : "")
+      + `<col style="width:${COL_W}px">`.repeat(c1 - c0)
+      + (padR ? `<col style="width:${padR}px">` : "");
+
+    let head = `<tr><th class="corner"></th>${padL ? `<th class="pad"></th>` : ""}`;
+    for (let c = c0; c < c1; c++) head += `<th>${colLabel(c)}</th>`;
+    head += `${padR ? `<th class="pad"></th>` : ""}</tr>`;
+    thead.innerHTML = head;
+
+    const span = 1 + (padL ? 1 : 0) + (c1 - c0) + (padR ? 1 : 0);
+    const ce = canEditCell ? ' contenteditable="plaintext-only"' : "";
+    let body = r0 ? `<tr class="pad" style="height:${r0 * rowH}px"><td class="pad" colspan="${span}"></td></tr>` : "";
+    for (let r = r0; r < r1; r++) {
+      body += `<tr><th>${r + 1}</th>${padL ? `<td class="pad"></td>` : ""}`;
+      for (let c = c0; c < c1; c++) {
+        const { txt, cls, title } = cellDisplay(active, r, c);
+        body += `<td class="${cls}${hitCls(`${r},${c}`)}" data-r="${r}" data-c="${c}"${title ? ` title="${esc(title)}"` : ""}${ce}>${esc(txt)}</td>`;
+      }
+      body += `${padR ? `<td class="pad"></td>` : ""}</tr>`;
+    }
+    if (rows > r1) body += `<tr class="pad" style="height:${(rows - r1) * rowH}px"><td class="pad" colspan="${span}"></td></tr>`;
+    tbody.innerHTML = body;
+
+    tdIndex = new Map();
+    for (const td of tbody.querySelectorAll("td[data-r]")) tdIndex.set(`${td.dataset.r},${td.dataset.c}`, td);
+
+    for (let tr = Math.floor(r0 / TILE_R); tr <= Math.floor(Math.max(r0, r1 - 1) / TILE_R); tr++) {
+      for (let tc = Math.floor(c0 / TILE_C); tc <= Math.floor(Math.max(c0, c1 - 1) / TILE_C); tc++) loadTile(active, tr, tc);
+    }
+
+    if (draft) {
+      const td = tdIndex.get(`${draft.r},${draft.c}`);
+      if (td) {
+        td.focus({ preventScroll: true });
+        td.textContent = draft.text;
+        const sel = window.getSelection();
+        sel?.selectAllChildren(td);
+        sel?.collapseToEnd();
+      } else {
+        commitCell(draft.r, draft.c, draft.text);
+      }
+    }
+  };
+
+  // Rows are a fixed height; adopt the real one once if the engine lays them out differently.
+  const calibrate = () => {
+    const tr = tbody.querySelector("tr:not(.pad)");
+    const measured = tr?.getBoundingClientRect().height;
+    if (measured && Math.abs(measured - rowH) > 0.5) {
+      rowH = measured;
+      render(true);
+    }
+  };
+
+  const drawTabs = () => {
+    tabs.innerHTML = sheets.map((s, i) => `<button class="${i === active ? "active" : ""}" data-i="${i}">${esc(s.name)}</button>`).join("");
+    tabs.querySelectorAll("button").forEach((b) => (b.onclick = () => {
+      if (+b.dataset.i === active) return;
+      document.activeElement?.blur?.();
+      active = +b.dataset.i;
+      extraRows = 0;
+      clearCellFind();
+      scroll.scrollTop = 0;
+      scroll.scrollLeft = 0;
+      render(true);
+      drawTabs();
+    }));
+  };
+
+  let raf = 0;
+  const onScroll = () => {
+    if (!raf) raf = requestAnimationFrame(() => { raf = 0; render(); });
+  };
+  scroll.addEventListener("scroll", onScroll, { passive: true });
+  const ro = new ResizeObserver(() => render());
+  ro.observe(scroll);
+
+  render(true);
+  calibrate();
+  drawTabs();
+
+  // ---- editing
+  function commitCell(r, c, val) {
+    const { rawEdit } = cellDisplay(active, r, c);
+    if (val === rawEdit) return false;
+    if (!edits.has(active)) edits.set(active, new Map());
+    edits.get(active).set(`${r},${c}`, val);
+    ctx.onDirty(true);
+    return true;
+  }
+
+  const focusCell = (r, c) => {
+    const { rows, cols } = dims();
+    if (r < 0 || c < 0 || c >= cols) return;
+    if (r >= rows) return;
+    if (canEditCell && r >= rows - 1) extraRows += 20;
+    ensureVisible(r, c);
+    render();
+    tdIndex.get(`${r},${c}`)?.focus();
+  };
 
   if (canEditCell) {
     scroll.addEventListener("focusin", (e) => {
       const td = e.target.closest("td[data-r]");
       if (!td) return;
-      const cell = cellMaps[active]?.get(`${+td.dataset.r},${+td.dataset.c}`);
-      const edited = edits.get(active)?.get(`${+td.dataset.r},${+td.dataset.c}`);
+      const r = +td.dataset.r, c = +td.dataset.c;
+      const cell = getCell(active, r, c);
+      const edited = edits.get(active)?.get(`${r},${c}`);
       if (edited === undefined && cell?.formula) {
         td.textContent = cell.formula.startsWith("=") ? cell.formula : "=" + cell.formula;
       }
@@ -1172,80 +1372,90 @@ async function sheetView(ctx) {
     scroll.addEventListener("focusout", (e) => {
       const td = e.target.closest("td[data-r]");
       if (!td) return;
-      const r = +td.dataset.r;
-      const c = +td.dataset.c;
-      const val = td.textContent;
-      const { rawEdit } = cellDisplay(active, r, c);
-      if (val === rawEdit) {
+      const r = +td.dataset.r, c = +td.dataset.c;
+      if (!commitCell(r, c, td.textContent)) {
+        // Unchanged: show the value again instead of the formula.
         const edited = edits.get(active)?.get(`${r},${c}`);
-        const cell = cellMaps[active]?.get(`${r},${c}`);
+        const cell = getCell(active, r, c);
         if (edited === undefined && cell?.formula && cell.value !== "") td.textContent = cell.value;
         return;
       }
-      if (!edits.has(active)) edits.set(active, new Map());
-      edits.get(active).set(`${r},${c}`, val);
-      const isFormula = val.startsWith("=");
-      td.classList.toggle("num", !isFormula && val.trim() !== "" && !isNaN(Number(val)));
-      td.classList.toggle("formula", isFormula);
-      td.title = isFormula ? val : "";
-      ctx.onDirty(true);
+      setTd(td, r, c);
     });
     scroll.addEventListener("keydown", (e) => {
       const td = e.target.closest("td[data-r]");
       if (!td) return;
       if (e.key === "Enter" || e.key === "Tab") {
         e.preventDefault();
-        const r = +td.dataset.r;
-        const c = +td.dataset.c;
+        const r = +td.dataset.r, c = +td.dataset.c;
         const nr = e.key === "Enter" ? r + (e.shiftKey ? -1 : 1) : r;
         const nc = e.key === "Tab" ? c + (e.shiftKey ? -1 : 1) : c;
-        scroll.querySelector(`td[data-r="${nr}"][data-c="${nc}"]`)?.focus();
+        focusCell(nr, nc);
       } else if (e.key === "Escape") td.blur();
     });
   }
 
-  // Class-based cell finder so contenteditable cells never get polluted by <mark> tags
-  let lastQuery = "";
-  let hitCells = [];
-  let hitIdx = -1;
+  // ---- find (whole sheet, via Rust)
   const emitFind = () => {
-    const res = { current: hitCells.length ? hitIdx + 1 : 0, total: hitCells.length };
+    const res = { current: hits.length ? hitIdx + 1 : 0, total: hits.length };
     ctx.onFindCount?.(res);
     return res;
   };
-  const clearCellFind = () => {
-    lastQuery = "";
-    for (const td of hitCells) td.classList.remove("nd-cell-hit", "nd-cell-active");
-    hitCells = [];
+  const repaintHits = () => {
+    for (const [k, td] of tdIndex) {
+      td.classList.toggle("nd-cell-hit", hitSet.has(k));
+      td.classList.toggle("nd-cell-active", k === activeHit);
+    }
+  };
+  function clearCellFind() {
+    findSeq++;
+    findQuery = "";
+    hits = [];
     hitIdx = -1;
+    hitSet = new Set();
+    activeHit = null;
+    repaintHits();
     return emitFind();
+  }
+  const setActiveHit = (idx) => {
+    if (!hits.length) { hitIdx = -1; activeHit = null; repaintHits(); return; }
+    hitIdx = ((idx % hits.length) + hits.length) % hits.length;
+    const [r, c] = hits[hitIdx];
+    activeHit = `${r},${c}`;
+    ensureVisible(r, c, true);
+    render();
+    repaintHits();
   };
-  const setActiveCell = (idx) => {
-    if (!hitCells.length) { hitIdx = -1; return; }
-    if (hitIdx >= 0 && hitCells[hitIdx]) hitCells[hitIdx].classList.remove("nd-cell-active");
-    hitIdx = ((idx % hitCells.length) + hitCells.length) % hitCells.length;
-    const el = hitCells[hitIdx];
-    el.classList.add("nd-cell-active");
-    try { el.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" }); } catch { /* ignore */ }
-  };
-  const findCells = (query, opts) => {
+  const findCells = async (query, opts) => {
     const { forward, again } = normalizeFindOpts(opts);
     const q = String(query || "");
     if (!q) return clearCellFind();
-    if (again && q === lastQuery && hitCells.length) {
-      setActiveCell(hitIdx + (forward ? 1 : -1));
+    if (again && q === findQuery && hits.length) {
+      setActiveHit(hitIdx + (forward ? 1 : -1));
       return emitFind();
     }
-    clearCellFind();
-    lastQuery = q;
-    const ql = q.toLowerCase();
-    scroll.querySelectorAll("td[data-r]").forEach((td) => {
-      if (td.textContent.toLowerCase().includes(ql)) {
-        td.classList.add("nd-cell-hit");
-        hitCells.push(td);
-      }
-    });
-    if (hitCells.length) setActiveCell(forward ? 0 : hitCells.length - 1);
+    const seq = ++findSeq;
+    const si = active;
+    let found = [];
+    try {
+      found = await invoke("search_sheet", { root: ctx.root, path: currentPath, sheetIndex: si, query: q });
+    } catch (err) {
+      ctx.setStatus?.(`Find failed: ${err}`);
+    }
+    if (destroyed || seq !== findSeq || si !== active) return emitFind();
+    // Unsaved edits win over what is on disk.
+    const ed = edits.get(si);
+    if (ed?.size) {
+      const ql = q.toLowerCase();
+      found = found.filter(([r, c]) => !ed.has(`${r},${c}`));
+      for (const [k, v] of ed) if (v.toLowerCase().includes(ql)) found.push(k.split(",").map(Number));
+      found.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    }
+    findQuery = q;
+    hits = found;
+    hitSet = new Set(found.map(([r, c]) => `${r},${c}`));
+    if (hits.length) setActiveHit(forward ? 0 : hits.length - 1);
+    else { activeHit = null; repaintHits(); }
     return emitFind();
   };
 
@@ -1270,29 +1480,39 @@ async function sheetView(ctx) {
         return true;
       }
       await invoke("write_sheet", { root: ctx.root, path: currentPath, edits: changes });
-      // Commit edits into local sparse maps so subsequent sheet switches & draws stay accurate
+      // Patch tiles already loaded; tiles fetched later come from the re-read file.
       for (const [si, cellMap] of edits.entries()) {
-        const map = cellMaps[si];
         const s = sheets[si];
         for (const [rc, val] of cellMap.entries()) {
           const [r, c] = rc.split(",").map(Number);
-          if (r + 1 > (s.rows || 0)) s.rows = r + 1;
-          if (c + 1 > (s.cols || 0)) s.cols = c + 1;
+          if (val !== "") {
+            if (r + 1 > s.rows) s.rows = r + 1;
+            if (c + 1 > s.cols) s.cols = c + 1;
+          }
+          const tile = tiles.get(tileKey(si, Math.floor(r / TILE_R), Math.floor(c / TILE_C)));
+          if (!(tile instanceof Map)) continue;
           if (val === "") {
-            map.delete(rc);
+            tile.delete(rc);
           } else if (val.startsWith("=")) {
-            map.set(rc, { r, c, value: "", formula: val.slice(1), kind: "string" });
+            tile.set(rc, { r, c, value: "", formula: val.slice(1), kind: "string" });
           } else {
             const isNum = val.trim() !== "" && !isNaN(Number(val));
             const low = val.trim().toLowerCase();
             const kind = isNum ? "number" : (low === "true" || low === "false" ? "bool" : "string");
-            map.set(rc, { r, c, value: val, formula: null, kind });
+            tile.set(rc, { r, c, value: val, formula: null, kind });
           }
         }
       }
       edits.clear();
       ctx.onDirty(false);
+      render(true);
       return true;
+    },
+    destroy() {
+      destroyed = true;
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+      scroll.removeEventListener("scroll", onScroll);
     },
   };
 }
