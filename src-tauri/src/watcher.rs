@@ -1,7 +1,7 @@
 //! Watches library folders for changes made outside the app and keeps the
 //! index and the UI in sync.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
@@ -17,6 +17,22 @@ pub struct WatchHandle {
     _debouncer: Debouncer<RecommendedWatcher>,
 }
 
+fn should_skip_name(name: &str) -> bool {
+    is_hidden(name) || name == "node_modules"
+}
+
+fn collect_indexable_files(dir: &Path) -> Vec<PathBuf> {
+    let walker = walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !should_skip_name(&e.file_name().to_string_lossy()));
+    walker
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+        .collect()
+}
+
 pub fn watch(app: AppHandle, root_id: u32, root: PathBuf, db: Db) -> Option<WatchHandle> {
     let root_cb = root.clone();
     let mut debouncer = new_debouncer(Duration::from_millis(600), move |res: DebounceEventResult| {
@@ -24,21 +40,19 @@ pub fn watch(app: AppHandle, root_id: u32, root: PathBuf, db: Db) -> Option<Watc
         let mut changed = false;
         for ev in events {
             let Some(rel) = to_rel(&root_cb, &ev.path) else { continue };
-            if rel.is_empty() || rel.split('/').any(is_hidden) {
+            if rel.is_empty() || rel.split('/').any(should_skip_name) {
                 continue;
             }
             changed = true;
             if ev.path.is_file() {
                 indexer::index_file(&root_cb, &db, &ev.path);
             } else if !ev.path.exists() {
-                let conn = db.lock().unwrap();
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = db::remove_index(&conn, &rel);
             } else if ev.path.is_dir() {
                 // A folder appeared (e.g. moved in): index its contents.
-                for entry in walkdir::WalkDir::new(&ev.path).into_iter().filter_map(|e| e.ok()) {
-                    if entry.file_type().is_file() {
-                        indexer::index_file(&root_cb, &db, entry.path());
-                    }
+                for path in collect_indexable_files(&ev.path) {
+                    indexer::index_file(&root_cb, &db, &path);
                 }
             }
         }
@@ -49,4 +63,47 @@ pub fn watch(app: AppHandle, root_id: u32, root: PathBuf, db: Db) -> Option<Watc
     .ok()?;
     debouncer.watcher().watch(&root, RecursiveMode::Recursive).ok()?;
     Some(WatchHandle { _debouncer: debouncer })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("notedeck-watcher-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn skips_hidden_and_node_modules() {
+        let dir = temp_dir("filter");
+        fs::write(dir.join("visible.md"), "ok").unwrap();
+        fs::write(dir.join(".hidden.md"), "skip").unwrap();
+        fs::write(dir.join("~$lock.docx"), "skip").unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join(".git/config"), "skip").unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::write(dir.join("node_modules/pkg/index.js"), "skip").unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/keep.md"), "ok").unwrap();
+        fs::create_dir_all(dir.join("sub/node_modules")).unwrap();
+        fs::write(dir.join("sub/node_modules/dep.js"), "skip").unwrap();
+
+        let mut names: Vec<String> = collect_indexable_files(&dir)
+            .into_iter()
+            .map(|p| to_rel(&dir, &p).unwrap())
+            .collect();
+        names.sort();
+
+        assert_eq!(names, vec!["sub/keep.md", "visible.md"]);
+        assert!(should_skip_name(".hidden"));
+        assert!(should_skip_name("~$temp.docx"));
+        assert!(should_skip_name("node_modules"));
+        assert!(!should_skip_name("notes"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

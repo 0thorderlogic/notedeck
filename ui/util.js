@@ -97,6 +97,17 @@ const P = {
   check: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="m9 12 2 2 4-4"/>',
   quote: '<path d="M3 21c3 0 7-1 7-8V5c0-1.3-.8-2-2-2H4c-1.3 0-2 .8-2 2v6c0 1.2.8 2 2 2h3c0 4-3 6-4 6Zm12 0c3 0 7-1 7-8V5c0-1.3-.8-2-2-2h-4c-1.3 0-2 .8-2 2v6c0 1.2.8 2 2 2h3c0 4-3 6-4 6Z"/>',
   split: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/>',
+  arrowLeft: '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
+  arrowRight: '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
+  panelLeft: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>',
+  panelRight: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>',
+  note: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/>',
+  outline: '<path d="M3 6h18M7 12h14M7 18h10"/>',
+  chevronUp: '<path d="m18 15-6-6-6 6"/>',
+  chevronDown: '<path d="m6 9 6 6 6-6"/>',
+  sync: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
+  sortAsc: '<path d="m18 15-6-6-6 6"/>',
+  sortDesc: '<path d="m6 9 6 6 6-6"/>',
 };
 
 export function icon(name, cls = "") {
@@ -132,11 +143,15 @@ export function modal({ title, message = "", fields = [], buttons = [{ label: "C
       <h2>${esc(title)}</h2>
       ${message ? `<p class="modal-msg">${message}</p>` : ""}
       ${fields
-        .map((f) =>
-          f.type === "select"
-            ? `<label>${esc(f.label)}<select name="${f.name}">${f.options.map((o) => `<option value="${esc(o.value)}" ${o.value === f.value ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select></label>`
-            : `<label>${esc(f.label)}<input name="${f.name}" value="${esc(f.value ?? "")}" autocomplete="off" spellcheck="false"></label>`
-        )
+        .map((f) => {
+          if (f.type === "select") {
+            return `<label>${esc(f.label)}<select name="${f.name}">${f.options.map((o) => `<option value="${esc(o.value)}" ${o.value === f.value ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select></label>`;
+          }
+          if (f.type === "checkbox") {
+            return `<label class="check-row"><input type="checkbox" name="${f.name}" ${f.value ? "checked" : ""}><span>${esc(f.label)}</span></label>`;
+          }
+          return `<label>${esc(f.label)}<input name="${f.name}" value="${esc(f.value ?? "")}" autocomplete="off" spellcheck="false"></label>`;
+        })
         .join("")}
       <div class="modal-actions">${buttons
         .map((b, i) => `<button type="${b.primary ? "submit" : "button"}" data-i="${i}" class="btn ${b.primary ? "primary" : ""} ${b.danger ? "danger" : ""}">${esc(b.label)}</button>`)
@@ -145,6 +160,9 @@ export function modal({ title, message = "", fields = [], buttons = [{ label: "C
     const form = el.querySelector("form");
     const finish = (b) => {
       const values = Object.fromEntries(new FormData(form).entries());
+      for (const f of fields) {
+        if (f.type === "checkbox") values[f.name] = !!form.elements[f.name]?.checked;
+      }
       el.remove();
       document.removeEventListener("keydown", onKey, true);
       resolve(b == null || b.value == null ? null : { button: b.value, values });
@@ -157,7 +175,7 @@ export function modal({ title, message = "", fields = [], buttons = [{ label: "C
     el.querySelectorAll("button[type=button]").forEach((btn) => btn.addEventListener("click", () => finish(buttons[+btn.dataset.i])));
     el.addEventListener("mousedown", (e) => { if (e.target === el) finish(null); });
     root.appendChild(el);
-    const first = form.querySelector("input");
+    const first = form.querySelector('input:not([type="checkbox"])');
     if (first) {
       first.focus();
       // Select the name part without the extension.

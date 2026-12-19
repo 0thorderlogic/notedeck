@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
 use tauri::ipc::{InvokeBody, Request, Response};
@@ -10,8 +11,8 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::library::{self, check_name, move_path, unique_path, Node};
-use crate::state::{to_rel, AppState, Config, Root};
-use crate::{convert, db, indexer, markdown, watcher};
+use crate::state::{to_rel, AppState, Config, Root, TabRef};
+use crate::{convert, db, indexer, markdown, sheets, watcher};
 
 type R<T> = Result<T, String>;
 
@@ -19,8 +20,35 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     err.to_string()
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 fn parent_rel(rel: &str) -> String {
     rel.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default()
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> R<T> + Send + 'static) -> R<T> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|err| format!("Background task failed: {err}"))?
+}
+
+/// Helper for `create_note`: only HTML-escape title for HTML documents.
+pub(crate) fn build_note_file(name: &str, kind: &str) -> (String, String) {
+    let title = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    let safe_title = if kind == "html" {
+        db::escape_html(title)
+    } else {
+        title.to_string()
+    };
+    let (ext, content) = library::note_template(kind, &safe_title);
+    let file_name = if name.to_lowercase().ends_with(&format!(".{ext}")) {
+        name.to_string()
+    } else {
+        format!("{name}.{ext}")
+    };
+    (file_name, content)
 }
 
 /// Start the watcher and a background full index for a library.
@@ -28,7 +56,7 @@ pub fn activate_root(app: &AppHandle, root: &Root) {
     let state = app.state::<AppState>();
     let Ok(db) = state.db(root.id) else { return };
     if let Some(h) = watcher::watch(app.clone(), root.id, root.path.clone(), db.clone()) {
-        state.watchers.lock().unwrap().insert(root.id, h);
+        lock(&state.watchers).insert(root.id, h);
     }
     let path = root.path.clone();
     let app2 = app.clone();
@@ -43,13 +71,21 @@ pub fn activate_root(app: &AppHandle, root: &Root) {
 
 #[tauri::command]
 pub fn get_config(state: State<AppState>) -> Config {
-    state.config.lock().unwrap().clone()
+    lock(&state.config).clone()
 }
 
 #[tauri::command]
-pub fn set_settings(state: State<AppState>, theme: Option<String>, font_size: Option<u32>, sidebar_width: Option<u32>) -> R<()> {
+pub fn set_settings(
+    state: State<AppState>,
+    theme: Option<String>,
+    font_size: Option<u32>,
+    sidebar_width: Option<u32>,
+    autosave: Option<bool>,
+    default_editor_mode: Option<String>,
+    open_tabs: Option<Vec<TabRef>>,
+) -> R<()> {
     {
-        let mut c = state.config.lock().unwrap();
+        let mut c = lock(&state.config);
         if let Some(t) = theme {
             c.theme = t;
         }
@@ -59,31 +95,49 @@ pub fn set_settings(state: State<AppState>, theme: Option<String>, font_size: Op
         if let Some(w) = sidebar_width {
             c.sidebar_width = w.clamp(180, 600);
         }
+        if let Some(a) = autosave {
+            c.autosave = a;
+        }
+        if let Some(mode) = default_editor_mode {
+            c.default_editor_mode = if mode == "edit" { "edit".into() } else { "view".into() };
+        }
+        if let Some(tabs) = open_tabs {
+            c.open_tabs = tabs;
+        }
     }
     state.save_config()
 }
 
 #[tauri::command]
 pub async fn pick_folder(app: AppHandle) -> Option<String> {
-    app.dialog()
-        .file()
-        .set_title("Choose a library folder")
-        .blocking_pick_folder()
-        .and_then(|p| p.into_path().ok())
-        .map(|p| p.to_string_lossy().into_owned())
+    tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Choose a library folder")
+            .blocking_pick_folder()
+            .and_then(|p| p.into_path().ok())
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
 pub async fn pick_files(app: AppHandle) -> Vec<String> {
-    app.dialog()
-        .file()
-        .set_title("Import files")
-        .blocking_pick_files()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|p| p.into_path().ok())
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect()
+    tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Import files")
+            .blocking_pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| p.into_path().ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -94,11 +148,14 @@ pub fn add_root(app: AppHandle, state: State<AppState>, path: String) -> R<Root>
         return Err("Not a folder".into());
     }
     let root = {
-        let mut c = state.config.lock().unwrap();
+        let mut c = lock(&state.config);
         if let Some(r) = c.roots.iter().find(|r| r.path == path) {
             return Ok(r.clone());
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
         let root = Root { id: c.next_id, path, name };
         c.next_id += 1;
         c.roots.push(root.clone());
@@ -111,14 +168,14 @@ pub fn add_root(app: AppHandle, state: State<AppState>, path: String) -> R<Root>
 
 #[tauri::command]
 pub fn remove_root(state: State<AppState>, id: u32) -> R<()> {
-    state.config.lock().unwrap().roots.retain(|r| r.id != id);
+    lock(&state.config).roots.retain(|r| r.id != id);
     state.drop_root(id);
     state.save_config()
 }
 
 #[tauri::command]
 pub fn rename_root(state: State<AppState>, id: u32, name: String) -> R<()> {
-    if let Some(r) = state.config.lock().unwrap().roots.iter_mut().find(|r| r.id == id) {
+    if let Some(r) = lock(&state.config).roots.iter_mut().find(|r| r.id == id) {
         r.name = name.trim().to_string();
     }
     state.save_config()
@@ -129,26 +186,30 @@ pub fn rename_root(state: State<AppState>, id: u32, name: String) -> R<()> {
 #[tauri::command]
 pub async fn list_tree(state: State<'_, AppState>, root: u32) -> R<Vec<Node>> {
     let path = state.root_path(root)?;
-    Ok(library::tree(&path, &path, 0))
+    blocking(move || Ok(library::tree(&path, &path, 0))).await
 }
 
 #[tauri::command]
 pub async fn read_text(state: State<'_, AppState>, root: u32, path: String) -> R<String> {
     let abs = state.resolve(root, &path)?;
-    let bytes = fs::read(&abs).map_err(e)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    blocking(move || {
+        let bytes = fs::read(&abs).map_err(e)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn write_text(state: State<'_, AppState>, root: u32, path: String, content: String) -> R<()> {
     let abs = state.resolve(root, &path)?;
-    fs::write(&abs, content).map_err(e)
+    blocking(move || fs::write(&abs, content).map_err(e)).await
 }
 
 #[tauri::command]
 pub async fn read_bytes(state: State<'_, AppState>, root: u32, path: String) -> R<Response> {
     let abs = state.resolve(root, &path)?;
-    Ok(Response::new(fs::read(&abs).map_err(e)?))
+    let bytes = blocking(move || fs::read(&abs).map_err(e)).await?;
+    Ok(Response::new(bytes))
 }
 
 /// Raw-body command: JS calls `invoke('write_bytes', uint8array, { headers: { root, path } })`.
@@ -158,11 +219,18 @@ pub async fn write_bytes(state: State<'_, AppState>, request: Request<'_>) -> R<
         return Err("expected raw bytes".into());
     };
     let h = request.headers();
-    let root: u32 = h.get("root").and_then(|v| v.to_str().ok()).and_then(|s| s.parse().ok()).ok_or("missing root")?;
+    let root: u32 = h
+        .get("root")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or("missing root")?;
     let path = h.get("path").and_then(|v| v.to_str().ok()).ok_or("missing path")?;
-    let path = percent_encoding::percent_decode_str(path).decode_utf8_lossy().into_owned();
+    let path = percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .into_owned();
     let abs = state.resolve(root, &path)?;
-    fs::write(abs, data).map_err(e)
+    let owned = data.to_vec();
+    blocking(move || fs::write(abs, owned).map_err(e)).await
 }
 
 #[tauri::command]
@@ -180,9 +248,7 @@ pub fn create_folder(state: State<AppState>, root: u32, parent: String, name: St
 #[tauri::command]
 pub fn create_note(state: State<AppState>, root: u32, parent: String, name: String, kind: String) -> R<String> {
     let name = check_name(&name)?;
-    let title = name.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or(name.clone());
-    let (ext, content) = library::note_template(&kind, &db::escape_html(&title));
-    let file_name = if name.to_lowercase().ends_with(&format!(".{ext}")) { name } else { format!("{name}.{ext}") };
+    let (file_name, content) = build_note_file(&name, &kind);
     let dir = state.resolve(root, &parent)?;
     let target = dir.join(&file_name);
     if target.exists() {
@@ -206,8 +272,8 @@ pub fn rename_entry(state: State<AppState>, root: u32, path: String, new_name: S
     fs::rename(&src, &dst).map_err(e)?;
     let new_rel = to_rel(&state.root_path(root)?, &dst).unwrap_or_default();
     let db = state.db(root)?;
-    let conn = db.lock().unwrap();
-    db::rename_path(&conn, &path, &new_rel).map_err(e)?;
+    let mut conn = lock(&db);
+    db::rename_path(&mut conn, &path, &new_rel).map_err(e)?;
     Ok(new_rel)
 }
 
@@ -229,8 +295,8 @@ pub fn move_entry(state: State<AppState>, root: u32, path: String, dest_dir: Str
     move_path(&src, &dst).map_err(e)?;
     let new_rel = to_rel(&state.root_path(root)?, &dst).unwrap_or_default();
     let db = state.db(root)?;
-    let conn = db.lock().unwrap();
-    db::rename_path(&conn, &path, &new_rel).map_err(e)?;
+    let mut conn = lock(&db);
+    db::rename_path(&mut conn, &path, &new_rel).map_err(e)?;
     Ok(new_rel)
 }
 
@@ -242,40 +308,79 @@ pub fn trash_entry(state: State<AppState>, root: u32, path: String) -> R<()> {
     let abs = state.resolve(root, &path)?;
     trash::delete(&abs).map_err(|err| format!("Could not move to trash: {err}"))?;
     let db = state.db(root)?;
-    let conn = db.lock().unwrap();
+    let conn = lock(&db);
     let _ = db::remove_meta(&conn, &path);
     let _ = db::remove_index(&conn, &path);
     Ok(())
 }
 
 #[tauri::command]
-pub async fn import_files(state: State<'_, AppState>, root: u32, dest_dir: String, files: Vec<String>, mode: String) -> R<Vec<String>> {
+pub async fn import_files(
+    state: State<'_, AppState>,
+    root: u32,
+    dest_dir: String,
+    files: Vec<String>,
+    mode: String,
+) -> R<Vec<String>> {
     let root_path = state.root_path(root)?;
     let dir = state.resolve(root, &dest_dir)?;
-    let mut out = Vec::new();
-    for f in files {
-        let src = PathBuf::from(&f);
-        // Already inside this library: treat as a move within the library.
-        if let Ok(canon) = fs::canonicalize(&src) {
-            if canon.starts_with(&root_path) && mode != "copy" {
+    let db = state.db(root)?;
+    blocking(move || {
+        let canon_root = fs::canonicalize(&root_path).unwrap_or_else(|_| root_path.clone());
+        let mut out = Vec::new();
+        for f in files {
+            let src = PathBuf::from(&f);
+            let Some(name) = src.file_name() else { continue };
+            let name_str = name.to_string_lossy();
+            let canon_src = fs::canonicalize(&src).ok();
+            let inside_root = canon_src
+                .as_ref()
+                .map(|c| c.starts_with(&canon_root))
+                .unwrap_or(false);
+
+            if inside_root && mode == "move" {
+                let canon = canon_src.unwrap();
+                let Some(old_rel) = to_rel(&canon_root, &canon) else {
+                    continue;
+                };
+                if old_rel.is_empty() || parent_rel(&old_rel) == dest_dir {
+                    continue;
+                }
+                if dest_dir == old_rel || dest_dir.starts_with(&format!("{old_rel}/")) {
+                    return Err("Cannot move a folder into itself".into());
+                }
+                let dst = unique_path(&dir, &name_str);
+                move_path(&canon, &dst).map_err(|err| format!("{f}: {err}"))?;
+                if let Some(new_rel) = to_rel(&canon_root, &dst) {
+                    let mut conn = lock(&db);
+                    db::rename_path(&mut conn, &old_rel, &new_rel).map_err(e)?;
+                    out.push(new_rel);
+                }
                 continue;
             }
+
+            let dst = unique_path(&dir, &name_str);
+            let res = if mode == "move" {
+                move_path(&src, &dst)
+            } else {
+                library::copy_recursive(&src, &dst)
+            };
+            res.map_err(|err| format!("{f}: {err}"))?;
+            if let Some(rel) = to_rel(&canon_root, &dst).or_else(|| to_rel(&root_path, &dst)) {
+                out.push(rel);
+            }
         }
-        let Some(name) = src.file_name() else { continue };
-        let dst = unique_path(&dir, &name.to_string_lossy());
-        let res = if mode == "move" { move_path(&src, &dst) } else { library::copy_recursive(&src, &dst) };
-        res.map_err(|err| format!("{f}: {err}"))?;
-        if let Some(rel) = to_rel(&root_path, &dst) {
-            out.push(rel);
-        }
-    }
-    Ok(out)
+        Ok(out)
+    })
+    .await
 }
 
 #[tauri::command]
 pub fn open_external(app: AppHandle, state: State<AppState>, root: u32, path: String) -> R<()> {
     let abs = state.resolve(root, &path)?;
-    app.opener().open_path(abs.to_string_lossy(), None::<&str>).map_err(e)
+    app.opener()
+        .open_path(abs.to_string_lossy(), None::<&str>)
+        .map_err(e)
 }
 
 #[tauri::command]
@@ -291,14 +396,41 @@ pub fn render_markdown(text: String) -> String {
 
 #[tauri::command]
 pub fn markdown_css() -> &'static str {
-    markdown::PAGE_CSS
+    markdown::page_css()
+}
+
+#[tauri::command]
+pub async fn highlight_code(path: String, text: String, theme: String) -> R<String> {
+    blocking(move || Ok(markdown::highlight_code(&path, &text, &theme))).await
+}
+
+#[tauri::command]
+pub async fn read_sheet(state: State<'_, AppState>, root: u32, path: String) -> R<sheets::SheetBook> {
+    let abs = state.resolve(root, &path)?;
+    blocking(move || sheets::read_sheet(&abs)).await
+}
+
+#[tauri::command]
+pub async fn write_sheet(
+    state: State<'_, AppState>,
+    root: u32,
+    path: String,
+    edits: Vec<sheets::SheetEdit>,
+) -> R<()> {
+    let abs = state.resolve(root, &path)?;
+    blocking(move || sheets::write_sheet(&abs, &edits)).await
 }
 
 #[tauri::command]
 pub async fn convert_to_pdf(state: State<'_, AppState>, root: u32, path: String) -> R<Response> {
     let abs = state.resolve(root, &path)?;
-    let pdf = convert::to_pdf(&abs, &state.cache_dir)?;
-    Ok(Response::new(fs::read(pdf).map_err(e)?))
+    let cache_dir = state.cache_dir.clone();
+    let bytes = blocking(move || {
+        let pdf = convert::to_pdf(&abs, &cache_dir)?;
+        fs::read(pdf).map_err(e)
+    })
+    .await?;
+    Ok(Response::new(bytes))
 }
 
 #[tauri::command]
@@ -306,38 +438,75 @@ pub fn has_libreoffice() -> bool {
     convert::find_soffice().is_some()
 }
 
-// ------------------------------------------------------------------ search, tags, favorites
+// ------------------------------------------------------------------ search, tags, favorites, notes
 
 #[tauri::command]
 pub async fn search(state: State<'_, AppState>, query: String) -> R<Vec<db::Hit>> {
-    let mut hits = Vec::new();
-    for root in state.roots() {
-        let Ok(db) = state.db(root.id) else { continue };
-        let conn = db.lock().unwrap();
-        hits.extend(db::search(&conn, root.id, &query, 60).unwrap_or_default());
-    }
-    hits.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal));
-    hits.truncate(80);
-    Ok(hits)
+    let targets: Vec<(u32, crate::state::Db)> = state
+        .roots()
+        .into_iter()
+        .filter_map(|r| state.db(r.id).ok().map(|d| (r.id, d)))
+        .collect();
+    blocking(move || {
+        let mut hits = Vec::new();
+        for (root_id, db) in targets {
+            let conn = lock(&db);
+            hits.extend(db::search(&conn, root_id, &query, 60).unwrap_or_default());
+        }
+        hits.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal));
+        hits.truncate(80);
+        Ok(hits)
+    })
+    .await
 }
 
 #[derive(Serialize)]
 pub struct Meta {
     tags: Vec<String>,
     favorite: bool,
+    has_note: bool,
 }
 
 #[tauri::command]
 pub fn get_meta(state: State<AppState>, root: u32, path: String) -> R<Meta> {
     let db = state.db(root)?;
-    let conn = db.lock().unwrap();
-    Ok(Meta { tags: db::get_tags(&conn, &path).map_err(e)?, favorite: db::is_favorite(&conn, &path) })
+    let conn = lock(&db);
+    Ok(Meta {
+        tags: db::get_tags(&conn, &path).map_err(e)?,
+        favorite: db::is_favorite(&conn, &path),
+        has_note: db::has_file_note(&conn, &path),
+    })
+}
+
+#[tauri::command]
+pub async fn get_file_note(state: State<'_, AppState>, root: u32, path: String) -> R<String> {
+    let db = state.db(root)?;
+    blocking(move || {
+        let conn = lock(&db);
+        db::get_file_note(&conn, &path).map_err(e)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_file_note(
+    state: State<'_, AppState>,
+    root: u32,
+    path: String,
+    body: String,
+) -> R<bool> {
+    let db = state.db(root)?;
+    blocking(move || {
+        let mut conn = lock(&db);
+        db::save_file_note(&mut conn, &path, &body).map_err(e)
+    })
+    .await
 }
 
 #[tauri::command]
 pub fn set_tags(state: State<AppState>, root: u32, path: String, tags: Vec<String>) -> R<Vec<String>> {
     let db = state.db(root)?;
-    let conn = db.lock().unwrap();
+    let conn = lock(&db);
     db::set_tags(&conn, &path, &tags).map_err(e)?;
     db::get_tags(&conn, &path).map_err(e)
 }
@@ -345,14 +514,14 @@ pub fn set_tags(state: State<AppState>, root: u32, path: String, tags: Vec<Strin
 #[tauri::command]
 pub fn toggle_favorite(state: State<AppState>, root: u32, path: String) -> R<bool> {
     let db = state.db(root)?;
-    let conn = db.lock().unwrap();
+    let conn = lock(&db);
     db::toggle_favorite(&conn, &path).map_err(e)
 }
 
 #[tauri::command]
 pub fn touch_recent(state: State<AppState>, root: u32, path: String) -> R<()> {
     let db = state.db(root)?;
-    let conn = db.lock().unwrap();
+    let conn = lock(&db);
     db::touch_recent(&conn, &path).map_err(e)
 }
 
@@ -370,7 +539,12 @@ fn entry(state: &AppState, root: u32, path: String) -> Option<Entry> {
         return None;
     }
     let kind = if abs.is_dir() { "folder" } else { library::kind_of(&abs) };
-    Some(Entry { root, name: path.rsplit('/').next().unwrap_or(&path).to_string(), path, kind })
+    Some(Entry {
+        root,
+        name: path.rsplit('/').next().unwrap_or(&path).to_string(),
+        path,
+        kind,
+    })
 }
 
 #[derive(Serialize)]
@@ -389,17 +563,28 @@ pub fn overview(state: State<AppState>) -> Overview {
     for root in state.roots() {
         let Ok(db) = state.db(root.id) else { continue };
         let (favs, recs, tcs) = {
-            let conn = db.lock().unwrap();
-            (db::favorites(&conn).unwrap_or_default(), db::recent(&conn).unwrap_or_default(), db::tag_counts(&conn).unwrap_or_default())
+            let conn = lock(&db);
+            (
+                db::favorites(&conn).unwrap_or_default(),
+                db::recent(&conn).unwrap_or_default(),
+                db::tag_counts(&conn).unwrap_or_default(),
+            )
         };
         favorites.extend(favs.into_iter().filter_map(|p| entry(&state, root.id, p)));
-        recent.extend(recs.into_iter().filter_map(|(p, t)| entry(&state, root.id, p).map(|e| (t, e))));
+        recent.extend(
+            recs.into_iter()
+                .filter_map(|(p, t)| entry(&state, root.id, p).map(|e| (t, e))),
+        );
         for (t, c) in tcs {
             *tags.entry(t).or_default() += c;
         }
     }
     recent.sort_by(|a, b| b.0.cmp(&a.0));
-    Overview { favorites, recent: recent.into_iter().take(12).map(|(_, e)| e).collect(), tags: tags.into_iter().collect() }
+    Overview {
+        favorites,
+        recent: recent.into_iter().take(12).map(|(_, e)| e).collect(),
+        tags: tags.into_iter().collect(),
+    }
 }
 
 #[tauri::command]
@@ -408,7 +593,7 @@ pub fn files_with_tag(state: State<AppState>, tag: String) -> Vec<Entry> {
     for root in state.roots() {
         let Ok(db) = state.db(root.id) else { continue };
         let paths = {
-            let conn = db.lock().unwrap();
+            let conn = lock(&db);
             db::paths_with_tag(&conn, &tag).unwrap_or_default()
         };
         out.extend(paths.into_iter().filter_map(|p| entry(&state, root.id, p)));
@@ -425,4 +610,31 @@ pub fn reindex(app: AppHandle, state: State<AppState>, root: u32) -> R<()> {
         let _ = app.emit("index-done", root);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_note_does_not_escape_markdown_title() {
+        let (file_name, content) = build_note_file("Q&A <Draft>", "md");
+        assert_eq!(file_name, "Q&A <Draft>.md");
+        assert_eq!(content, "# Q&A <Draft>\n\n");
+    }
+
+    #[test]
+    fn create_note_escapes_html_title() {
+        let (file_name, content) = build_note_file("Q&A <Draft>", "html");
+        assert_eq!(file_name, "Q&A <Draft>.html");
+        assert!(content.contains("<title>Q&amp;A &lt;Draft&gt;</title>"));
+        assert!(content.contains("<h1>Q&amp;A &lt;Draft&gt;</h1>"));
+    }
+
+    #[test]
+    fn create_note_txt_is_empty() {
+        let (file_name, content) = build_note_file("Q&A", "txt");
+        assert_eq!(file_name, "Q&A.txt");
+        assert_eq!(content, "");
+    }
 }

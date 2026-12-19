@@ -8,13 +8,14 @@ mod indexer;
 mod library;
 mod markdown;
 mod protocol;
+mod sheets;
 mod state;
 mod watcher;
 
 use tauri::Manager;
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("notefile", |ctx, request, responder| {
@@ -33,47 +34,98 @@ fn main() {
             #[cfg(debug_assertions)]
             debug_eval_hook(app.handle().clone());
             Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![
-            commands::get_config,
-            commands::set_settings,
-            commands::pick_folder,
-            commands::pick_files,
-            commands::add_root,
-            commands::remove_root,
-            commands::rename_root,
-            commands::list_tree,
-            commands::read_text,
-            commands::write_text,
-            commands::read_bytes,
-            commands::write_bytes,
-            commands::create_folder,
-            commands::create_note,
-            commands::rename_entry,
-            commands::move_entry,
-            commands::trash_entry,
-            commands::import_files,
-            commands::open_external,
-            commands::reveal,
-            commands::render_markdown,
-            commands::markdown_css,
-            commands::convert_to_pdf,
-            commands::has_libreoffice,
-            commands::search,
-            commands::get_meta,
-            commands::set_tags,
-            commands::toggle_favorite,
-            commands::touch_recent,
-            commands::overview,
-            commands::files_with_tag,
-            commands::reindex,
-            debug_log,
-        ])
+        });
+
+    #[cfg(debug_assertions)]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        commands::get_config,
+        commands::set_settings,
+        commands::pick_folder,
+        commands::pick_files,
+        commands::add_root,
+        commands::remove_root,
+        commands::rename_root,
+        commands::list_tree,
+        commands::read_text,
+        commands::write_text,
+        commands::read_bytes,
+        commands::write_bytes,
+        commands::create_folder,
+        commands::create_note,
+        commands::rename_entry,
+        commands::move_entry,
+        commands::trash_entry,
+        commands::import_files,
+        commands::open_external,
+        commands::reveal,
+        commands::render_markdown,
+        commands::markdown_css,
+        commands::highlight_code,
+        commands::read_sheet,
+        commands::write_sheet,
+        commands::convert_to_pdf,
+        commands::has_libreoffice,
+        commands::search,
+        commands::get_meta,
+        commands::get_file_note,
+        commands::save_file_note,
+        commands::set_tags,
+        commands::toggle_favorite,
+        commands::touch_recent,
+        commands::overview,
+        commands::files_with_tag,
+        commands::reindex,
+        debug_log,
+    ]);
+
+    #[cfg(not(debug_assertions))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        commands::get_config,
+        commands::set_settings,
+        commands::pick_folder,
+        commands::pick_files,
+        commands::add_root,
+        commands::remove_root,
+        commands::rename_root,
+        commands::list_tree,
+        commands::read_text,
+        commands::write_text,
+        commands::read_bytes,
+        commands::write_bytes,
+        commands::create_folder,
+        commands::create_note,
+        commands::rename_entry,
+        commands::move_entry,
+        commands::trash_entry,
+        commands::import_files,
+        commands::open_external,
+        commands::reveal,
+        commands::render_markdown,
+        commands::markdown_css,
+        commands::highlight_code,
+        commands::read_sheet,
+        commands::write_sheet,
+        commands::convert_to_pdf,
+        commands::has_libreoffice,
+        commands::search,
+        commands::get_meta,
+        commands::get_file_note,
+        commands::save_file_note,
+        commands::set_tags,
+        commands::toggle_favorite,
+        commands::touch_recent,
+        commands::overview,
+        commands::files_with_tag,
+        commands::reindex,
+    ]);
+
+    builder
         .run(tauri::generate_context!())
         .expect("error while running NoteDeck");
 }
 
 /// Prints a message from the UI to stdout (used by the dev test hook).
+#[cfg(debug_assertions)]
 #[tauri::command]
 fn debug_log(msg: String) {
     println!("[ui] {msg}");

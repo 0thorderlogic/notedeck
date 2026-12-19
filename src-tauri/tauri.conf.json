@@ -19,7 +19,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' notefile: http://notefile.localhost blob: data:; font-src 'self' data: blob:; frame-src 'self' notefile: http://notefile.localhost blob:; connect-src 'self' ipc: http://ipc.localhost blob: data:; worker-src 'self' blob:; media-src 'self' notefile: http://notefile.localhost blob: data:; object-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {

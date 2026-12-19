@@ -98,8 +98,70 @@ pub fn tree(root: &Path, dir: &Path, depth: usize) -> Vec<Node> {
     nodes
 }
 
-fn natural_key(s: &str) -> String {
-    s.to_lowercase()
+#[derive(Debug, Eq, PartialEq)]
+enum NaturalPart {
+    Text(String),
+    Number { stripped: String, orig_len: usize },
+}
+
+impl Ord for NaturalPart {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (NaturalPart::Text(a), NaturalPart::Text(b)) => a.cmp(b),
+            (
+                NaturalPart::Number { stripped: sa, orig_len: la },
+                NaturalPart::Number { stripped: sb, orig_len: lb },
+            ) => sa
+                .len()
+                .cmp(&sb.len())
+                .then_with(|| sa.cmp(sb))
+                .then_with(|| la.cmp(lb)),
+            (NaturalPart::Number { .. }, NaturalPart::Text(_)) => Ordering::Less,
+            (NaturalPart::Text(_), NaturalPart::Number { .. }) => Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for NaturalPart {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn natural_key(s: &str) -> Vec<NaturalPart> {
+    let mut parts = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            let mut run = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    run.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let orig_len = run.len();
+            let stripped = run.trim_start_matches('0').to_string();
+            parts.push(NaturalPart::Number { stripped, orig_len });
+        } else {
+            let mut text = String::new();
+            while let Some(&t) = chars.peek() {
+                if !t.is_ascii_digit() {
+                    for lc in t.to_lowercase() {
+                        text.push(lc);
+                    }
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            parts.push(NaturalPart::Text(text));
+        }
+    }
+    parts
 }
 
 /// Validate a single file/folder name typed by the user.
@@ -168,5 +230,31 @@ pub fn note_template(kind: &str, title: &str) -> (&'static str, String) {
         ),
         "txt" => ("txt", String::new()),
         _ => ("md", format!("# {title}\n\n")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_key_sorts_numbers_case_insensitively_without_overflow() {
+        let mut names = vec![
+            "Note 10.md",
+            "note 2.md",
+            "Note 1.md",
+            "Note 100.md",
+            "Note 02.md",
+            "alpha.md",
+        ];
+        names.sort_by(|a, b| natural_key(a).cmp(&natural_key(b)));
+        assert_eq!(
+            names,
+            vec!["alpha.md", "Note 1.md", "note 2.md", "Note 02.md", "Note 10.md", "Note 100.md"]
+        );
+
+        let huge_a = format!("item {}.md", "9".repeat(80));
+        let huge_b = format!("item 1{}.md", "0".repeat(80));
+        assert!(natural_key(&huge_a) < natural_key(&huge_b));
     }
 }
