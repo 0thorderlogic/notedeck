@@ -1,0 +1,9 @@
+[package]
+name = "notedeck-types"
+version = "0.1.0"
+edition = "2021"
+description = "Serde-only structs shared by the NoteDeck backend (src-tauri) and the Leptos UI (ui-wasm)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

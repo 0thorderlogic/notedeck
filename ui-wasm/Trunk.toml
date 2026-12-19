@@ -1,0 +1,5 @@
+[build]
+target = "index.html"
+dist = "dist"
+# Asset paths must stay unhashed: protocol.rs and the CSS refer to them by name.
+filehash = false
