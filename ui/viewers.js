@@ -14,7 +14,7 @@
 //   onFindCount?({ current, total }), setStatus(text)
 // }
 
-import { invoke, fileUrl, dirUrl, esc, h, debounce, extOf, baseName, icon, toast } from "./util.js";
+import { invoke, fileUrl, dirUrl, previewUrl, NOTE_BRIDGE_URL, esc, h, debounce, extOf, baseName, icon, toast } from "./util.js";
 
 const SANDBOX = "allow-scripts allow-popups allow-forms allow-modals allow-downloads";
 
@@ -282,12 +282,16 @@ function createTextareaFinder(ta, onCount) {
 
 // ------------------------------------------------------------------ HTML
 
+// HTML notes are not shown via srcdoc: a srcdoc frame inherits the app CSP,
+// which blocks the note's own scripts and notefile: stylesheets. Instead the
+// prepared document is staged in Rust and loaded from notefile://, where it
+// gets the note CSP (see protocol.rs).
 function injectIntoHtml(html, base, token) {
   const headInject = `<base href="${esc(base)}"><style>${IFRAME_BRIDGE_STYLE}</style>`;
   let out = html;
   if (/<head[^>]*>/i.test(out)) out = out.replace(/<head[^>]*>/i, (m) => m + headInject);
   else out = headInject + out;
-  const bridge = `${bridgeScriptTag(token)}`;
+  const bridge = `<script src="${esc(NOTE_BRIDGE_URL)}" data-nd-token="${esc(token)}"></script>`;
   if (/<\/body>/i.test(out)) out = out.replace(/<\/body>/i, bridge + "</body>");
   else out += bridge;
   return out;
@@ -298,7 +302,8 @@ async function htmlView(ctx) {
   const token = `nd-${++frameSeq}`;
   const raw = await invoke("read_text", { root: ctx.root, path: currentPath });
   const base = dirUrl(ctx.root, currentPath);
-  const pf = frame(null, { srcdoc: injectIntoHtml(raw, base, token) });
+  await invoke("set_preview", { token, html: injectIntoHtml(raw, base, token) });
+  const pf = frame(previewUrl(token));
   ctx.el.appendChild(pf);
 
   const onMsg = (e) => {
@@ -324,7 +329,10 @@ async function htmlView(ctx) {
       post({ type: "find", query, forward, again });
     },
     clearFind() { post({ type: "clear-find" }); },
-    destroy() { window.removeEventListener("message", onMsg); },
+    destroy() {
+      window.removeEventListener("message", onMsg);
+      invoke("drop_preview", { token }).catch(() => {});
+    },
   };
 }
 
@@ -546,7 +554,14 @@ function splitEditor(ctx, text, { mode, getPath, setPath, toolbar }) {
     }
 
     // HTML double-buffered preview
-    const nf = frame(null, { srcdoc: injectIntoHtml(src, base, token) });
+    try {
+      await invoke("set_preview", { token, html: injectIntoHtml(src, base, token) });
+    } catch (e) {
+      ctx.setStatus?.(`Preview failed: ${e}`);
+      return;
+    }
+    if (destroyed || seq !== renderSeq) return;
+    const nf = frame(previewUrl(token, seq));
     if (!pf) {
       pf = nf;
       pv.replaceChildren(nf);
@@ -664,6 +679,7 @@ function splitEditor(ctx, text, { mode, getPath, setPath, toolbar }) {
       destroyed = true;
       clearTimeout(suppressTaTimer);
       window.removeEventListener("message", onMsg);
+      if (!isMd) invoke("drop_preview", { token }).catch(() => {});
     },
   };
 }

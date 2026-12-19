@@ -4,8 +4,19 @@
 //! URL shape: `notefile://localhost/<rootId>/<relative/path>` on Linux/macOS,
 //! `http://notefile.localhost/<rootId>/<relative/path>` on Windows.
 //! Add `?render=md&theme=dark` to get a Markdown file rendered as HTML.
+//!
+//! Two internal routes support the note preview frames:
+//! - `/__nd/frame-bridge.js` serves the preview bridge script.
+//! - `/__preview/<token>` serves HTML the UI staged with `set_preview`.
+//!
+//! HTML responses carry their own CSP ([`NOTE_CSP`]). Notes are shown in
+//! sandboxed frames loaded from this scheme rather than `srcdoc`, because a
+//! `srcdoc` frame inherits the app's strict CSP, which blocks the note's own
+//! scripts and `notefile:` stylesheets.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
 
 use percent_encoding::percent_decode_str;
 use tauri::http::{header, Request, Response, StatusCode};
@@ -19,6 +30,68 @@ const ALLOWED_ORIGINS: &[&str] = &[
     "http://tauri.localhost",
     "https://tauri.localhost",
 ];
+
+/// Policy for note documents. Notes may use inline scripts, styles and web
+/// resources, as before the app CSP existed. `*` does not match the `ipc:`
+/// scheme, so note scripts cannot reach the Tauri IPC endpoint on Linux/macOS.
+pub const NOTE_CSP: &str = "default-src * notefile: http://notefile.localhost data: blob: 'unsafe-inline' 'unsafe-eval'";
+
+const FRAME_BRIDGE_JS: &str = include_str!("../../ui/frame-bridge.js");
+
+/// Most staged previews kept at once; older ones are evicted first.
+const MAX_PREVIEWS: usize = 24;
+const MAX_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
+
+/// HTML documents staged by the UI for preview frames, keyed by frame token.
+#[derive(Default)]
+pub struct PreviewStore {
+    inner: Mutex<PreviewInner>,
+}
+
+#[derive(Default)]
+struct PreviewInner {
+    docs: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+pub fn valid_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 64
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+impl PreviewStore {
+    pub fn set(&self, token: String, html: String) -> Result<(), String> {
+        if !valid_token(&token) {
+            return Err("invalid preview token".into());
+        }
+        if html.len() > MAX_PREVIEW_BYTES {
+            return Err("preview too large".into());
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.docs.insert(token.clone(), html).is_none() {
+            g.order.push_back(token);
+        }
+        while g.order.len() > MAX_PREVIEWS {
+            if let Some(old) = g.order.pop_front() {
+                g.docs.remove(&old);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, token: &str) -> Option<String> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.docs.get(token).cloned()
+    }
+
+    pub fn remove(&self, token: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.docs.remove(token).is_some() {
+            g.order.retain(|t| t != token);
+        }
+    }
+}
 
 fn allowed_origin(req: &Request<Vec<u8>>) -> Option<&'static str> {
     let origin = req.headers().get(header::ORIGIN)?.to_str().ok()?;
@@ -36,6 +109,9 @@ fn respond(
         .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::VARY, "Origin");
+    if mime.starts_with("text/html") {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, NOTE_CSP);
+    }
     if let Some(o) = origin {
         builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
     }
@@ -50,7 +126,23 @@ pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Cow<'static, 
     let origin = allowed_origin(req);
     let uri = req.uri();
     let path = percent_decode_str(uri.path()).decode_utf8_lossy().into_owned();
-    let mut parts = path.trim_start_matches('/').splitn(2, '/');
+    let trimmed = path.trim_start_matches('/');
+    if trimmed == "__nd/frame-bridge.js" {
+        return respond(
+            StatusCode::OK,
+            "text/javascript; charset=utf-8",
+            FRAME_BRIDGE_JS.as_bytes().to_vec(),
+            origin,
+        );
+    }
+    if let Some(token) = trimmed.strip_prefix("__preview/") {
+        let html = app.try_state::<PreviewStore>().and_then(|st| st.get(token));
+        return match html {
+            Some(html) => respond(StatusCode::OK, "text/html; charset=utf-8", html.into_bytes(), origin),
+            None => not_found("preview expired", origin),
+        };
+    }
+    let mut parts = trimmed.splitn(2, '/');
     let Some(root_id) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
         return not_found("bad library id", origin);
     };
@@ -90,6 +182,32 @@ pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Cow<'static, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_responses_get_note_csp_without_ipc() {
+        let resp = respond(StatusCode::OK, "text/html; charset=utf-8", b"<p>".to_vec(), None);
+        let csp = resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap();
+        assert_eq!(csp, NOTE_CSP);
+        assert!(!csp.contains("ipc"));
+        let plain = respond(StatusCode::OK, "image/png", vec![], None);
+        assert!(plain.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+    }
+
+    #[test]
+    fn preview_store_validates_tokens_and_evicts_oldest() {
+        let st = PreviewStore::default();
+        assert!(st.set("bad/token".into(), "x".into()).is_err());
+        assert!(st.set(String::new(), "x".into()).is_err());
+        for i in 0..MAX_PREVIEWS + 3 {
+            st.set(format!("nd-{i}"), format!("doc{i}")).unwrap();
+        }
+        assert!(st.get("nd-0").is_none());
+        assert_eq!(st.get(&format!("nd-{}", MAX_PREVIEWS + 2)).as_deref(), Some(&*format!("doc{}", MAX_PREVIEWS + 2)));
+        st.set("nd-5".into(), "new".into()).unwrap();
+        assert_eq!(st.get("nd-5").as_deref(), Some("new"));
+        st.remove("nd-5");
+        assert!(st.get("nd-5").is_none());
+    }
 
     fn req_with_origin(origin: Option<&str>) -> Request<Vec<u8>> {
         let mut b = Request::builder().uri("notefile://localhost/1/note.html");

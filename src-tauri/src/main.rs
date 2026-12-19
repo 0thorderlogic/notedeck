@@ -26,6 +26,7 @@ fn main() {
             let st = state::AppState::load(app.handle())?;
             let roots = st.roots();
             app.manage(st);
+            app.manage(protocol::PreviewStore::default());
             for root in roots {
                 if root.path.is_dir() {
                     commands::activate_root(app.handle(), &root);
@@ -60,6 +61,8 @@ fn main() {
         commands::reveal,
         commands::render_markdown,
         commands::markdown_css,
+        commands::set_preview,
+        commands::drop_preview,
         commands::highlight_code,
         commands::read_sheet,
         commands::write_sheet,
@@ -102,6 +105,8 @@ fn main() {
         commands::reveal,
         commands::render_markdown,
         commands::markdown_css,
+        commands::set_preview,
+        commands::drop_preview,
         commands::highlight_code,
         commands::read_sheet,
         commands::write_sheet,

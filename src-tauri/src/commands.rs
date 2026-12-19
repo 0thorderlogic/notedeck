@@ -12,7 +12,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::library::{self, check_name, move_path, unique_path, Node};
 use crate::state::{to_rel, AppState, Config, Root, TabRef};
-use crate::{convert, db, indexer, markdown, sheets, watcher};
+use crate::{convert, db, indexer, markdown, protocol, sheets, watcher};
 
 type R<T> = Result<T, String>;
 
@@ -392,6 +392,17 @@ pub fn reveal(app: AppHandle, state: State<AppState>, root: u32, path: String) -
 #[tauri::command]
 pub fn render_markdown(text: String) -> String {
     markdown::render(&text)
+}
+
+/// Stage HTML for a preview frame, served at `notefile://localhost/__preview/<token>`.
+#[tauri::command]
+pub fn set_preview(store: State<protocol::PreviewStore>, token: String, html: String) -> R<()> {
+    store.set(token, html)
+}
+
+#[tauri::command]
+pub fn drop_preview(store: State<protocol::PreviewStore>, token: String) {
+    store.remove(&token);
 }
 
 #[tauri::command]

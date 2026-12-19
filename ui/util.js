@@ -5,12 +5,21 @@ export const listen = (...a) => window.__TAURI__.event.listen(...a);
 
 const IS_WINDOWS = navigator.userAgent.includes("Windows");
 
+const NOTEFILE_BASE = IS_WINDOWS ? "http://notefile.localhost/" : "notefile://localhost/";
+
 /** URL served by the Rust `notefile` protocol for a library file. */
 export function fileUrl(root, path, query = "") {
   const enc = path.split("/").map(encodeURIComponent).join("/");
-  const base = IS_WINDOWS ? "http://notefile.localhost/" : "notefile://localhost/";
-  return `${base}${root}/${enc}${query ? "?" + query : ""}`;
+  return `${NOTEFILE_BASE}${root}/${enc}${query ? "?" + query : ""}`;
 }
+
+/** URL of HTML staged with the `set_preview` command (see protocol.rs). */
+export function previewUrl(token, version = 0) {
+  return `${NOTEFILE_BASE}__preview/${encodeURIComponent(token)}?v=${version}`;
+}
+
+/** Preview bridge as served by the `notefile` protocol, for note documents. */
+export const NOTE_BRIDGE_URL = `${NOTEFILE_BASE}__nd/frame-bridge.js`;
 
 /** URL of the folder containing `path` (with trailing slash), for <base href>. */
 export function dirUrl(root, path) {
