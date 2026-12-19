@@ -1,0 +1,31 @@
+[package]
+name = "notedeck"
+version = "0.1.0"
+description = "NoteDeck - a lightweight notes library for HTML, Markdown, PDF and Office files"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+walkdir = "2"
+notify-debouncer-mini = "0.4"
+comrak = { version = "0.29", default-features = false }
+pdf-extract = "0.7"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+calamine = "0.40"
+trash = "5"
+percent-encoding = "2"
+mime_guess = "2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

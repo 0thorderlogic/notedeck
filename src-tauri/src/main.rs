@@ -1,0 +1,101 @@
+// Hide the console window on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+mod convert;
+mod db;
+mod indexer;
+mod library;
+mod markdown;
+mod protocol;
+mod state;
+mod watcher;
+
+use tauri::Manager;
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .register_asynchronous_uri_scheme_protocol("notefile", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            std::thread::spawn(move || responder.respond(protocol::handle(&app, &request)));
+        })
+        .setup(|app| {
+            let st = state::AppState::load(app.handle())?;
+            let roots = st.roots();
+            app.manage(st);
+            for root in roots {
+                if root.path.is_dir() {
+                    commands::activate_root(app.handle(), &root);
+                }
+            }
+            #[cfg(debug_assertions)]
+            debug_eval_hook(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_config,
+            commands::set_settings,
+            commands::pick_folder,
+            commands::pick_files,
+            commands::add_root,
+            commands::remove_root,
+            commands::rename_root,
+            commands::list_tree,
+            commands::read_text,
+            commands::write_text,
+            commands::read_bytes,
+            commands::write_bytes,
+            commands::create_folder,
+            commands::create_note,
+            commands::rename_entry,
+            commands::move_entry,
+            commands::trash_entry,
+            commands::import_files,
+            commands::open_external,
+            commands::reveal,
+            commands::render_markdown,
+            commands::markdown_css,
+            commands::convert_to_pdf,
+            commands::has_libreoffice,
+            commands::search,
+            commands::get_meta,
+            commands::set_tags,
+            commands::toggle_favorite,
+            commands::touch_recent,
+            commands::overview,
+            commands::files_with_tag,
+            commands::reindex,
+            debug_log,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running NoteDeck");
+}
+
+/// Prints a message from the UI to stdout (used by the dev test hook).
+#[tauri::command]
+fn debug_log(msg: String) {
+    println!("[ui] {msg}");
+}
+
+/// Development only: when NOTEDECK_EVAL_FILE is set, run its contents in the
+/// main window every time the file changes. Compiled out of release builds.
+#[cfg(debug_assertions)]
+fn debug_eval_hook(app: tauri::AppHandle) {
+    let Ok(path) = std::env::var("NOTEDECK_EVAL_FILE") else { return };
+    std::thread::spawn(move || {
+        let mut last = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if modified.is_none() || modified == last {
+                continue;
+            }
+            last = modified;
+            if let (Ok(js), Some(w)) = (std::fs::read_to_string(&path), app.get_webview_window("main")) {
+                let _ = w.eval(&js);
+            }
+        }
+    });
+}
