@@ -70,6 +70,10 @@ backend today (`kind`, `source`, …) become `String` there; the JSON is identic
 
 - [x] Stage 1 (walking skeleton; release build verified under the app CSP)
 - [ ] Stage 2
-- [ ] Stage 3
-- [ ] Stage 4a  - [ ] 4b  - [ ] 4c  - [ ] 4d
+- [x] Stage 3 (shell)
+- [x] Stage 4a text viewers  - [x] 4b pdf + LaTeX, docx/pptx/office  - [x] 4c sheets  - [x] 4d LaTeX
+- Integration: all viewers render, find/word count/outline reach the shell, rapid switching is
+  panic-free (dev-hook probe). Tidy-up left: `text_util`, `latex_hl`, `latex_keys`, `latex_ui`
+  are `#[path]` modules (declare them in `viewers/mod.rs`); viewers report some errors through
+  the status bar or their own toast instead of `util::toast`.
 - [ ] Stage 5
