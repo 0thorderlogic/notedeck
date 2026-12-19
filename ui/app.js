@@ -3,7 +3,7 @@
 
 import {
   invoke, listen, esc, h, icon, kindIcon, debounce, toast, modal, promptText, confirmBox,
-  contextMenu, baseName, parentPath, fmtSize, fmtDate,
+  contextMenu, baseName, parentPath, fmtSize, fmtDate, setPreviewVars,
 } from "./util.js";
 import { openViewer, EDITABLE } from "./viewers.js";
 
@@ -80,7 +80,7 @@ async function init() {
   S.config = cfg;
   S.hasLibreOffice = !!hasLo;
   if (isDebug) {
-    window.__nd = { S, openEntry, setEdit, save, openSearch, revealInTree, logErr, toggleNotes, openFind };
+    window.__nd = { S, openEntry, setEdit, save, openSearch, revealInTree, logErr, toggleNotes, openFind, applyTheme, applyViewerTheme };
   }
 
   applyTheme();
@@ -119,11 +119,37 @@ async function init() {
   }
 }
 
+// CSS properties a custom theme set on <html>, so switching away can clear them.
+let themeProps = [];
+
+const customTheme = (value = S.config.theme) =>
+  value?.startsWith("custom:") ? (S.config.custom_themes || []).find((t) => `custom:${t.id}` === value) : null;
+
 function applyTheme() {
-  const t = S.config.theme === "system"
-    ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
-    : S.config.theme;
-  document.documentElement.dataset.theme = t;
+  const root = document.documentElement;
+  for (const p of themeProps) root.style.removeProperty(p);
+  themeProps = [];
+  const custom = customTheme();
+  const sys = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  const t = S.config.theme;
+  const pick = custom ? custom.base : t === "light" || t === "dark" ? t : sys;
+  root.dataset.theme = pick === "dark" ? "dark" : "light";
+  if (custom) {
+    // Values were validated by the backend (theme.rs); setProperty can't escape the declaration.
+    const set = (prop, value) => { root.style.setProperty(prop, value); themeProps.push(prop); };
+    for (const [prop, value] of Object.entries(custom.colors || {})) {
+      if (prop.startsWith("--") && CSS.supports("color", value)) set(prop, value);
+    }
+    if (custom.font_ui) set("--sans", `${custom.font_ui}, system-ui, sans-serif`);
+    if (custom.font_mono) set("--mono", `${custom.font_mono}, ui-monospace, monospace`);
+    if (custom.radius != null) set("--radius", `${custom.radius}px`);
+    const cs = getComputedStyle(root);
+    const v = (p) => cs.getPropertyValue(p).trim();
+    setPreviewVars({ bg: v("--bg"), fg: v("--fg"), muted: v("--fg-muted"), border: v("--border"), code: v("--bg-sunken"), link: v("--fg") });
+  } else {
+    setPreviewVars(null);
+  }
+  window.dispatchEvent(new Event("nd-theme"));
 }
 const theme = () => document.documentElement.dataset.theme;
 
@@ -1782,9 +1808,12 @@ async function openSettings() {
   const engineLabel = (name, label) => `${label}${name in have && !have[name] ? " — not installed" : ""}`;
   const r = await modal({
     title: "Settings",
-    message: `Libraries: ${S.config.roots.map((rt) => `<b>${esc(rt.name)}</b> <span class="muted">${esc(rt.path)}</span>`).join("<br>") || "none"}<br><span class="muted small">Right-click a library in the sidebar to rename or remove it.</span>`,
+    message: `Libraries: ${S.config.roots.map((rt) => `<b>${esc(rt.name)}</b> <span class="muted">${esc(rt.path)}</span>`).join("<br>") || "none"}<br><span class="muted small">Right-click a library in the sidebar to rename or remove it.</span><br><span class="muted small">Themes: import a JSON file with <code>name</code>, <code>base</code>, <code>colors</code>, <code>fonts</code> and <code>radius</code>. Examples are in the <code>themes</code> folder of the source.</span>`,
     fields: [
-      { name: "theme", label: "Theme", type: "select", value: S.config.theme, options: [{ value: "system", label: "Follow system" }, { value: "light", label: "Light" }, { value: "dark", label: "Dark" }] },
+      { name: "theme", label: "Theme", type: "select", value: S.config.theme, options: [
+        { value: "system", label: "Follow system" }, { value: "light", label: "Light" }, { value: "dark", label: "Dark" },
+        ...(S.config.custom_themes || []).map((t) => ({ value: `custom:${t.id}`, label: `${t.name} (custom, ${t.base})` })),
+      ] },
       { name: "font", label: "Editor font size", type: "select", value: String(S.config.font_size), options: [12, 13, 14, 15, 16, 18, 20, 22].map((n) => ({ value: String(n), label: n + " px" })) },
       { name: "defaultMode", label: "Default editor mode", type: "select", value: S.config.default_editor_mode || "view", options: [{ value: "view", label: "View (preview)" }, { value: "edit", label: "Edit" }] },
       { name: "autosave", label: "Autosave changes after 1.5s", type: "checkbox", value: S.config.autosave !== false },
@@ -1796,9 +1825,16 @@ async function openSettings() {
         { value: "lualatex", label: engineLabel("lualatex", "lualatex (installed TeX)") },
       ] },
     ],
-    buttons: [{ label: "Cancel", value: null }, { label: "Save", value: "ok", primary: true }],
+    buttons: [
+      { label: "Import theme…", value: "import", start: true },
+      ...(customTheme() ? [{ label: "Remove theme", value: "remove", start: true }] : []),
+      { label: "Cancel", value: null },
+      { label: "Save", value: "ok", primary: true },
+    ],
   });
   if (!r) return;
+  if (r.button === "import") return importTheme();
+  if (r.button === "remove") return removeTheme();
   const newTheme = r.values.theme;
   const newFont = +r.values.font;
   const newMode = r.values.defaultMode;
@@ -1822,6 +1858,38 @@ async function openSettings() {
   document.documentElement.style.setProperty("--editor-font", S.config.font_size + "px");
   applyTheme();
   applyViewerTheme();
+}
+
+async function selectTheme(value) {
+  await invoke("set_settings", { theme: value });
+  S.config.theme = value;
+  applyTheme();
+  applyViewerTheme();
+}
+
+async function importTheme() {
+  try {
+    const t = await invoke("import_theme");
+    if (t) {
+      S.config = await invoke("get_config");
+      await selectTheme(`custom:${t.id}`);
+      toast(`Theme "${t.name}" imported`);
+    }
+  } catch (e) {
+    toast(String(e), "error");
+  }
+  openSettings();
+}
+
+async function removeTheme() {
+  const t = customTheme();
+  if (t && await confirmBox("Remove theme", `Remove the custom theme "${t.name}"? The JSON file itself is not touched.`, "Remove", true)) {
+    await invoke("remove_theme", { id: t.id });
+    S.config = await invoke("get_config");
+    applyTheme();
+    applyViewerTheme();
+  }
+  openSettings();
 }
 
 // ================================================================== chrome: resizer, shortcuts

@@ -11,6 +11,7 @@ mod markdown;
 mod protocol;
 mod sheets;
 mod synctex;
+mod theme;
 mod state;
 mod watcher;
 
@@ -45,6 +46,8 @@ fn main() {
         commands::get_config,
         commands::set_settings,
         commands::pick_folder,
+        commands::import_theme,
+        commands::remove_theme,
         commands::pick_files,
         commands::add_root,
         commands::remove_root,
@@ -97,6 +100,8 @@ fn main() {
         commands::get_config,
         commands::set_settings,
         commands::pick_folder,
+        commands::import_theme,
+        commands::remove_theme,
         commands::pick_files,
         commands::add_root,
         commands::remove_root,

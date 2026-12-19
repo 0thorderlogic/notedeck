@@ -12,7 +12,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::library::{self, check_name, move_path, unique_path, Node};
 use crate::state::{to_rel, AppState, Config, Root, TabRef};
-use crate::{convert, db, indexer, latex, markdown, protocol, sheets, synctex, watcher};
+use crate::{convert, db, indexer, latex, markdown, protocol, sheets, synctex, theme, watcher};
 
 type R<T> = Result<T, String>;
 
@@ -88,7 +88,13 @@ pub fn set_settings(
     {
         let mut c = lock(&state.config);
         if let Some(t) = theme {
-            c.theme = t;
+            let known = match t.strip_prefix("custom:") {
+                Some(id) => c.custom_themes.iter().any(|ct| ct.id == id),
+                None => matches!(t.as_str(), "system" | "light" | "dark"),
+            };
+            if known {
+                c.theme = t;
+            }
         }
         if let Some(f) = font_size {
             c.font_size = f.clamp(10, 28);
@@ -109,6 +115,62 @@ pub fn set_settings(
             if latex::ENGINES.contains(&engine.as_str()) {
                 c.latex_engine = engine;
             }
+        }
+    }
+    state.save_config()
+}
+
+/// Let the user pick a theme JSON file, validate it and store it in the config.
+/// Returns `None` when the dialog is cancelled. Importing a theme with the same name
+/// as an existing one replaces it (and keeps its id, so a selection stays valid).
+#[tauri::command]
+pub async fn import_theme(app: AppHandle, state: State<'_, AppState>) -> R<Option<theme::CustomTheme>> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Import a theme")
+            .add_filter("Theme", &["json"])
+            .blocking_pick_file()
+            .and_then(|p| p.into_path().ok())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(path) = picked else { return Ok(None) };
+    let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > theme::MAX_THEME_BYTES {
+        return Err("Choose a theme .json file under 64 KB".into());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("Can't read the file: {e}"))?;
+    let saved = {
+        let mut c = lock(&state.config);
+        let ids: Vec<String> = c.custom_themes.iter().map(|t| t.id.clone()).collect();
+        let mut t = theme::parse_theme(&text, &ids)?;
+        match c.custom_themes.iter().position(|old| old.name.eq_ignore_ascii_case(&t.name)) {
+            Some(i) => {
+                t.id = c.custom_themes[i].id.clone();
+                c.custom_themes[i] = t.clone();
+            }
+            None => {
+                if c.custom_themes.len() >= theme::MAX_THEMES {
+                    return Err(format!("You can keep at most {} custom themes", theme::MAX_THEMES));
+                }
+                c.custom_themes.push(t.clone());
+            }
+        }
+        t
+    };
+    state.save_config()?;
+    Ok(Some(saved))
+}
+
+/// Forget a custom theme. If it was selected, fall back to following the system.
+#[tauri::command]
+pub fn remove_theme(state: State<AppState>, id: String) -> R<()> {
+    {
+        let mut c = lock(&state.config);
+        c.custom_themes.retain(|t| t.id != id);
+        if c.theme == format!("custom:{id}") {
+            c.theme = "system".into();
         }
     }
     state.save_config()

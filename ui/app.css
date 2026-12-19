@@ -1372,10 +1372,7 @@ mark.nd-find-hit.nd-find-active,
   border-color: var(--accent);
 }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
-.modal-actions .btn.start { margin-right: auto; }
-.modal-actions .btn.start + .btn.start { margin-left: -8px; margin-right: auto; }
-.modal-hint { margin: -4px 0 12px; font-size: 12px; color: var(--fg-faint); line-height: 1.5; }
-.modal-hint code { font: 11px var(--mono); }
+.modal-actions .btn.start + .btn:not(.start) { margin-left: auto; }
 
 .ctx-menu {
   position: fixed;
@@ -1483,20 +1480,20 @@ body.is-dragging, body.is-dragging * { cursor: grabbing !important; }
 
 /* ---------------------------------------------------------- LaTeX */
 :root {
-  --tex-cmd: #4f46e5;
+  --tex-cmd: #1d5fbf;
   --tex-env: #0f766e;
   --tex-math: #b45309;
   --tex-delim: #c2410c;
-  --tex-brace: #64748b;
-  --tex-comment: #94a3b8;
+  --tex-brace: #737373;
+  --tex-comment: #8a8a8a;
 }
 html[data-theme="dark"] {
-  --tex-cmd: #a5b4fc;
+  --tex-cmd: #8ab4f0;
   --tex-env: #5eead4;
   --tex-math: #fbbf24;
   --tex-delim: #fb923c;
-  --tex-brace: #94a3b8;
-  --tex-comment: #6b7280;
+  --tex-brace: #a3a3a3;
+  --tex-comment: #767676;
 }
 .tex-split .split-edit { position: relative; }
 .tex-edit-area { position: relative; flex: 1; min-height: 0; }

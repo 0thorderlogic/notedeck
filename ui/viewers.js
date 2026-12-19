@@ -14,7 +14,7 @@
 //   onFindCount?({ current, total }), setStatus(text)
 // }
 
-import { invoke, fileUrl, dirUrl, previewUrl, NOTE_BRIDGE_URL, esc, h, debounce, extOf, baseName, icon, toast } from "./util.js";
+import { invoke, fileUrl, dirUrl, previewUrl, NOTE_BRIDGE_URL, esc, h, debounce, extOf, baseName, icon, toast, previewVars } from "./util.js";
 import { latexEditor, latexView } from "./latex.js";
 
 const SANDBOX = "allow-scripts allow-popups allow-forms allow-modals allow-downloads";
@@ -374,7 +374,7 @@ async function markdownView(ctx) {
 
   const pf = frame(null, { srcdoc: buildMdDoc(body, mdCss, currentTheme, dirUrl(ctx.root, currentPath), token) });
   pf.addEventListener("load", () => {
-    try { pf.contentWindow?.postMessage({ nd: true, token, type: "theme", theme: currentTheme }, "*"); } catch { /* ignore */ }
+    try { pf.contentWindow?.postMessage({ nd: true, token, type: "theme", theme: currentTheme, vars: previewVars() }, "*"); } catch { /* ignore */ }
   }, { once: true });
   ctx.el.appendChild(pf);
 
@@ -398,7 +398,7 @@ async function markdownView(ctx) {
     },
     setTheme(newTheme) {
       currentTheme = newTheme;
-      post({ type: "theme", theme: newTheme });
+      post({ type: "theme", theme: newTheme, vars: previewVars() });
     },
     getWordStats: () => stats,
     getOutline: () => outline,
@@ -538,7 +538,7 @@ function splitEditor(ctx, text, { mode, getPath, setPath, toolbar }) {
         pf = frame(null, { srcdoc: buildMdDoc(body, mdCss, currentTheme, base, token) });
         pf.addEventListener("load", () => {
           frameReady = true;
-          post({ type: "theme", theme: currentTheme });
+          post({ type: "theme", theme: currentTheme, vars: previewVars() });
           if (pendingHtml != null) {
             post({ type: "html", html: pendingHtml, scrollRatio: scrollSync ? ratioOfTa() : null });
             pendingHtml = null;
@@ -645,7 +645,7 @@ function splitEditor(ctx, text, { mode, getPath, setPath, toolbar }) {
     },
     setTheme(newTheme) {
       currentTheme = newTheme;
-      if (isMd) post({ type: "theme", theme: newTheme });
+      if (isMd) post({ type: "theme", theme: newTheme, vars: previewVars() });
     },
     getWordStats: () => (isMd ? computeWordStats(ta.value, true) : null),
     getOutline: () => (isMd ? extractMarkdownOutline(ta.value) : []),

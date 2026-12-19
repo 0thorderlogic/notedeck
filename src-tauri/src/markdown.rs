@@ -34,7 +34,8 @@ fn pick_theme(theme: &str) -> &'static Theme {
     let ts = theme_set();
     if theme == "dark" {
         ts.themes
-            .get("base16-ocean.dark")
+            .get("base16-eighties.dark")
+            .or_else(|| ts.themes.get("base16-ocean.dark"))
             .or_else(|| ts.themes.values().next())
             .expect("syntect has default themes")
     } else {
@@ -311,9 +312,9 @@ pub fn highlight_code(path: &str, text: &str, theme: &str) -> String {
         && syntax.name != "Plain Text";
 
     let (bg, fg) = if theme == "dark" {
-        ("#16181c", "#e6edf3")
+        ("var(--bg, #141415)", "var(--fg, #ededed)")
     } else {
-        ("#ffffff", "#1f2328")
+        ("var(--bg, #ffffff)", "var(--fg, #171717)")
     };
     let ln_width = line_count.to_string().len().max(2);
     let ln_style = format!(
@@ -364,15 +365,16 @@ pub fn highlight_code(path: &str, text: &str, theme: &str) -> String {
 }
 
 const BASE_CSS: &str = r#"
-:root { color-scheme: light dark; --fg:#1f2328; --bg:#ffffff; --muted:#656d76; --border:#d0d7de; --code:#f6f8fa; --link:#0969da; }
-html[data-theme=dark] { --fg:#e6edf3; --bg:#16181c; --muted:#9198a1; --border:#2b2e36; --code:#1e2128; --link:#58a6ff; }
+:root { color-scheme: light dark; --fg:#171717; --bg:#ffffff; --muted:#525252; --border:#e5e5e5; --code:#f4f4f5; --link:#171717; --check:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 8.5l3 3 6-6.5' stroke='white' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+html[data-theme=dark] { --fg:#ededed; --bg:#141415; --muted:#a3a3a3; --border:#2a2a2c; --code:#1c1c1e; --link:#ededed; --check:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 8.5l3 3 6-6.5' stroke='%23141415' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
 html { background: var(--bg); }
 body { color: var(--fg); background: var(--bg); font: 16px/1.65 system-ui, -apple-system, "Segoe UI", Ubuntu, Cantarell, sans-serif;
        max-width: 860px; margin: 0 auto; padding: 2rem 2.2rem 4rem; word-wrap: break-word; }
 h1,h2,h3,h4 { line-height: 1.25; margin: 1.6em 0 .6em; }
 h1 { font-size: 2em; border-bottom: 1px solid var(--border); padding-bottom: .3em; margin-top: .4em; }
 h2 { font-size: 1.5em; border-bottom: 1px solid var(--border); padding-bottom: .3em; }
-a { color: var(--link); }
+a { color: var(--link); text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 2px; }
+a:hover { text-decoration-color: currentColor; }
 code, pre { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", "DejaVu Sans Mono", monospace; font-size: .9em; }
 code { background: var(--code); padding: .15em .35em; border-radius: 5px; }
 pre { background: var(--code); padding: 1em; border-radius: 8px; overflow: auto; }
@@ -387,7 +389,7 @@ ul.contains-task-list, li:has(> input[type=checkbox]) { list-style: none; }
 ul:has(> li > input[type=checkbox]) { padding-left: 1.2em; }
 li input[type=checkbox] { appearance: none; width: 1em; height: 1em; margin: 0 .45em 0 -1.3em; vertical-align: -.15em;
   border: 1.5px solid var(--muted); border-radius: 4px; background: var(--bg); }
-li input[type=checkbox]:checked { background: var(--link) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 8.5l3 3 6-6.5' stroke='white' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/100% no-repeat; border-color: var(--link); }
+li input[type=checkbox]:checked { background: var(--fg) var(--check) center/100% no-repeat; border-color: var(--fg); }
 .katex-display, .nd-math-block { overflow-x: auto; overflow-y: hidden; }
 .nd-math-block { margin: 1em 0; text-align: center; }
 "#;

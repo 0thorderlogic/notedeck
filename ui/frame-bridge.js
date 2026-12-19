@@ -208,6 +208,14 @@
       renderMath(restore);
     } else if (d.type === "theme") {
       document.documentElement.dataset.theme = d.theme;
+      // Custom theme colours for the Markdown page (validated by the app; checked again here).
+      var keys = ["bg", "fg", "muted", "border", "code", "link"];
+      var rs = document.documentElement.style;
+      for (var ki = 0; ki < keys.length; ki++) {
+        var v = d.vars && d.vars[keys[ki]];
+        if (typeof v === "string" && v.length <= 64 && /^(#[0-9a-f]{3,8}|(rgb|hsl)a?\([0-9a-z.,%\/ -]+\)|[a-z]+)$/i.test(v) && !/url|var|calc|expression/i.test(v)) rs.setProperty("--" + keys[ki], v);
+        else rs.removeProperty("--" + keys[ki]);
+      }
     } else if (d.type === "css") {
       var st = document.getElementById("nd-md-css");
       if (st) st.textContent = d.css;

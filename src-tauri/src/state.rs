@@ -56,6 +56,9 @@ pub struct Config {
     /// "auto" | "tectonic" | "pdflatex" | "xelatex" | "lualatex"
     #[serde(default = "default_latex_engine")]
     pub latex_engine: String,
+    /// Themes imported from JSON files; `theme` selects one as `custom:<id>`.
+    #[serde(default)]
+    pub custom_themes: Vec<crate::theme::CustomTheme>,
 }
 
 impl Default for Config {
@@ -70,6 +73,7 @@ impl Default for Config {
             default_editor_mode: default_editor_mode(),
             open_tabs: Vec::new(),
             latex_engine: default_latex_engine(),
+            custom_themes: Vec::new(),
         }
     }
 }

@@ -1,0 +1,20 @@
+{
+  "name": "Paper",
+  "base": "light",
+  "colors": {
+    "bg": "#f7f4ee",
+    "sidebar": "#f0ebe2",
+    "surface": "#fdfbf7",
+    "sunken": "#efe9df",
+    "text": "#1f1b16",
+    "textMuted": "#5e554a",
+    "textFaint": "#7b7266",
+    "border": "#e4ddd1",
+    "borderStrong": "#d3c9ba",
+    "accent": "#8a4b2a",
+    "accentText": "#ffffff",
+    "accentSoft": "rgba(138, 75, 42, 0.1)"
+  },
+  "fonts": { "ui": "IBM Plex Sans, Inter, sans-serif", "mono": "IBM Plex Mono, JetBrains Mono, monospace" },
+  "radius": 6
+}

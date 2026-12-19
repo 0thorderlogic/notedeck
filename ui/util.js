@@ -120,6 +120,11 @@ const P = {
   sortDesc: '<path d="m6 9 6 6 6-6"/>',
 };
 
+// Colours a custom theme passes into Markdown preview frames (null = built-in palette).
+let previewVarsValue = null;
+export const previewVars = () => previewVarsValue;
+export function setPreviewVars(v) { previewVarsValue = v; }
+
 export function icon(name, cls = "") {
   return `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${P[name] || P.file}</svg>`;
 }
@@ -164,7 +169,7 @@ export function modal({ title, message = "", fields = [], buttons = [{ label: "C
         })
         .join("")}
       <div class="modal-actions">${buttons
-        .map((b, i) => `<button type="${b.primary ? "submit" : "button"}" data-i="${i}" class="btn ${b.primary ? "primary" : ""} ${b.danger ? "danger" : ""}">${esc(b.label)}</button>`)
+        .map((b, i) => `<button type="${b.primary ? "submit" : "button"}" data-i="${i}" class="btn ${b.primary ? "primary" : ""} ${b.danger ? "danger" : ""} ${b.start ? "start" : ""}">${esc(b.label)}</button>`)
         .join("")}</div>
     </form></div>`);
     const form = el.querySelector("form");

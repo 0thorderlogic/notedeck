@@ -512,7 +512,8 @@ export async function latexEditor(ctx) {
   };
   const syncGeometry = () => {
     if (!ta.isConnected) return;
-    const key = `${devicePixelRatio}|${getComputedStyle(ta).fontSize}|${getComputedStyle(ta).lineHeight}`;
+    const cs = getComputedStyle(ta);
+    const key = `${devicePixelRatio}|${cs.fontSize}|${cs.lineHeight}|${cs.fontFamily}`;
     if (key !== geomKey) {
       geomKey = key;
       calibrate();
@@ -527,6 +528,8 @@ export async function latexEditor(ctx) {
   const ro = new ResizeObserver(syncGeometry);
   ro.observe(ta);
   window.addEventListener("resize", syncGeometry);
+  // A custom theme can change the mono font, and with it the line pitch.
+  window.addEventListener("nd-theme", syncGeometry);
 
   function gotoLine(line) {
     const off = lineStartOffset(ta.value, line);
@@ -660,6 +663,7 @@ export async function latexEditor(ctx) {
       destroyed = true;
       ro.disconnect();
       window.removeEventListener("resize", syncGeometry);
+      window.removeEventListener("nd-theme", syncGeometry);
       clearTimeout(timer);
       if (state.job) invoke("latex_cancel", { job: state.job }).catch(() => {});
       pdf?.destroy();
