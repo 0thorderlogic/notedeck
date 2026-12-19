@@ -1,16 +1,19 @@
-//! App state (port of `S` in `ui/app.js`) as Leptos signals, provided through context.
+//! App state (port of `S` in `ui/app.js`) as Leptos signals, passed around as a `Copy` handle.
 //!
-//! Contract for every UI module: get it with `use_store()`; never keep a second copy of these
-//! values. Keys of open folders are `key(root, path)` strings, stored under the same
-//! localStorage keys as the JS UI ("expanded", "collapsedRoots") so both UIs share them.
+//! Contract for every UI module: get it with `use_store()` (components) or capture the `Store`
+//! value in closures and async blocks (context is not available there); never keep a second
+//! copy of these values. Keys of open folders are `key(root, path)` strings, stored under the
+//! same localStorage keys as the JS UI ("expanded", "collapsedRoots") so both UIs share them.
 
 use std::collections::{HashMap, HashSet};
 
+use leptos::leptos_dom::helpers::TimeoutHandle;
 use leptos::prelude::*;
-use notedeck_types::{Config, Node};
+use notedeck_types::{Config, HeadingItem, Node, WordStats};
+use serde::Deserialize;
 
-use crate::util::{storage_get, storage_set};
-use crate::viewers::ViewerApi;
+use crate::util::{storage_get, storage_set, Timer};
+use crate::viewers::{FindCount, ViewerApi};
 
 /// What the main area shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +35,98 @@ pub fn key(root: u32, path: &str) -> String {
     format!("{root}:{path}")
 }
 
+/// What is rendered inside `#viewer`. `File(epoch)` is a viewer mount; bumping the epoch
+/// remounts it (open, edit/view switch, external change).
+#[derive(Clone, Debug, PartialEq)]
+pub enum MainView {
+    Home,
+    Folder,
+    Tag(String),
+    File(u64),
+    Missing(String),
+}
+
+/// One open tab / one history entry (`{root, path, kind, isDir}`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub root: u32,
+    pub path: String,
+    pub kind: String,
+    pub is_dir: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hist {
+    Entry(Target),
+    Tag(String),
+}
+
+// ------------------------------------------------------------------ backend structs
+
+/// `commands::Entry` (favorites / recent / tag results).
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct OvEntry {
+    pub root: u32,
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+}
+
+/// `commands::Overview`.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Overview {
+    pub favorites: Vec<OvEntry>,
+    pub recent: Vec<OvEntry>,
+    pub tags: Vec<(String, i64)>,
+}
+
+/// `commands::Meta`.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Meta {
+    pub tags: Vec<String>,
+    pub favorite: bool,
+    pub has_note: bool,
+}
+
+/// `commands::SearchResult`.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    pub root: u32,
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub is_dir: bool,
+    #[serde(default)]
+    pub snippet: Option<String>,
+    #[serde(default)]
+    pub source: String,
+}
+
+/// Row of the search palette.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchRow {
+    pub root: u32,
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub is_dir: bool,
+    pub snippet: Option<String>,
+    pub source: String,
+    pub section: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortCol {
+    Name,
+    Type,
+    Size,
+    Modified,
+}
+
+// ------------------------------------------------------------------ the store
+
 #[derive(Clone, Copy)]
 pub struct Store {
     pub config: RwSignal<Config>,
@@ -46,6 +141,72 @@ pub struct Store {
     pub edit: RwSignal<bool>,
     /// The open viewer's controller (find, save, outline …), set by the viewer when it mounts.
     pub viewer: StoredValue<Option<ViewerApi>, LocalStorage>,
+
+    // --- shell
+    pub main: RwSignal<MainView>,
+    pub viewer_class: RwSignal<String>,
+    pub epoch: StoredValue<u64>,
+    pub has_libreoffice: RwSignal<bool>,
+    /// Resolved "light" | "dark" (feeds `ViewerCtx.theme`).
+    pub theme: RwSignal<String>,
+    pub preview_vars: RwSignal<Option<serde_json::Value>>,
+    pub theme_props: StoredValue<Vec<String>>,
+    pub overview: RwSignal<Overview>,
+    pub meta: RwSignal<Meta>,
+    pub modified: StoredValue<i64>,
+    pub sidebar_collapsed: RwSignal<bool>,
+    pub kb_focus: RwSignal<String>,
+    pub just_dragged: StoredValue<bool>,
+    pub drop_overlay: RwSignal<Option<String>>,
+
+    // tabs and history
+    pub tabs: RwSignal<Vec<Target>>,
+    pub history: RwSignal<Vec<Hist>>,
+    pub hist_idx: RwSignal<i32>,
+    pub navigating: StoredValue<bool>,
+
+    // folder view
+    pub folder_sort: RwSignal<(SortCol, bool)>,
+    pub folder_filter: RwSignal<String>,
+
+    // status bar
+    pub words: RwSignal<Option<WordStats>>,
+    pub saved_hint: RwSignal<String>,
+
+    // find / outline
+    pub find_open: RwSignal<bool>,
+    pub find_query: RwSignal<String>,
+    pub find_count: RwSignal<Option<FindCount>>,
+    pub outline_open: RwSignal<bool>,
+    pub outline_items: RwSignal<Vec<HeadingItem>>,
+
+    // companion notes
+    pub notes_open: RwSignal<bool>,
+    pub notes_preview: RwSignal<bool>,
+    pub notes_target: RwSignal<Option<(u32, String)>>,
+    pub notes_body: RwSignal<String>,
+    pub notes_dirty: StoredValue<bool>,
+    pub notes_status: RwSignal<String>,
+    pub notes_html: RwSignal<String>,
+    pub notes_width: RwSignal<u32>,
+    pub notes_timer: StoredValue<Timer, LocalStorage>,
+
+    // autosave
+    pub autosave_timer: StoredValue<Timer, LocalStorage>,
+    pub saving_now: StoredValue<bool>,
+    pub reload_timers: StoredValue<HashMap<u32, TimeoutHandle>>,
+
+    // search palette
+    pub search_open: RwSignal<bool>,
+    pub search_results: RwSignal<Vec<SearchRow>>,
+    pub search_sel: RwSignal<usize>,
+    pub search_query: RwSignal<String>,
+    pub search_timer: StoredValue<Timer, LocalStorage>,
+    pub persist_timer: StoredValue<Timer, LocalStorage>,
+}
+
+fn ls_flag(k: &str) -> bool {
+    storage_get(k).as_deref() == Some("1")
 }
 
 impl Store {
@@ -56,6 +217,7 @@ impl Store {
         let collapsed: HashSet<u32> = storage_get("collapsedRoots")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let notes_w = storage_get("notesWidth").and_then(|s| s.parse::<u32>().ok()).filter(|w| *w > 0).unwrap_or(340);
         Store {
             config: RwSignal::new(Config::default()),
             trees: RwSignal::new(HashMap::new()),
@@ -66,6 +228,51 @@ impl Store {
             dirty: RwSignal::new(false),
             edit: RwSignal::new(false),
             viewer: StoredValue::new_local(None),
+            main: RwSignal::new(MainView::Home),
+            viewer_class: RwSignal::new("viewer".into()),
+            epoch: StoredValue::new(0),
+            has_libreoffice: RwSignal::new(false),
+            theme: RwSignal::new("light".into()),
+            preview_vars: RwSignal::new(None),
+            theme_props: StoredValue::new(Vec::new()),
+            overview: RwSignal::new(Overview::default()),
+            meta: RwSignal::new(Meta::default()),
+            modified: StoredValue::new(0),
+            sidebar_collapsed: RwSignal::new(ls_flag("sidebarCollapsed")),
+            kb_focus: RwSignal::new(String::new()),
+            just_dragged: StoredValue::new(false),
+            drop_overlay: RwSignal::new(None),
+            tabs: RwSignal::new(Vec::new()),
+            history: RwSignal::new(Vec::new()),
+            hist_idx: RwSignal::new(-1),
+            navigating: StoredValue::new(false),
+            folder_sort: RwSignal::new((SortCol::Name, true)),
+            folder_filter: RwSignal::new(String::new()),
+            words: RwSignal::new(None),
+            saved_hint: RwSignal::new(String::new()),
+            find_open: RwSignal::new(false),
+            find_query: RwSignal::new(String::new()),
+            find_count: RwSignal::new(None),
+            outline_open: RwSignal::new(false),
+            outline_items: RwSignal::new(Vec::new()),
+            notes_open: RwSignal::new(ls_flag("notesOpen")),
+            notes_preview: RwSignal::new(false),
+            notes_target: RwSignal::new(None),
+            notes_body: RwSignal::new(String::new()),
+            notes_dirty: StoredValue::new(false),
+            notes_status: RwSignal::new("Ready".into()),
+            notes_html: RwSignal::new(String::new()),
+            notes_width: RwSignal::new(notes_w.clamp(280, 480)),
+            notes_timer: StoredValue::new_local(Timer::new()),
+            autosave_timer: StoredValue::new_local(Timer::new()),
+            saving_now: StoredValue::new(false),
+            reload_timers: StoredValue::new(HashMap::new()),
+            search_open: RwSignal::new(false),
+            search_results: RwSignal::new(Vec::new()),
+            search_sel: RwSignal::new(0),
+            search_query: RwSignal::new(String::new()),
+            search_timer: StoredValue::new_local(Timer::new()),
+            persist_timer: StoredValue::new_local(Timer::new()),
         }
     }
 
@@ -76,8 +283,27 @@ impl Store {
         storage_set("collapsedRoots", &serde_json::to_string(&cr).unwrap_or_default());
     }
 
-    /// Find a node in the loaded trees.
+    pub fn root_name(&self, id: u32) -> String {
+        self.config
+            .with_untracked(|c| c.roots.iter().find(|r| r.id == id).map(|r| r.name.clone()))
+            .unwrap_or_else(|| "Library".into())
+    }
+
+    /// Find a node in the loaded trees. `path == ""` is the library root as a synthetic folder
+    /// (`findNode` in app.js), so opening a library root works.
     pub fn find_node(&self, root: u32, path: &str) -> Option<Node> {
+        if path.is_empty() {
+            let children = self.trees.with_untracked(|t| t.get(&root).cloned()).unwrap_or_default();
+            return Some(Node {
+                name: self.root_name(root),
+                path: String::new(),
+                is_dir: true,
+                kind: "folder".into(),
+                size: 0,
+                modified: 0,
+                children: Some(children),
+            });
+        }
         fn walk(nodes: &[Node], path: &str) -> Option<Node> {
             for n in nodes {
                 if n.path == path {
@@ -92,6 +318,30 @@ impl Store {
             None
         }
         self.trees.with_untracked(|t| t.get(&root).and_then(|nodes| walk(nodes, path)))
+    }
+
+    /// The open entry as a tab/history target.
+    pub fn current_target(&self) -> Option<Target> {
+        match self.current.get_untracked() {
+            Some(Current::Entry { root, path, kind, is_dir }) => Some(Target { root, path, kind, is_dir }),
+            _ => None,
+        }
+    }
+
+    /// True when `(root, path)` is the open entry.
+    pub fn is_current(&self, root: u32, path: &str) -> bool {
+        self.current.with_untracked(|c| matches!(c, Some(Current::Entry { root: r, path: p, .. }) if *r == root && p == path))
+    }
+
+    pub fn next_epoch(&self) -> u64 {
+        let e = self.epoch.get_value() + 1;
+        self.epoch.set_value(e);
+        e
+    }
+
+    /// Whether the viewer mounted for `epoch` is still the live one (callback guard).
+    pub fn epoch_live(&self, epoch: u64) -> bool {
+        self.main.get_untracked() == MainView::File(epoch)
     }
 }
 

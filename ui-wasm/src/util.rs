@@ -1,6 +1,23 @@
 //! Port of `ui/util.js`: notefile URLs, escaping, small path helpers and the icon set.
 
-use wasm_bindgen::JsValue;
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use leptos::leptos_dom::helpers::{set_timeout_with_handle, TimeoutHandle};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::{JsCast, JsValue};
+
+#[allow(unused_imports)]
+pub use crate::dialogs::{
+    close_menu, confirm_box, context_menu, modal, prompt_text, toast, Btn, CtxItem, Field, FieldKind, ModalResult,
+    ModalSpec,
+};
 
 /// Lucide-style icon paths (MIT), generated from `ui/util.js` so both UIs draw the same icons.
 pub fn icon_paths(name: &str) -> &'static str {
@@ -146,4 +163,307 @@ pub fn storage_set(k: &str, v: &str) {
 
 pub fn log(msg: &str) {
     web_sys::console::log_1(&JsValue::from_str(msg));
+}
+
+// ---------------------------------------------------------------- DOM + JS helpers
+
+pub fn document() -> web_sys::Document {
+    web_sys::window().and_then(|w| w.document()).expect("document")
+}
+
+pub fn by_id(id: &str) -> Option<web_sys::Element> {
+    document().get_element_by_id(id)
+}
+
+/// `selector` against the whole document.
+pub fn query(selector: &str) -> Option<web_sys::Element> {
+    document().query_selector(selector).ok().flatten()
+}
+
+/// Call `obj[method](...args)` through Reflect (for JS APIs web-sys has no binding for).
+pub fn js_call(obj: &JsValue, method: &str, args: &[JsValue]) -> Option<JsValue> {
+    let f = js_sys::Reflect::get(obj, &JsValue::from_str(method)).ok()?;
+    let f: js_sys::Function = f.dyn_into().ok()?;
+    let arr = js_sys::Array::new();
+    for a in args {
+        arr.push(a);
+    }
+    f.apply(obj, &arr).ok()
+}
+
+pub fn js_obj(pairs: &[(&str, &str)]) -> JsValue {
+    let o = js_sys::Object::new();
+    for (k, v) in pairs {
+        let _ = js_sys::Reflect::set(&o, &JsValue::from_str(k), &JsValue::from_str(v));
+    }
+    o.into()
+}
+
+/// `Date#toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"})`.
+pub fn time_hm() -> String {
+    let d = js_sys::Date::new_0();
+    js_call(&d, "toLocaleTimeString", &[js_sys::Array::new().into(), js_obj(&[("hour", "2-digit"), ("minute", "2-digit")])])
+        .and_then(|v| v.as_string())
+        .unwrap_or_default()
+}
+
+/// `n.toLocaleString()`.
+pub fn locale_num(n: usize) -> String {
+    js_call(&JsValue::from_f64(n as f64), "toLocaleString", &[]).and_then(|v| v.as_string()).unwrap_or_else(|| n.to_string())
+}
+
+/// Sizes as `util.js::fmtSize`.
+pub fn fmt_size(n: u64) -> String {
+    if n == 0 {
+        return "\u{2014}".into();
+    }
+    let u = ["B", "KB", "MB", "GB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < u.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{} {}", v as u64, u[i]) } else { format!("{v:.1} {}", u[i]) }
+}
+
+/// Dates as `util.js::fmtDate`: today shows the time, other days the date.
+pub fn fmt_date(secs: i64) -> String {
+    if secs == 0 {
+        return "\u{2014}".into();
+    }
+    let d = js_sys::Date::new(&JsValue::from_f64(secs as f64 * 1000.0));
+    let today = js_sys::Date::new_0();
+    let ds = |x: &js_sys::Date| js_call(x, "toDateString", &[]).and_then(|v| v.as_string()).unwrap_or_default();
+    if ds(&d) == ds(&today) {
+        js_call(&d, "toLocaleTimeString", &[js_sys::Array::new().into(), js_obj(&[("hour", "2-digit"), ("minute", "2-digit")])])
+            .and_then(|v| v.as_string())
+            .unwrap_or_default()
+    } else {
+        js_call(
+            &d,
+            "toLocaleDateString",
+            &[js_sys::Array::new().into(), js_obj(&[("year", "numeric"), ("month", "short"), ("day", "numeric")])],
+        )
+        .and_then(|v| v.as_string())
+        .unwrap_or_default()
+    }
+}
+
+/// Display name of a file kind (`KIND_LABEL` in app.js).
+pub fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "folder" => "Folder",
+        "html" => "HTML",
+        "markdown" => "Markdown",
+        "latex" => "LaTeX",
+        "pdf" => "PDF",
+        "docx" => "Word",
+        "sheet" => "Spreadsheet",
+        "pptx" => "PowerPoint",
+        "office" => "Document",
+        "image" => "Image",
+        "text" => "Text",
+        _ => "File",
+    }
+}
+
+/// `a.localeCompare(b, undefined, {numeric: true, sensitivity: "base"})`.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let opts = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&opts, &"numeric".into(), &JsValue::TRUE);
+    let _ = js_sys::Reflect::set(&opts, &"sensitivity".into(), &"base".into());
+    let r = js_sys::JsString::from(a).locale_compare(b, &js_sys::Array::new(), &opts);
+    r.cmp(&0)
+}
+
+/// `setTimeout` with a cancel handle.
+pub fn timeout(ms: u64, f: impl FnOnce() + 'static) -> Option<TimeoutHandle> {
+    set_timeout_with_handle(f, Duration::from_millis(ms)).ok()
+}
+
+/// Restartable single timer (`clearTimeout` + `setTimeout`), stored in a signal-free cell.
+#[derive(Clone, Default)]
+pub struct Timer(Rc<RefCell<Option<TimeoutHandle>>>);
+
+impl Timer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn clear(&self) {
+        if let Some(h) = self.0.borrow_mut().take() {
+            h.clear();
+        }
+    }
+    pub fn set(&self, ms: u64, f: impl FnOnce() + 'static) {
+        self.clear();
+        let slot = self.0.clone();
+        *self.0.borrow_mut() = timeout(ms, move || {
+            slot.borrow_mut().take();
+            f();
+        });
+    }
+}
+
+/// A one-shot channel for awaiting UI results (modal dialogs) without extra crates.
+pub struct Sender<T>(Rc<RefCell<OneShot<T>>>);
+pub struct Receiver<T>(Rc<RefCell<OneShot<T>>>);
+struct OneShot<T> {
+    value: Option<T>,
+    waker: Option<Waker>,
+}
+
+pub fn oneshot<T>() -> (Sender<T>, Receiver<T>) {
+    let s = Rc::new(RefCell::new(OneShot { value: None, waker: None }));
+    (Sender(s.clone()), Receiver(s))
+}
+
+impl<T> Sender<T> {
+    pub fn send(self, v: T) {
+        let w = {
+            let mut s = self.0.borrow_mut();
+            s.value = Some(v);
+            s.waker.take()
+        };
+        if let Some(w) = w {
+            w.wake();
+        }
+    }
+}
+
+impl<T> Future for Receiver<T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        let mut s = self.0.borrow_mut();
+        match s.value.take() {
+            Some(v) => Poll::Ready(v),
+            None => {
+                s.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- icon views
+
+/// An `<svg class="ic …">` element (same markup as `util.js::icon`), as a real SVG node.
+pub fn icon_view(name: &str, cls: &str) -> impl IntoView {
+    view! {
+        <svg class=format!("ic {cls}") viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" inner_html=icon_paths(name)></svg>
+    }
+}
+
+/// `kindIcon(kind, open)` as a view; `open` is read reactively for folders.
+pub fn kind_icon_view(kind: String, open: impl Fn() -> bool + Send + Sync + 'static) -> impl IntoView {
+    move || {
+        let k = kind.clone();
+        let name = icon_name_for_kind(&k, open());
+        icon_view(name, &format!("k-{k}"))
+    }
+}
+
+fn icon_name_for_kind(kind: &str, open: bool) -> &'static str {
+    match kind {
+        "folder" if open => "folderOpen",
+        "folder" => "folder",
+        "html" => "code",
+        "markdown" => "md",
+        "pdf" => "pdf",
+        "latex" => "tex",
+        "docx" | "office" => "doc",
+        "sheet" => "sheet",
+        "pptx" => "slides",
+        "image" => "image",
+        "text" => "text",
+        _ => "file",
+    }
+}
+
+pub fn kind_icon_static(kind: &str) -> impl IntoView {
+    icon_view(icon_name_for_kind(kind, false), &format!("k-{kind}"))
+}
+
+pub fn request_frame(f: impl FnOnce() + 'static) {
+    leptos::leptos_dom::helpers::request_animation_frame(f);
+}
+
+/// Wait `ms` milliseconds.
+pub async fn sleep(ms: u64) {
+    let (tx, rx) = oneshot::<()>();
+    if timeout(ms, move || tx.send(())).is_none() {
+        return;
+    }
+    rx.await
+}
+
+/// Run a future on the page's event loop.
+pub fn spawn(f: impl Future<Output = ()> + 'static) {
+    leptos::task::spawn_local(f);
+}
+
+/// Show an error from a backend call as a toast.
+pub fn toast_err(e: impl std::fmt::Display) {
+    toast(e.to_string(), "error");
+}
+
+// ---------------------------------------------------------------- events
+
+/// A DOM listener that can be removed again (the closure is dropped after removal).
+pub struct Listener {
+    target: web_sys::EventTarget,
+    name: &'static str,
+    cb: Closure<dyn FnMut(web_sys::Event)>,
+}
+
+pub fn add_listener(target: &web_sys::EventTarget, name: &'static str, f: impl FnMut(web_sys::Event) + 'static) -> Listener {
+    let cb = Closure::<dyn FnMut(web_sys::Event)>::new(f);
+    let _ = target.add_event_listener_with_callback(name, cb.as_ref().unchecked_ref());
+    Listener { target: target.clone(), name, cb }
+}
+
+impl Listener {
+    pub fn remove(self) {
+        let _ = self.target.remove_event_listener_with_callback(self.name, self.cb.as_ref().unchecked_ref());
+        // Dropping a closure while it runs is an error: do it on the next tick.
+        timeout(0, move || drop(self.cb));
+    }
+}
+
+/// `matchMedia("(prefers-color-scheme: dark)")` change listener (lives for the whole session).
+pub fn on_media_change(f: impl Fn() + 'static) {
+    if let Some(m) = web_sys::window().and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten()) {
+        let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| f());
+        let _ = m.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+}
+
+/// Set a CSS custom property on `<html>`.
+pub fn set_root_var(name: &str, value: &str) {
+    if let Some(el) = document().document_element().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
+        let _ = el.style().set_property(name, value);
+    }
+}
+
+pub fn body_class(name: &str, on: bool) {
+    if let Some(b) = document().body() {
+        let _ = if on { b.class_list().add_1(name) } else { b.class_list().remove_1(name) };
+    }
+}
+
+/// The nearest ancestor (or self) of an event's target matching `selector`.
+pub fn closest(ev: &web_sys::Event, selector: &str) -> Option<web_sys::Element> {
+    ev.target()?.dyn_into::<web_sys::Element>().ok()?.closest(selector).ok().flatten()
+}
+
+pub fn attr(el: &web_sys::Element, name: &str) -> String {
+    el.get_attribute(name).unwrap_or_default()
+}
+
+pub fn scroll_nearest(el: &web_sys::Element) {
+    let o = web_sys::ScrollIntoViewOptions::new();
+    o.set_block(web_sys::ScrollLogicalPosition::Nearest);
+    o.set_inline(web_sys::ScrollLogicalPosition::Nearest);
+    el.scroll_into_view_with_scroll_into_view_options(&o);
 }
