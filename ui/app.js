@@ -409,29 +409,58 @@ function saveExpanded() {
   localStorage.setItem("collapsedRoots", JSON.stringify([...S.collapsedRoots]));
 }
 
+// Sidebar tree. `renderTrees` is the one full rebuild (use it when the tree's
+// structure changed); `setFolderOpen`/`syncOpenState` and `setActiveRow` are the
+// targeted updates for folder expand/collapse and active/keyboard-focus changes.
+// `rowIndex` maps key(root, path) -> row element for the current DOM, so rows are
+// never looked up with selectors built from raw paths. Handlers are delegated on
+// #trees (see bindTree), so inserted rows need no wiring.
+const rowIndex = new Map();
+let activeRowEl = null;
+
+const currentKey = () => (S.current && !S.current.tag ? key(S.current.root, S.current.path) : "");
+
+function treeRowsHtml(root, nodes, depth, cur, kb) {
+  return nodes
+    .map((n) => {
+      const k = key(root, n.path);
+      const open = n.is_dir && S.expanded.has(k);
+      return `<li>
+          <div class="row ${k === cur ? "active" : ""} ${k === kb ? "kb-focus" : ""}" data-root="${root}" data-path="${esc(n.path)}" data-dir="${n.is_dir ? 1 : 0}" data-kind="${n.kind}" style="--depth:${depth}" title="${esc(n.name)}">
+            <span class="twisty ${n.is_dir ? (open ? "open" : "") : "none"}">${n.is_dir ? icon("chevron") : ""}</span>
+            ${kindIcon(n.kind, open)}<span class="label">${esc(n.name)}</span>
+          </div>
+          ${open && n.children?.length ? `<ul>${treeRowsHtml(root, n.children, depth + 1, cur, kb)}</ul>` : ""}
+        </li>`;
+    })
+    .join("");
+}
+
+function indexRows(container) {
+  for (const r of container.querySelectorAll(".row")) rowIndex.set(key(+r.dataset.root, r.dataset.path), r);
+}
+
+function unindexRows(container) {
+  for (const r of container.querySelectorAll(".row")) {
+    const k = key(+r.dataset.root, r.dataset.path);
+    if (rowIndex.get(k) === r) rowIndex.delete(k);
+  }
+  if (activeRowEl && container.contains(activeRowEl)) activeRowEl = null;
+}
+
 function renderTrees() {
   const el = $("#trees");
+  const scroller = $("#side-scroll");
+  const top = scroller ? scroller.scrollTop : 0;
+  rowIndex.clear();
+  activeRowEl = null;
   if (!S.config.roots.length) {
     el.innerHTML = `<div class="side-empty">No library yet.<br><button class="btn small primary" id="side-add-root">${icon("plus")} Add a folder</button></div>`;
     $("#side-add-root").onclick = addRoot;
     return;
   }
-  const cur = S.current && !S.current.tag ? key(S.current.root, S.current.path) : "";
+  const cur = currentKey();
   const kb = S.kbFocus || "";
-  const rows = (root, nodes, depth) =>
-    nodes
-      .map((n) => {
-        const k = key(root, n.path);
-        const open = n.is_dir && S.expanded.has(k);
-        return `<li>
-          <div class="row ${k === cur ? "active" : ""} ${k === kb ? "kb-focus" : ""}" data-root="${root}" data-path="${esc(n.path)}" data-dir="${n.is_dir ? 1 : 0}" data-kind="${n.kind}" style="--depth:${depth}" title="${esc(n.name)}">
-            <span class="twisty ${n.is_dir ? (open ? "open" : "") : "none"}">${n.is_dir ? icon("chevron") : ""}</span>
-            ${kindIcon(n.kind, open)}<span class="label">${esc(n.name)}</span>
-          </div>
-          ${open && n.children?.length ? `<ul>${rows(root, n.children, depth + 1)}</ul>` : ""}
-        </li>`;
-      })
-      .join("");
   el.innerHTML = S.config.roots
     .map((r) => {
       const nodes = S.trees.get(r.id) || [];
@@ -441,10 +470,68 @@ function renderTrees() {
         <div class="row root-row ${rk === cur ? "active" : ""} ${rk === kb ? "kb-focus" : ""}" data-root="${r.id}" data-path="" data-dir="1" data-kind="folder" title="${esc(r.path)}">
           <span class="twisty ${open ? "open" : ""}">${icon("chevron")}</span>${icon("library")}<span class="label">${esc(r.name)}</span><span class="count">${countFiles(nodes)}</span>
         </div>
-        ${open ? `<ul>${rows(r.id, nodes, 1)}</ul>` : ""}
+        ${open ? `<ul>${treeRowsHtml(r.id, nodes, 1, cur, kb)}</ul>` : ""}
       </div>`;
     })
     .join("");
+  indexRows(el);
+  activeRowEl = rowIndex.get(cur) || null;
+  if (scroller) scroller.scrollTop = top;
+}
+
+// Make one folder row's open/closed look match S.expanded / S.collapsedRoots,
+// touching only that folder's own node: twisty + icon classes and its child
+// list (rendered or removed). Returns false if the row can't be handled
+// incrementally, so the caller can fall back to a full rebuild.
+function setFolderOpen(root, path) {
+  const row = rowIndex.get(key(root, path));
+  if (!row || !row.isConnected) return false;
+  const isRoot = path === "";
+  const open = isRoot ? !S.collapsedRoots.has(root) : S.expanded.has(key(root, path));
+  const tw = row.firstElementChild;
+  if (!tw || tw.classList.contains("open") === open) return true; // already in sync
+  tw.classList.toggle("open", open);
+  let ul = row.nextElementSibling?.tagName === "UL" ? row.nextElementSibling : null;
+  if (!isRoot) {
+    const old = tw.nextElementSibling;
+    if (old?.classList.contains("ic")) old.replaceWith(h(kindIcon(row.dataset.kind, open)));
+  }
+  if (!open) {
+    if (ul) { unindexRows(ul); ul.remove(); }
+    return true;
+  }
+  if (ul) return true;
+  const node = isRoot ? null : findNode(root, path);
+  if (!isRoot && !node) return false;
+  const nodes = isRoot ? S.trees.get(root) || [] : node.children;
+  if (!nodes?.length) return true;
+  const depth = (parseInt(row.style.getPropertyValue("--depth"), 10) || 0) + 1;
+  row.insertAdjacentHTML("afterend", `<ul>${treeRowsHtml(root, nodes, depth, currentKey(), S.kbFocus || "")}</ul>`);
+  indexRows(row.nextElementSibling);
+  return true;
+}
+
+// Bring every folder's open state in line with S (after revealInTree / expanding
+// a folder by selecting it). Only folders that differ are touched.
+function syncOpenState() {
+  for (const row of [...$("#trees").querySelectorAll('.row[data-dir="1"]')]) {
+    if (!row.isConnected) continue; // removed along with a collapsed ancestor
+    if (!setFolderOpen(+row.dataset.root, row.dataset.path)) return renderTrees();
+  }
+}
+
+// Move the active / keyboard-focus classes to the rows for S.current / S.kbFocus.
+function setActiveRow() {
+  const el = $("#trees");
+  const cur = currentKey();
+  const kb = S.kbFocus || "";
+  const next = cur ? rowIndex.get(cur) || null : null;
+  if (activeRowEl && activeRowEl !== next) activeRowEl.classList.remove("active");
+  next?.classList.add("active");
+  activeRowEl = next;
+  const kbRow = kb ? rowIndex.get(kb) || null : null;
+  for (const r of el.querySelectorAll(".row.kb-focus")) if (r !== kbRow) r.classList.remove("kb-focus");
+  kbRow?.classList.add("kb-focus");
 }
 
 function revealInTree(root, path) {
@@ -464,7 +551,8 @@ function toggleFolder(root, path) {
     S.expanded.has(k) ? S.expanded.delete(k) : S.expanded.add(k);
   }
   saveExpanded();
-  renderTrees();
+  if (!setFolderOpen(root, path)) renderTrees();
+  else setActiveRow(); // keyboard-focus ring follows S.kbFocus
 }
 
 function rowTarget(row) {
@@ -717,7 +805,8 @@ async function openEntry(root, path, { isDir, edit } = {}) {
   localStorage.setItem("last", JSON.stringify({ root, path }));
   ensureTab(root, path, node.kind, node.is_dir);
   pushHistory(S.current);
-  renderTrees();
+  syncOpenState(); // ancestors revealed by the caller / folder just selected
+  setActiveRow();
   renderOverview();
 
   if (node.is_dir) {
@@ -1401,7 +1490,7 @@ async function openTag(tag) {
   S.folderFilter = "";
   setDirty(false);
   pushHistory({ tag });
-  renderTrees();
+  setActiveRow();
   renderOverview();
   renderTabs();
   syncNotesDrawer();
@@ -1420,7 +1509,7 @@ function showHome() {
   destroyView();
   S.current = null;
   setDirty(false);
-  renderTrees();
+  setActiveRow();
   renderTabs();
   syncNotesDrawer();
   setToolbar(buildNavGroup(), h(`<span class="tb-sep"></span>`), h(`<nav class="breadcrumb"><span class="crumb current">NoteDeck</span></nav>`));
@@ -1527,6 +1616,7 @@ async function newNote(root, parent) {
     const path = await invoke("create_note", { root, parent, name: r.values.name, kind: r.values.kind });
     await loadTree(root);
     revealInTree(root, path);
+    renderTrees(); // a new file was added to the tree
     await openEntry(root, path, { edit: true });
   } catch (e) { toast(String(e), "error"); }
 }
