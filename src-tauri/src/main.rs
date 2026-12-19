@@ -10,6 +10,7 @@ mod library;
 mod markdown;
 mod protocol;
 mod docx;
+mod pptx;
 mod sheets;
 mod synctex;
 mod theme;
@@ -75,6 +76,7 @@ fn main() {
         commands::set_preview,
         commands::drop_preview,
         commands::render_docx,
+        commands::render_pptx,
         commands::highlight_code,
         commands::sheet_info,
         commands::read_sheet_window,
@@ -134,6 +136,7 @@ fn main() {
         commands::set_preview,
         commands::drop_preview,
         commands::render_docx,
+        commands::render_pptx,
         commands::highlight_code,
         commands::sheet_info,
         commands::read_sheet_window,

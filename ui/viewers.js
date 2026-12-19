@@ -1514,7 +1514,10 @@ async function sheetView(ctx) {
   };
 }
 
-// ------------------------------------------------------------------ PPTX (pptx-browser)
+// ------------------------------------------------------------------ PPTX (Rust: render_pptx)
+//
+// Each slide arrives as a self-contained HTML fragment (positioned in percentages, sized in cqw so it
+// scales with the card). Pictures load from the `__docx/<token>/` route until `drop_preview(token)`.
 
 async function pptxView(ctx) {
   let currentPath = ctx.path;
@@ -1527,8 +1530,8 @@ async function pptxView(ctx) {
   ctx.el.appendChild(wrap);
   const list = wrap.querySelector(".slides-scroll");
   if (!noLo) wrap.querySelector("[data-a=hifi]").onclick = () => hifi();
-  let renderer = null;
-  let observer = null;
+  let token = null;
+  const finder = createDomFinder(() => list, ctx.onFindCount);
 
   async function hifi() {
     try {
@@ -1536,42 +1539,52 @@ async function pptxView(ctx) {
       const buf = await invoke("convert_to_pdf", { root: ctx.root, path: currentPath });
       cleanup();
       ctx.el.replaceChildren();
+      // The PDF viewer replaces these hooks; drop ours first so none linger if it has no find.
+      ctrl.find = ctrl.clearFind = undefined;
       Object.assign(ctrl, await pdfView({ ...ctx, path: currentPath }, new Uint8Array(buf), "LibreOffice preview"));
     } catch (e) {
       toast(String(e), "error");
       wrap.querySelector(".slide-info").textContent = "";
     }
   }
-  function cleanup() { observer?.disconnect(); renderer?.destroy?.(); }
+  function cleanup() {
+    if (token) invoke("drop_preview", { token }).catch(() => {});
+    token = null;
+  }
 
   const ctrl = {
     canEdit: false,
     setPath(newPath) { currentPath = newPath; },
+    find: (q, opts) => finder.find(q, opts),
+    clearFind: () => finder.clear(),
     destroy: () => cleanup(),
   };
+
+  // Links must never navigate the app window: external ones open in the browser.
+  list.addEventListener("click", (e) => {
+    const a = e.target.closest("a[href]");
+    if (!a) return;
+    e.preventDefault();
+    const href = a.getAttribute("href") || "";
+    if (/^(https?:|mailto:)/i.test(href)) {
+      invoke("plugin:opener|open_url", { url: href }).catch((err) => toast(String(err), "error"));
+    }
+  });
+
   try {
-    const { PptxRenderer } = await import("./vendor/pptx-browser/index.js");
-    renderer = new PptxRenderer();
-    await renderer.load(await readBytes(ctx));
-    const n = renderer.slideCount;
+    const deck = await invoke("render_pptx", { root: ctx.root, path: currentPath });
+    token = deck.token;
+    const n = deck.slide_count;
     wrap.querySelector(".slide-info").textContent = `${n} slide${n === 1 ? "" : "s"}`;
     ctx.setStatus(`${n} slides`);
-    // Render lazily as slides scroll into view.
-    observer = new IntersectionObserver((entries) => {
-      for (const en of entries) {
-        if (!en.isIntersecting || en.target.dataset.done) continue;
-        en.target.dataset.done = "1";
-        const canvas = en.target.querySelector("canvas");
-        renderer.renderSlide(+en.target.dataset.i, canvas, 1600).catch((err) => {
-          en.target.innerHTML = `<div class="slide-err">Slide ${+en.target.dataset.i + 1} could not be rendered: ${esc(err.message || err)}</div>`;
-        });
-      }
-    }, { root: list, rootMargin: "600px" });
-    for (let i = 0; i < n; i++) {
-      const card = h(`<div class="slide-card" data-i="${i}"><canvas></canvas><span class="slide-no">${i + 1}</span></div>`);
-      list.appendChild(card);
-      observer.observe(card);
-    }
+    const frag = document.createDocumentFragment();
+    deck.slides.forEach((html, i) => {
+      const card = h(`<div class="slide-card" data-i="${i}"></div>`);
+      card.innerHTML = html;
+      card.appendChild(h(`<span class="slide-no" data-n="${i + 1}"></span>`));
+      frag.appendChild(card);
+    });
+    list.appendChild(frag);
   } catch (e) {
     list.innerHTML = `<div class="empty-state"><p>This presentation could not be previewed: ${esc(e.message || e)}</p></div>`;
   }

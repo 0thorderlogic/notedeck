@@ -18,7 +18,7 @@ system (WebKitGTK on Linux, WebView2 on Windows), so it doesn't ship its own bro
 | **PDF** | pdf.js viewer: page navigation, zoom, find in document, text selection. |
 | **Word (.docx)** | Rendered in Rust (headings, lists, tables, images, headers/footers, footnotes) with outline, word count and find. Read-only. |
 | **Excel (.xlsx .xls .ods .csv .tsv)** | Read in Rust (calamine), shown as a sheet grid with tabs. Click **Edit** to change cells, then Ctrl+S; xlsx/xlsm are written back with umya-spreadsheet, csv/tsv as plain text. Formulas are kept. |
-| **PowerPoint (.pptx)** | Slide preview (pptx-browser), plus an optional *High-fidelity preview* via LibreOffice. |
+| **PowerPoint (.pptx)** | Rendered in Rust (text with inherited placeholder styles, shapes, pictures, tables, groups, backgrounds) as scalable slides with find. Charts and SmartArt are not drawn. An optional *High-fidelity preview* uses LibreOffice. |
 | **.doc .odt .rtf .ppt .odp** | Converted to PDF with LibreOffice (if installed), then shown inside the app. |
 | **Organize** | New note/folder, import (button or drag files from your file manager), rename (F2), drag a file onto a folder to move it, move to system trash. |
 | **Search** | Ctrl+K searches file and folder names, the text inside every supported format, and companion notes, ranked together in Rust. |
@@ -87,6 +87,7 @@ src-tauri/src/
   protocol.rs   serves library files to the webview (path-checked)
   markdown.rs   Markdown → HTML, outline and word stats (comrak + syntect)
   docx.rs       Word → HTML (zip + quick-xml), images served via notefile://
+  pptx.rs       PowerPoint → one HTML fragment per slide (same approach, shares docx.rs helpers)
   sheets.rs     spreadsheets: read (calamine), write back (umya-spreadsheet, csv/tsv)
   latex.rs      LaTeX compiles (Tectonic or installed TeX), log parsing
   synctex.rs    source ↔ PDF position mapping
@@ -97,13 +98,10 @@ ui/             plain HTML/CSS/JS, no build step
   viewers.js    one viewer/editor per file type
   latex.js      LaTeX editor and PDF preview
   util.js       icons, dialogs, helpers
-  vendor/       pdf.js, KaTeX, pptx-browser (see licenses inside)
+  vendor/       pdf.js, KaTeX (see licenses inside)
 ```
 
 ## Third-party libraries (bundled in `ui/vendor`)
 
 * [pdf.js](https://github.com/mozilla/pdf.js) 4.10.38, Apache-2.0
 * [KaTeX](https://katex.org) 0.19.1, MIT (math in Markdown notes)
-* [pptx-browser](https://www.npmjs.com/package/pptx-browser) 4.1.5, MIT. **Patched** so
-  it never loads fonts from Google Fonts: `loadGoogleFontsFor` in `fonts.js` returns early,
-  which keeps the app fully offline.

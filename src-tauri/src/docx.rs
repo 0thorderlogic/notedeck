@@ -26,7 +26,7 @@ use zip::ZipArchive;
 use crate::markdown::{word_stats, HeadingItem, WordStats};
 
 /// Largest XML part read (decompressed), against zip bombs.
-const MAX_PART_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_PART_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest image served from a document.
 pub const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
@@ -51,7 +51,7 @@ pub struct Rendered {
 #[derive(Debug, Default)]
 pub(crate) struct El {
     /// Local name (namespace prefix dropped).
-    name: String,
+    pub(crate) name: String,
     /// Attributes by local name.
     attrs: Vec<(String, String)>,
     kids: Vec<Node>,
@@ -68,23 +68,27 @@ fn local(q: &str) -> &str {
 }
 
 impl El {
-    fn attr(&self, k: &str) -> Option<&str> {
+    pub(crate) fn attr(&self, k: &str) -> Option<&str> {
         self.attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
     }
-    fn els(&self) -> impl Iterator<Item = &El> {
+    /// Every attribute with this local name (`id` and `r:id` both have the local name `id`).
+    pub(crate) fn attr_all<'a>(&'a self, k: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.attrs.iter().filter(move |(n, _)| n == k).map(|(_, v)| v.as_str())
+    }
+    pub(crate) fn els(&self) -> impl Iterator<Item = &El> {
         self.kids.iter().filter_map(|n| match n {
             Node::El(e) => Some(e),
             Node::Text(_) => None,
         })
     }
-    fn child(&self, name: &str) -> Option<&El> {
+    pub(crate) fn child(&self, name: &str) -> Option<&El> {
         self.els().find(|e| e.name == name)
     }
-    fn children<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a El> + 'a {
+    pub(crate) fn children<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a El> + 'a {
         self.els().filter(move |e| e.name == name)
     }
     /// `<name w:val="…"/>` child's value.
-    fn val(&self, name: &str) -> Option<&str> {
+    pub(crate) fn val(&self, name: &str) -> Option<&str> {
         self.child(name).and_then(|e| e.attr("val"))
     }
     /// On/off property: present and not switched off.
@@ -93,7 +97,7 @@ impl El {
             .map(|e| !matches!(e.attr("val"), Some("0" | "false" | "off" | "none")))
     }
     /// First descendant with this name (depth-first).
-    fn find(&self, name: &str) -> Option<&El> {
+    pub(crate) fn find(&self, name: &str) -> Option<&El> {
         for e in self.els() {
             if e.name == name {
                 return Some(e);
@@ -105,7 +109,7 @@ impl El {
         None
     }
     /// Concatenated text nodes (for `w:t` and friends).
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         let mut s = String::new();
         for k in &self.kids {
             if let Node::Text(t) = k {
@@ -191,17 +195,17 @@ pub(crate) fn parse_xml(xml: &str) -> Result<El, String> {
 
 // ------------------------------------------------------------------ package
 
-struct Pkg {
-    zip: ZipArchive<File>,
+pub(crate) struct Pkg {
+    pub(crate) zip: ZipArchive<File>,
 }
 
 #[derive(Clone, Debug)]
-struct Rel {
-    target: String,
-    external: bool,
+pub(crate) struct Rel {
+    pub(crate) target: String,
+    pub(crate) external: bool,
 }
 
-type Rels = HashMap<String, Rel>;
+pub(crate) type Rels = HashMap<String, Rel>;
 
 impl Pkg {
     fn open(path: &Path) -> Result<Self, String> {
@@ -210,14 +214,14 @@ impl Pkg {
         Ok(Pkg { zip })
     }
 
-    fn part(&mut self, name: &str) -> Option<El> {
+    pub(crate) fn part(&mut self, name: &str) -> Option<El> {
         let entry = self.zip.by_name(name).ok()?;
         let mut s = String::new();
         entry.take(MAX_PART_BYTES).read_to_string(&mut s).ok()?;
         parse_xml(&s).ok()
     }
 
-    fn rels(&mut self, part: &str) -> Rels {
+    pub(crate) fn rels(&mut self, part: &str) -> Rels {
         let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
         let rels_name = if dir.is_empty() { format!("_rels/{file}.rels") } else { format!("{dir}/_rels/{file}.rels") };
         let mut out = HashMap::new();
@@ -572,7 +576,7 @@ fn symbol_char(c: char) -> char {
     }
 }
 
-fn format_num(n: u32, fmt: &str) -> String {
+pub(crate) fn format_num(n: u32, fmt: &str) -> String {
     match fmt {
         "lowerLetter" => letters(n).to_lowercase(),
         "upperLetter" => letters(n),
@@ -612,7 +616,7 @@ fn roman(mut n: u32) -> String {
 
 // ------------------------------------------------------------------ value sanitizing
 
-fn hex_color(v: &str) -> Option<String> {
+pub(crate) fn hex_color(v: &str) -> Option<String> {
     (v.len() == 6 && v.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("#{}", v.to_ascii_lowercase()))
 }
 
@@ -639,7 +643,7 @@ fn highlight_color(v: &str) -> Option<&'static str> {
 }
 
 /// Font names go into a quoted CSS string: allow only harmless characters.
-fn safe_font(v: &str) -> Option<String> {
+pub(crate) fn safe_font(v: &str) -> Option<String> {
     let ok = !v.is_empty() && v.len() < 64 && v.chars().all(|c| c.is_alphanumeric() || " -_.".contains(c));
     ok.then(|| v.to_string())
 }
@@ -662,7 +666,7 @@ fn esc_into(out: &mut String, s: &str) {
     }
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     esc_into(&mut o, s);
     o
@@ -673,7 +677,7 @@ fn px(twips: i64) -> String {
     format!("{:.1}px", twips as f64 / 15.0)
 }
 
-const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "svg", "webp", "ico"];
+pub(crate) const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "svg", "webp", "ico"];
 
 // ------------------------------------------------------------------ renderer
 

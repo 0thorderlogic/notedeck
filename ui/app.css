@@ -1095,15 +1095,12 @@ mark.nd-find-hit.nd-find-active,
 .slide-card {
   position: relative;
   width: min(100%, 1100px);
-  aspect-ratio: 16 / 9;
   background: #fff;
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.16);
   border-radius: var(--radius-sm);
   overflow: hidden;
   flex: none;
 }
-.slide-card canvas { width: 100%; height: auto; display: block; }
-.slide-card[data-done] { aspect-ratio: auto; }
 .slide-no {
   position: absolute;
   right: 8px;
@@ -1114,6 +1111,36 @@ mark.nd-find-hit.nd-find-active,
   padding: 1px 6px;
   border-radius: 3px;
 }
+.slide-no::after { content: attr(data-n); }
+/* Slides from render_pptx: keep their own colours whatever the app theme. Shapes are positioned in
+   percentages and sized in cqw (1% of the slide width) so a slide scales with its card. */
+.pptx-slide {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  container-type: inline-size;
+  color-scheme: light;
+  font-family: Calibri, Carlito, "Liberation Sans", Arial, sans-serif;
+  text-align: left;
+  user-select: text;
+}
+.pptx-slide *, .pptx-slide *::before, .pptx-slide *::after { box-sizing: border-box; }
+.pptx-sp { position: absolute; }
+.pptx-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.pptx-tx { position: absolute; inset: 0; display: flex; flex-direction: column; overflow: visible; white-space: pre-wrap; overflow-wrap: break-word; }
+.pptx-tx > p, .pptx-tbl p { margin: 0; }
+.pptx-tx > p:first-child { margin-top: 0 !important; }
+.pptx-bu { display: inline-block; text-indent: 0; }
+.pptx-pic { overflow: hidden; }
+.pptx-pic img { position: absolute; display: block; max-width: none; user-select: none; }
+.pptx-tbl { border-collapse: collapse; table-layout: fixed; white-space: pre-wrap; overflow-wrap: break-word; }
+.pptx-tbl td { overflow: hidden; }
+.pptx-unsupported {
+  display: flex; align-items: center; justify-content: center;
+  border: 1px dashed #aaa; color: #888; font-size: 2cqw; background: #f6f6f6;
+}
+.pptx-broken { padding: 30px; color: #b91c1c; }
+.pptx-slide a { color: inherit; }
 .slide-err { padding: 30px; color: #b91c1c; }
 
 /* ---------------------------------------------------------- folder view */
