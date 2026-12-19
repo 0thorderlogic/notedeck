@@ -57,64 +57,9 @@ function frame(src, { srcdoc } = {}) {
 
 // ------------------------------------------------------------------ Shared helpers: stats, outline, find, iframe bridge
 
-function computeWordStats(text, isMarkdown = false) {
-  let body = text || "";
-  if (isMarkdown) {
-    body = body.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
-  }
-  const trimmed = body.trim();
-  const words = trimmed ? trimmed.split(/\s+/).length : 0;
-  const chars = body.length;
-  const readingMins = words ? Math.max(1, Math.ceil(words / 200)) : 0;
-  return { words, chars, readingMins };
-}
-
-function slugify(text) {
-  return text
-    .toLowerCase()
-    .trim()
-    .replace(/[`*_~]/g, "")
-    .replace(/[^\p{L}\p{N}\s-]/gu, "")
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-}
-
-function extractMarkdownOutline(text) {
-  const headings = [];
-  const seen = new Map();
-  const lines = (text || "").split(/\r?\n/);
-  let inFence = false;
-  let fenceChar = "";
-  let i = 0;
-  // Skip YAML front matter
-  if (lines[0] === "---") {
-    for (let j = 1; j < lines.length; j++) {
-      if (lines[j] === "---") { i = j + 1; break; }
-    }
-  }
-  for (; i < lines.length; i++) {
-    const line = lines[i];
-    const fm = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fm) {
-      const ch = fm[1][0];
-      if (!inFence) { inFence = true; fenceChar = ch; }
-      else if (ch === fenceChar) { inFence = false; fenceChar = ""; }
-      continue;
-    }
-    if (inFence) continue;
-    const m = line.match(/^\s{0,3}(#{1,4})\s+(.+?)(?:\s+#+)?\s*$/);
-    if (!m) continue;
-    const level = m[1].length;
-    const raw = m[2].replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[`*_~]/g, "").trim();
-    const base = slugify(raw) || "section";
-    const count = seen.get(base) || 0;
-    seen.set(base, count + 1);
-    const slug = count ? `${base}-${count}` : base;
-    headings.push({ level, text: raw, slug, id: slug, line: i, index: headings.length });
-  }
-  return headings;
-}
+// Word stats and the Markdown outline come from Rust (markdown::word_stats / render_full),
+// so heading slugs always equal the ids in the rendered HTML.
+const wordStats = (text, markdown = false) => invoke("word_stats", { text, markdown });
 
 const IFRAME_BRIDGE_STYLE = `
 mark.nd-find-hit { background: rgba(250, 204, 21, 0.38); color: inherit; border-radius: 2px; padding: 0 1px; }
@@ -353,8 +298,9 @@ async function htmlEditor(ctx) {
 
 let mdCss = null;
 
-async function renderMdBody(text) {
-  return await invoke("render_markdown", { text });
+/** `{ html, outline: [{level, text, slug, line, index}], stats: {words, chars, reading_mins} }` */
+async function renderMd(text) {
+  return await invoke("render_markdown_full", { text });
 }
 
 async function markdownView(ctx) {
@@ -366,9 +312,7 @@ async function markdownView(ctx) {
     mdCss ?? invoke("markdown_css"),
   ]);
   mdCss = css;
-  const body = await renderMdBody(text);
-  const outline = extractMarkdownOutline(text);
-  const stats = computeWordStats(text, true);
+  const { html: body, outline, stats } = await renderMd(text);
   ctx.onStats?.(stats);
   ctx.onOutlineChange?.(outline);
 
@@ -406,7 +350,7 @@ async function markdownView(ctx) {
       let index = null;
       if (typeof idxOrSlug === "number") index = idxOrSlug;
       else {
-        const hit = outline.find((h) => h.slug === idxOrSlug || h.id === idxOrSlug);
+        const hit = outline.find((h) => h.slug === idxOrSlug);
         if (hit) index = hit.index;
       }
       post({ type: "scroll-heading", target: idxOrSlug, index });
@@ -488,8 +432,9 @@ function splitEditor(ctx, text, { mode, getPath, setPath, toolbar }) {
   const syncBtn = wrap.querySelector("[data-a=sync]");
   ta.value = text;
   let original = text;
-  let outline = isMd ? extractMarkdownOutline(text) : [];
-  let stats = isMd ? computeWordStats(text, true) : null;
+  // Filled from each Rust render (render_markdown_full), which also yields the preview HTML.
+  let outline = [];
+  let stats = null;
   let pf = null;
   let frameReady = false;
   let pendingHtml = null;
@@ -531,8 +476,13 @@ function splitEditor(ctx, text, { mode, getPath, setPath, toolbar }) {
     const base = dirUrl(ctx.root, getPath());
 
     if (isMd) {
-      const body = await renderMdBody(src);
+      const r = await renderMd(src);
       if (destroyed || seq !== renderSeq) return;
+      const body = r.html;
+      stats = r.stats;
+      outline = r.outline;
+      ctx.onStats?.(stats);
+      ctx.onOutlineChange?.(outline);
       if (!pf || forceInit) {
         frameReady = false;
         pf = frame(null, { srcdoc: buildMdDoc(body, mdCss, currentTheme, base, token) });
@@ -588,18 +538,6 @@ function splitEditor(ctx, text, { mode, getPath, setPath, toolbar }) {
   };
 
   const refresh = debounce(() => updatePreview(false), isMd ? 150 : 280);
-  const emitMeta = debounce(() => {
-    if (destroyed || !isMd) return;
-    stats = computeWordStats(ta.value, true);
-    outline = extractMarkdownOutline(ta.value);
-    ctx.onStats?.(stats);
-    ctx.onOutlineChange?.(outline);
-  }, 180);
-
-  if (isMd) {
-    ctx.onStats?.(stats);
-    ctx.onOutlineChange?.(outline);
-  }
 
   ta.addEventListener("scroll", () => {
     if (!scrollSync || suppressTaScroll) return;
@@ -609,7 +547,6 @@ function splitEditor(ctx, text, { mode, getPath, setPath, toolbar }) {
   ta.addEventListener("input", () => {
     ctx.onDirty(ta.value !== original);
     refresh();
-    emitMeta();
   });
   ta.addEventListener("keydown", (e) => {
     if (e.key === "Tab") {
@@ -647,14 +584,13 @@ function splitEditor(ctx, text, { mode, getPath, setPath, toolbar }) {
       currentTheme = newTheme;
       if (isMd) post({ type: "theme", theme: newTheme, vars: previewVars() });
     },
-    getWordStats: () => (isMd ? computeWordStats(ta.value, true) : null),
-    getOutline: () => (isMd ? extractMarkdownOutline(ta.value) : []),
+    getWordStats: () => (isMd ? stats : null),
+    getOutline: () => (isMd ? outline : []),
     jumpToHeading(idxOrSlug) {
       if (!isMd) return;
-      const curOutline = extractMarkdownOutline(ta.value);
       const hit = typeof idxOrSlug === "number"
-        ? curOutline[idxOrSlug]
-        : curOutline.find((h) => h.slug === idxOrSlug || h.id === idxOrSlug);
+        ? outline[idxOrSlug]
+        : outline.find((h) => h.slug === idxOrSlug);
       if (hit) {
         // Scroll textarea to heading line
         const lh = parseFloat(getComputedStyle(ta).lineHeight) || 22;
@@ -730,8 +666,16 @@ async function textView(ctx) {
   let currentPath = ctx.path;
   let currentTheme = ctx.theme;
   const text = await invoke("read_text", { root: ctx.root, path: currentPath });
-  const initialStats = computeWordStats(text, false);
-  ctx.onStats?.(initialStats);
+  let stats = null;
+  let statsSeq = 0;
+  const refreshStats = async (src) => {
+    const seq = ++statsSeq;
+    try {
+      const s = await wordStats(src, false);
+      if (seq === statsSeq) { stats = s; ctx.onStats?.(s); }
+    } catch { /* ignore */ }
+  };
+  refreshStats(text);
 
   if (!ctx.edit) {
     const host = h(`<div class="text-view-host"></div>`);
@@ -767,7 +711,7 @@ async function textView(ctx) {
         finder.clear();
         await renderView();
       },
-      getWordStats: () => initialStats,
+      getWordStats: () => stats,
       find: (q, opts) => finder.find(q, opts),
       clearFind: () => finder.clear(),
     };
@@ -776,7 +720,7 @@ async function textView(ctx) {
   const ta = h(`<textarea class="editor full" spellcheck="false"></textarea>`);
   ta.value = text;
   let original = text;
-  const emitStats = debounce(() => ctx.onStats?.(computeWordStats(ta.value, false)), 180);
+  const emitStats = debounce(() => refreshStats(ta.value), 180);
   ta.addEventListener("input", () => {
     ctx.onDirty(ta.value !== original);
     emitStats();
@@ -791,7 +735,7 @@ async function textView(ctx) {
   return {
     canEdit: true,
     setPath(newPath) { currentPath = newPath; },
-    getWordStats: () => computeWordStats(ta.value, false),
+    getWordStats: () => stats,
     find: (q, opts) => taFinder.find(q, opts),
     clearFind: () => taFinder.clear(),
     async save() {

@@ -1,7 +1,7 @@
 # NoteDeck
 
 A lightweight desktop app (Linux and Windows) that keeps all your notes in one place:
-**HTML, Markdown, PDF, Word, Excel, PowerPoint, OpenDocument, text and images**. Notes are
+**HTML, Markdown, LaTeX, PDF, Word, Excel, PowerPoint, OpenDocument, text and images**. Notes are
 organized as real folders on disk, with tags, favorites and full-text search.
 
 Built with Rust and [Tauri 2](https://tauri.app). It uses the web engine already on your
@@ -13,14 +13,15 @@ system (WebKitGTK on Linux, WebView2 on Windows), so it doesn't ship its own bro
 |---|---|
 | **Libraries** | Add one or more folders. Subfolders are your categories. Files stay normal files. |
 | **HTML notes** | Rendered exactly, with their own CSS, images and JavaScript. They run in a sandbox, so a note can't reach the app or your files. |
-| **Markdown** | Rendered with tables, task lists and footnotes. Split editor with live preview and a formatting toolbar. |
+| **Markdown** | Rendered in Rust (comrak + syntect) with tables, task lists, footnotes and `$math$`. Split editor with live preview, formatting toolbar, outline and word count. |
+| **LaTeX (.tex)** | Editor with live PDF preview, compiled by the bundled Tectonic or an installed pdflatex/xelatex/lualatex. SyncTeX jumps between source and PDF; *Export PDF* writes the result next to the source. |
 | **PDF** | pdf.js viewer: page navigation, zoom, find in document, text selection. |
 | **Word (.docx)** | Preview inside the app (docx-preview). Read-only. |
-| **Excel (.xlsx .xls .ods .csv .tsv)** | Sheet grid with tabs. Click **Edit** to change cells, then Ctrl+S. Formulas are kept. |
+| **Excel (.xlsx .xls .ods .csv .tsv)** | Read in Rust (calamine), shown as a sheet grid with tabs. Click **Edit** to change cells, then Ctrl+S; xlsx/xlsm are written back with umya-spreadsheet, csv/tsv as plain text. Formulas are kept. |
 | **PowerPoint (.pptx)** | Slide preview (pptx-browser), plus an optional *High-fidelity preview* via LibreOffice. |
 | **.doc .odt .rtf .ppt .odp** | Converted to PDF with LibreOffice (if installed), then shown inside the app. |
 | **Organize** | New note/folder, import (button or drag files from your file manager), rename (F2), drag a file onto a folder to move it, move to system trash. |
-| **Search** | Ctrl+K searches file names *and* the text inside every supported format. |
+| **Search** | Ctrl+K searches file and folder names, the text inside every supported format, and companion notes, ranked together in Rust. |
 | **Tags & favorites** | Tag any file, browse by tag, star favorites, recent files list. |
 | **Live sync** | Changes made outside the app (other editors, sync tools) show up automatically. |
 
@@ -84,13 +85,18 @@ src-tauri/src/
   indexer.rs    text extraction (HTML, MD, PDF, DOCX, PPTX, XLSX, ODT)
   watcher.rs    file-system watcher → re-index + refresh the UI
   protocol.rs   serves library files to the webview (path-checked)
-  markdown.rs   Markdown → HTML (comrak)
+  markdown.rs   Markdown → HTML, outline and word stats (comrak + syntect)
+  sheets.rs     spreadsheets: read (calamine), write back (umya-spreadsheet, csv/tsv)
+  latex.rs      LaTeX compiles (Tectonic or installed TeX), log parsing
+  synctex.rs    source ↔ PDF position mapping
+  theme.rs      custom themes
   convert.rs    LibreOffice → PDF conversion (optional, cached)
 ui/             plain HTML/CSS/JS, no build step
   app.js        sidebar, tree, toolbar, search, organize actions
   viewers.js    one viewer/editor per file type
+  latex.js      LaTeX editor and PDF preview
   util.js       icons, dialogs, helpers
-  vendor/       pdf.js, docx-preview, jszip, SheetJS, pptx-browser (see licenses inside)
+  vendor/       pdf.js, KaTeX, docx-preview, jszip, pptx-browser (see licenses inside)
 ```
 
 ## Third-party libraries (bundled in `ui/vendor`)
@@ -98,7 +104,7 @@ ui/             plain HTML/CSS/JS, no build step
 * [pdf.js](https://github.com/mozilla/pdf.js) 4.10.38, Apache-2.0
 * [docx-preview](https://github.com/VolodymyrBaydalka/docxjs) 0.4.1, Apache-2.0
 * [JSZip](https://github.com/Stuk/jszip) 3.10.2, MIT
-* [SheetJS Community Edition](https://git.sheetjs.com/sheetjs/sheetjs) 0.20.3, Apache-2.0
+* [KaTeX](https://katex.org) 0.19.1, MIT (math in Markdown notes)
 * [pptx-browser](https://www.npmjs.com/package/pptx-browser) 4.1.5, MIT. **Patched** so
   it never loads fonts from Google Fonts: `loadGoogleFontsFor` in `fonts.js` returns early,
   which keeps the app fully offline.

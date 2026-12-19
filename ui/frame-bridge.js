@@ -236,6 +236,8 @@
       if (typeof d.target === "number") target = hs[d.target];
       else if (d.target) target = document.getElementById(String(d.target)) || hs[d.index];
       if (!target && d.index != null) target = hs[d.index];
+      // comrak puts the id on an empty <a class="anchor"> inside the heading.
+      if (target && target.closest) target = target.closest("h1, h2, h3, h4, h5, h6") || target;
       if (target) {
         setSuppress();
         target.scrollIntoView({ behavior: "smooth", block: "start" });

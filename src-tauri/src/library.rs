@@ -61,6 +61,57 @@ pub fn stamp(path: &Path) -> Option<(i64, i64)> {
     Some((mtime(&m), m.len() as i64))
 }
 
+/// A file or folder whose relative path contains every search term.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NameMatch {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub kind: &'static str,
+    /// Lower is better: matches in the name beat matches only in the folder path,
+    /// then shorter names win.
+    pub rank: (u8, usize),
+}
+
+/// Walk `root` (hidden entries skipped, like `tree`) and return the best `limit` entries whose
+/// lower-cased relative path contains all `terms` (already lower-cased).
+pub fn name_matches(root: &Path, terms: &[String], limit: usize) -> Vec<NameMatch> {
+    if terms.is_empty() || limit == 0 {
+        return vec![];
+    }
+    let walker = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .max_depth(65)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_hidden(&e.file_name().to_string_lossy()));
+    let mut out: Vec<NameMatch> = Vec::new();
+    for entry in walker.filter_map(|e| e.ok()) {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Some(rel) = to_rel(root, entry.path()) else { continue };
+        let hay = rel.to_lowercase();
+        if !terms.iter().all(|t| hay.contains(t.as_str())) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lname = name.to_lowercase();
+        let in_name = terms.iter().all(|t| lname.contains(t.as_str()));
+        // Follow a symlink's target for is_dir, as `tree` does with fs::metadata.
+        let is_dir = fs::metadata(entry.path()).map(|m| m.is_dir()).unwrap_or(false);
+        out.push(NameMatch {
+            kind: if is_dir { "folder" } else { kind_of(entry.path()) },
+            rank: (if in_name { 0 } else { 1 }, name.chars().count()),
+            name,
+            path: rel,
+            is_dir,
+        });
+    }
+    out.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| natural_key(&a.path).cmp(&natural_key(&b.path))));
+    out.truncate(limit);
+    out
+}
+
 /// Recursively list a directory, folders first, hidden entries skipped.
 pub fn tree(root: &Path, dir: &Path, depth: usize) -> Vec<Node> {
     let Ok(entries) = fs::read_dir(dir) else { return vec![] };

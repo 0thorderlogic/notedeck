@@ -1,0 +1,2 @@
+# Third-party code bundled for offline use: keep it out of GitHub's language stats.
+ui/vendor/** linguist-vendored

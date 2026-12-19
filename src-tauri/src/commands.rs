@@ -462,6 +462,17 @@ pub fn render_markdown(text: String) -> String {
     markdown::render(&text)
 }
 
+/// Rendered HTML plus outline (h1–h4, ids matching the HTML) and word stats, in one parse.
+#[tauri::command]
+pub async fn render_markdown_full(text: String) -> R<markdown::Rendered> {
+    blocking(move || Ok(markdown::render_full(&text))).await
+}
+
+#[tauri::command]
+pub async fn word_stats(text: String, markdown: bool) -> R<markdown::WordStats> {
+    blocking(move || Ok(markdown::word_stats(&text, markdown))).await
+}
+
 /// Stage HTML for a preview frame, served at `notefile://localhost/__preview/<token>`.
 #[tauri::command]
 pub fn set_preview(store: State<protocol::PreviewStore>, token: String, html: String) -> R<()> {
@@ -635,22 +646,85 @@ pub async fn latex_inverse(state: State<'_, AppState>, root: u32, job: String, p
 
 // ------------------------------------------------------------------ search, tags, favorites, notes
 
+/// One row of the search palette: a name match or a full-text hit.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct SearchResult {
+    pub root: u32,
+    pub path: String,
+    pub name: String,
+    /// `library::kind_of`, or "folder".
+    pub kind: &'static str,
+    pub is_dir: bool,
+    /// HTML-escaped snippet with <mark> around matches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    /// "name" (file/folder path matched), "file" (indexed contents) or "note" (companion note).
+    pub source: &'static str,
+}
+
+const NAME_LIMIT: usize = 8;
+const CONTENT_LIMIT: usize = 80;
+
+/// Merge name matches (ranked first) with full-text hits (by bm25). A file found both by
+/// name and by contents appears once, as a name match carrying the contents snippet;
+/// companion-note hits are always kept.
+fn merge_search(names: Vec<(u32, library::NameMatch)>, mut hits: Vec<db::Hit>) -> Vec<SearchResult> {
+    let mut names = names;
+    names.sort_by(|a, b| a.1.rank.cmp(&b.1.rank));
+    names.truncate(NAME_LIMIT);
+    hits.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut out: Vec<SearchResult> = names
+        .into_iter()
+        .map(|(root, m)| {
+            let snippet = hits
+                .iter()
+                .find(|h| h.source == "file" && h.root == root && h.path == m.path)
+                .map(|h| h.snippet.clone());
+            SearchResult { root, path: m.path, name: m.name, kind: m.kind, is_dir: m.is_dir, snippet, source: "name" }
+        })
+        .collect();
+    let content: Vec<SearchResult> = hits
+        .into_iter()
+        .filter(|h| h.source == "note" || !out.iter().any(|n| n.root == h.root && n.path == h.path))
+        .take(CONTENT_LIMIT)
+        .map(|h| SearchResult {
+            kind: library::kind_of(std::path::Path::new(&h.path)),
+            root: h.root,
+            path: h.path,
+            name: h.name,
+            is_dir: false,
+            snippet: Some(h.snippet),
+            source: h.source,
+        })
+        .collect();
+    out.extend(content);
+    out
+}
+
+/// Search every library: file and folder names, indexed contents and companion notes.
 #[tauri::command]
-pub async fn search(state: State<'_, AppState>, query: String) -> R<Vec<db::Hit>> {
-    let targets: Vec<(u32, crate::state::Db)> = state
+pub async fn search(state: State<'_, AppState>, query: String) -> R<Vec<SearchResult>> {
+    let targets: Vec<(u32, PathBuf, Option<crate::state::Db>)> = state
         .roots()
         .into_iter()
-        .filter_map(|r| state.db(r.id).ok().map(|d| (r.id, d)))
+        .map(|r| (r.id, r.path.clone(), state.db(r.id).ok()))
         .collect();
     blocking(move || {
-        let mut hits = Vec::new();
-        for (root_id, db) in targets {
-            let conn = lock(&db);
-            hits.extend(db::search(&conn, root_id, &query, 60).unwrap_or_default());
+        let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        if terms.is_empty() {
+            return Ok(vec![]);
         }
-        hits.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal));
-        hits.truncate(80);
-        Ok(hits)
+        let mut names = Vec::new();
+        let mut hits = Vec::new();
+        for (root_id, root_path, db) in targets {
+            names.extend(library::name_matches(&root_path, &terms, NAME_LIMIT).into_iter().map(|m| (root_id, m)));
+            if let Some(db) = db {
+                let conn = lock(&db);
+                hits.extend(db::search(&conn, root_id, &query, 60).unwrap_or_default());
+            }
+        }
+        Ok(merge_search(names, hits))
     })
     .await
 }
@@ -810,6 +884,69 @@ pub fn reindex(app: AppHandle, state: State<AppState>, root: u32) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hit(root: u32, path: &str, source: &'static str, score: f64) -> db::Hit {
+        db::Hit {
+            root,
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            snippet: format!("<mark>{path}</mark>"),
+            score,
+            source,
+        }
+    }
+
+    #[test]
+    fn merge_search_ranks_names_first_and_dedupes_content() {
+        let nm = |path: &str, is_dir: bool, rank: (u8, usize)| library::NameMatch {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            is_dir,
+            kind: if is_dir { "folder" } else { library::kind_of(std::path::Path::new(path)) },
+            rank,
+        };
+        let names = vec![(1, nm("a/quantum notes.md", false, (0, 16))), (2, nm("quantum", true, (0, 7)))];
+        let hits = vec![
+            hit(1, "b/other.pdf", "file", -2.0),
+            hit(1, "a/quantum notes.md", "file", -5.0),
+            hit(1, "a/quantum notes.md", "note", -1.0),
+            hit(2, "c/x.docx", "file", -3.0),
+        ];
+        let r = merge_search(names, hits);
+        let rows: Vec<(u32, &str, &str, &str)> = r.iter().map(|x| (x.root, x.path.as_str(), x.source, x.kind)).collect();
+        assert_eq!(
+            rows,
+            [
+                (2, "quantum", "name", "folder"),
+                (1, "a/quantum notes.md", "name", "markdown"),
+                (2, "c/x.docx", "file", "docx"),
+                (1, "b/other.pdf", "file", "pdf"),
+                (1, "a/quantum notes.md", "note", "markdown"),
+            ]
+        );
+        assert_eq!(r[1].snippet.as_deref(), Some("<mark>a/quantum notes.md</mark>"));
+        assert!(r[0].snippet.is_none() && r[0].is_dir);
+    }
+
+    #[test]
+    fn name_matches_walks_paths_and_skips_hidden() {
+        let dir = std::env::temp_dir().join(format!("nd-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Physics/empty quantum")).unwrap();
+        fs::create_dir_all(dir.join(".notedeck")).unwrap();
+        fs::write(dir.join("Physics/Quantum.md"), "x").unwrap();
+        fs::write(dir.join("Physics/waves.pdf"), "x").unwrap();
+        fs::write(dir.join(".notedeck/quantum.db"), "x").unwrap();
+        let terms = vec!["quantum".to_string()];
+        let r = library::name_matches(&dir, &terms, 8);
+        let got: Vec<(&str, bool)> = r.iter().map(|m| (m.path.as_str(), m.is_dir)).collect();
+        assert_eq!(got, [("Physics/Quantum.md", false), ("Physics/empty quantum", true)]);
+        // Folder-path matches rank after name matches.
+        let r = library::name_matches(&dir, &["phys".into(), "wav".into()], 8);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].path.as_str(), r[0].rank.0, r[0].kind), ("Physics/waves.pdf", 1, "pdf"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn create_note_latex_uses_tex_extension() {

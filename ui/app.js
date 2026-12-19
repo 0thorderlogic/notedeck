@@ -753,7 +753,7 @@ function updateWordStats(stats) {
     el.textContent = "";
     return;
   }
-  const mins = stats.readingMins ?? Math.max(1, Math.round(stats.words / 200));
+  const mins = stats.reading_mins ?? Math.max(1, Math.ceil(stats.words / 200));
   el.textContent = `${stats.words.toLocaleString()} word${stats.words === 1 ? "" : "s"} · ${mins} min read`;
 }
 
@@ -1718,43 +1718,18 @@ function openSearch() {
 }
 function closeSearch() { $("#search-overlay").classList.remove("open"); }
 
-function nameMatches(q) {
-  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
-  const out = [];
-  const walk = (root, nodes) => {
-    for (const n of nodes) {
-      const hay = n.path.toLowerCase();
-      if (terms.every((t) => hay.includes(t))) out.push({ root, path: n.path, name: n.name, kind: n.kind, isDir: n.is_dir });
-      if (n.children) walk(root, n.children);
-    }
-  };
-  for (const [root, nodes] of S.trees) walk(root, nodes);
-  return out.sort((a, b) => a.name.length - b.name.length).slice(0, 8);
-}
-
 const runSearch = debounce(async () => {
   const q = $("#search-input").value.trim();
   const list = $("#search-results");
   if (!q) {
     searchResults = S.overview.recent.map((e) => ({ ...e, isDir: e.kind === "folder", section: "Recent" }));
   } else {
-    const names = nameMatches(q).map((r) => ({ ...r, section: "Files & folders" }));
+    // One ranked list from Rust: name matches, then content and companion-note hits.
     let hits = [];
     try { hits = await invoke("search", { query: q }); } catch { /* ignore */ }
-    const seen = new Set(names.map((n) => key(n.root, n.path)));
-    const content = hits
-      .filter((hh) => hh.source === "note" || !seen.has(key(hh.root, hh.path)))
-      .map((hh) => ({
-        ...hh,
-        kind: findNode(hh.root, hh.path)?.kind || "file",
-        isDir: false,
-        section: hh.source === "note" ? "Companion notes" : "In notes",
-      }));
-    for (const n of names) {
-      const m = hits.find((hh) => hh.source !== "note" && hh.root === n.root && hh.path === n.path);
-      if (m) n.snippet = m.snippet;
-    }
-    searchResults = [...names, ...content];
+    if ($("#search-input").value.trim() !== q) return; // a newer query is on its way
+    const SECTION = { name: "Files & folders", file: "In notes", note: "Companion notes" };
+    searchResults = hits.map((hh) => ({ ...hh, isDir: hh.is_dir, section: SECTION[hh.source] || "In notes" }));
   }
   searchSel = 0;
   let lastSection = "";

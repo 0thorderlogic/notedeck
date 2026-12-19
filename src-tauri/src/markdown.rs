@@ -6,7 +6,10 @@ use std::io::{self, Write};
 use std::sync::OnceLock;
 
 use comrak::adapters::SyntaxHighlighterAdapter;
-use comrak::{markdown_to_html_with_plugins, Options, Plugins};
+use comrak::html::Anchorizer;
+use comrak::nodes::{AstNode, NodeValue};
+use comrak::{format_html_with_plugins, markdown_to_html_with_plugins, parse_document, Arena, Options, Plugins};
+use serde::Serialize;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
 use syntect::html::{
@@ -208,7 +211,7 @@ fn write_tag(
     output.write_all(b">")
 }
 
-pub fn render(text: &str) -> String {
+fn options() -> Options<'static> {
     let mut o = Options::default();
     o.extension.strikethrough = true;
     o.extension.table = true;
@@ -224,12 +227,128 @@ pub fn render(text: &str) -> String {
     o.parse.smart = true;
     // Raw HTML is allowed: notes are shown in a sandboxed frame.
     o.render.unsafe_ = true;
+    o
+}
 
+pub fn render(text: &str) -> String {
+    render_full(text).html
+}
+
+/// One heading of the table of contents (h1–h4).
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct HeadingItem {
+    pub level: u8,
+    pub text: String,
+    /// Same value as the `id` comrak writes for this heading.
+    pub slug: String,
+    /// 0-based source line, for scrolling the editor.
+    pub line: usize,
+    /// Position among the outline items (and among the h1–h4 elements of the HTML).
+    pub index: usize,
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Default)]
+pub struct WordStats {
+    pub words: usize,
+    pub chars: usize,
+    pub reading_mins: usize,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct Rendered {
+    pub html: String,
+    pub outline: Vec<HeadingItem>,
+    pub stats: WordStats,
+}
+
+/// Render Markdown and, from the same parse, its outline and word statistics.
+pub fn render_full(text: &str) -> Rendered {
+    let o = options();
     let adapter = SyntectAdapter;
     let mut plugins = Plugins::default();
     plugins.render.codefence_syntax_highlighter = Some(&adapter);
 
-    markdown_to_html_with_plugins(text, &o, &plugins)
+    let arena = Arena::new();
+    let root = parse_document(&arena, text, &o);
+
+    // comrak anchorizes every heading in document order; doing the same with a fresh
+    // Anchorizer reproduces its ids exactly, including the -1, -2 suffixes of duplicates.
+    let mut anchorizer = Anchorizer::new();
+    let mut outline = Vec::new();
+    let mut fm_lines = 0;
+    for node in root.descendants() {
+        let data = node.data.borrow();
+        match &data.value {
+            NodeValue::FrontMatter(fm) => fm_lines = fm.lines().count(),
+            NodeValue::Heading(h) => {
+                let mut raw = String::new();
+                collect_text(node, &mut raw);
+                let slug = anchorizer.anchorize(raw.clone());
+                if h.level <= 4 {
+                    outline.push(HeadingItem {
+                        level: h.level,
+                        text: raw.trim().to_string(),
+                        slug,
+                        line: data.sourcepos.start.line.saturating_sub(1),
+                        index: outline.len(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    // Front matter is cut before parsing, so source lines are relative to the body.
+    if fm_lines > 0 {
+        for h in &mut outline {
+            h.line += fm_lines;
+        }
+    }
+
+    let mut out = Vec::with_capacity(text.len() * 2);
+    let html = match format_html_with_plugins(root, &o, &mut out, &plugins) {
+        Ok(()) => String::from_utf8(out).unwrap_or_default(),
+        Err(_) => markdown_to_html_with_plugins(text, &o, &plugins),
+    };
+    Rendered { html, outline, stats: word_stats(text, true) }
+}
+
+/// Text of a heading, as comrak collects it for header ids.
+fn collect_text<'a>(node: &'a AstNode<'a>, out: &mut String) {
+    match &node.data.borrow().value {
+        NodeValue::Text(t) => out.push_str(t),
+        NodeValue::Code(c) => out.push_str(&c.literal),
+        NodeValue::Math(m) => out.push_str(&m.literal),
+        NodeValue::LineBreak | NodeValue::SoftBreak => out.push(' '),
+        _ => {
+            for n in node.children() {
+                collect_text(n, out);
+            }
+        }
+    }
+}
+
+/// Words (whitespace separated), characters and reading time at 200 words a minute.
+/// For Markdown a leading YAML front matter block is not counted.
+pub fn word_stats(text: &str, markdown: bool) -> WordStats {
+    let body = if markdown { strip_front_matter(text) } else { text };
+    let words = body.split_whitespace().count();
+    // UTF-16 units, like String.length in the UI.
+    let chars = body.encode_utf16().count();
+    let reading_mins = if words == 0 { 0 } else { words.div_ceil(200) };
+    WordStats { words, chars, reading_mins }
+}
+
+fn strip_front_matter(text: &str) -> &str {
+    let rest = text.strip_prefix("---\r\n").or_else(|| text.strip_prefix("---\n"));
+    let Some(rest) = rest else { return text };
+    let mut pos = 0;
+    for line in rest.split_inclusive('\n') {
+        pos += line.len();
+        if line.trim_end_matches(['\r', '\n']) == "---" && line.ends_with('\n') {
+            return &rest[pos..];
+        }
+    }
+    text
 }
 
 /// Scope syntect's generated CSS rules under a theme selector so Light/Dark switches instantly.
@@ -427,6 +546,36 @@ mod tests {
             let html = render(text);
             assert!(!html.contains("data-math-style"), "{text:?} -> {html}");
         }
+    }
+
+    #[test]
+    fn outline_slugs_match_html_ids() {
+        let md = "---\ntitle: x\n---\n# Intro *one*\n\ntext\n\n## Intro one\n\n```\n# not a heading\n```\n\n##### Deep\n\n### `code` & [link](http://x)\n";
+        let r = render_full(md);
+        let slugs: Vec<&str> = r.outline.iter().map(|h| h.slug.as_str()).collect();
+        assert_eq!(slugs, ["intro-one", "intro-one-1", "code--link"], "{:?}", r.outline);
+        for h in &r.outline {
+            assert!(r.html.contains(&format!("id=\"{}\"", h.slug)), "{} not in {}", h.slug, r.html);
+        }
+        assert_eq!(r.outline[0].text, "Intro one");
+        assert_eq!(r.outline[0].level, 1);
+        let lines: Vec<&str> = md.lines().collect();
+        for h in &r.outline {
+            assert!(lines[h.line].starts_with('#'), "line {} is {:?}", h.line, lines[h.line]);
+        }
+        assert_eq!(r.outline.iter().map(|h| h.index).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(r.html, render(md));
+    }
+
+    #[test]
+    fn word_stats_skip_front_matter() {
+        let s = word_stats("---\ntitle: a b c\n---\none two  three\n", true);
+        assert_eq!((s.words, s.reading_mins), (3, 1));
+        assert_eq!(s.chars, "one two  three\n".len());
+        assert_eq!(word_stats("---\nx\n", true).words, 2);
+        assert_eq!(word_stats("", false), WordStats::default());
+        assert_eq!(word_stats(&"w ".repeat(401), false).reading_mins, 3);
+        assert_eq!(word_stats("héllo 🙂", false).chars, 8);
     }
 
     #[test]
