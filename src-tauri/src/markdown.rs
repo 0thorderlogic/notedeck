@@ -217,6 +217,9 @@ pub fn render(text: &str) -> String {
     o.extension.superscript = true;
     o.extension.header_ids = Some(String::new());
     o.extension.front_matter_delimiter = Some("---".into());
+    // $…$ / $$…$$ and ```math become <span data-math-style>; KaTeX renders them in the preview frame.
+    o.extension.math_dollars = true;
+    o.extension.math_code = true;
     o.parse.smart = true;
     // Raw HTML is allowed: notes are shown in a sandboxed frame.
     o.render.unsafe_ = true;
@@ -385,20 +388,44 @@ ul:has(> li > input[type=checkbox]) { padding-left: 1.2em; }
 li input[type=checkbox] { appearance: none; width: 1em; height: 1em; margin: 0 .45em 0 -1.3em; vertical-align: -.15em;
   border: 1.5px solid var(--muted); border-radius: 4px; background: var(--bg); }
 li input[type=checkbox]:checked { background: var(--link) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 8.5l3 3 6-6.5' stroke='white' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/100% no-repeat; border-color: var(--link); }
+.katex-display, .nd-math-block { overflow-x: auto; overflow-y: hidden; }
+.nd-math-block { margin: 1em 0; text-align: center; }
 "#;
 
 pub fn page(body_html: &str, theme: &str, base: Option<&str>) -> String {
     let base_tag = base.map(|b| format!("<base href=\"{b}\">")).unwrap_or_default();
     let theme = if theme == "dark" { "dark" } else { "light" };
     let css = page_css();
+    // The bridge (without a token) only typesets math; it loads KaTeX from /__nd/vendor/katex/.
+    let math = if body_html.contains("data-math-style") { "<script src=\"/__nd/frame-bridge.js\"></script>" } else { "" };
     format!(
-        "<!DOCTYPE html><html data-theme=\"{theme}\"><head><meta charset=\"utf-8\">{base_tag}<style>{css}</style></head><body>{body_html}</body></html>"
+        "<!DOCTYPE html><html data-theme=\"{theme}\"><head><meta charset=\"utf-8\">{base_tag}<style>{css}</style></head><body>{body_html}{math}</body></html>"
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn math_becomes_marked_spans_but_prices_stay_text() {
+        let html = render("Inline $x^2$ and\n\n$$\\int_0^1 f$$\n\n```math\na+b\n```\n");
+        assert!(html.contains(r#"data-math-style="inline">x^2<"#), "{html}");
+        assert!(html.contains(r#"data-math-style="display">\int_0^1 f<"#), "{html}");
+        assert!(html.matches("data-math-style=\"display\"").count() >= 2, "{html}");
+        assert!(page(&html, "light", None).contains("/__nd/frame-bridge.js"));
+        assert!(!page("<p>x</p>", "light", None).contains("<script"));
+        for text in [
+            "It costs $5 and $10 today.",
+            "Between $5-$10 per item.",
+            "From US$20 to US$30.",
+            "| a | b |\n|---|---|\n| $5 | $10 |\n",
+            "Save $3 now, $4 later",
+        ] {
+            let html = render(text);
+            assert!(!html.contains("data-math-style"), "{text:?} -> {html}");
+        }
+    }
 
     #[test]
     fn markdown_fenced_code_uses_syntect_classes() {

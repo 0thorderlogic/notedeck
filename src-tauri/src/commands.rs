@@ -12,7 +12,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::library::{self, check_name, move_path, unique_path, Node};
 use crate::state::{to_rel, AppState, Config, Root, TabRef};
-use crate::{convert, db, indexer, markdown, protocol, sheets, watcher};
+use crate::{convert, db, indexer, latex, markdown, protocol, sheets, synctex, watcher};
 
 type R<T> = Result<T, String>;
 
@@ -83,6 +83,7 @@ pub fn set_settings(
     autosave: Option<bool>,
     default_editor_mode: Option<String>,
     open_tabs: Option<Vec<TabRef>>,
+    latex_engine: Option<String>,
 ) -> R<()> {
     {
         let mut c = lock(&state.config);
@@ -103,6 +104,11 @@ pub fn set_settings(
         }
         if let Some(tabs) = open_tabs {
             c.open_tabs = tabs;
+        }
+        if let Some(engine) = latex_engine {
+            if latex::ENGINES.contains(&engine.as_str()) {
+                c.latex_engine = engine;
+            }
         }
     }
     state.save_config()
@@ -449,6 +455,122 @@ pub fn has_libreoffice() -> bool {
     convert::find_soffice().is_some()
 }
 
+// ------------------------------------------------------------------ LaTeX
+
+/// Compile `content` (the editor buffer of `path`) to PDF. `full` also runs the
+/// bibliography tool and reruns; otherwise one quick pass for live preview.
+#[tauri::command]
+pub async fn latex_compile(
+    state: State<'_, AppState>,
+    jobs: State<'_, std::sync::Arc<latex::LatexJobs>>,
+    root: u32,
+    path: String,
+    content: String,
+    full: bool,
+) -> R<latex::CompileResult> {
+    let library_root = state.root_path(root)?.canonicalize().map_err(e)?;
+    let cache_dir = state.cache_dir.clone();
+    let engine = lock(&state.config).latex_engine.clone();
+    let jobs = jobs.inner().clone();
+    blocking(move || {
+        latex::compile(
+            &jobs,
+            latex::CompileRequest {
+                library_root: &library_root,
+                rel: &path,
+                content: &content,
+                full,
+                engine_setting: &engine,
+                cache_dir: &cache_dir,
+            },
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn latex_pdf(state: State<'_, AppState>, job: String) -> R<Response> {
+    let pdf = latex::output_pdf(&state.cache_dir, &job)?;
+    let bytes = blocking(move || fs::read(pdf).map_err(e)).await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn latex_cancel(jobs: State<'_, std::sync::Arc<latex::LatexJobs>>, job: String) {
+    jobs.cancel(&job);
+}
+
+#[tauri::command]
+pub fn latex_engines() -> Vec<latex::EngineInfo> {
+    latex::available_engines()
+}
+
+/// True when the next compile will be Tectonic's first (it downloads packages).
+#[tauri::command]
+pub fn latex_first_run(state: State<AppState>) -> bool {
+    let engine = lock(&state.config).latex_engine.clone();
+    latex::tectonic_first_run(&engine, &state.cache_dir)
+}
+
+#[derive(Serialize)]
+pub struct ExportResult {
+    pub path: String,
+    pub exists: bool,
+    pub written: bool,
+}
+
+/// Copy the compiled PDF of `job` next to its main `.tex` file (`main` is library-relative).
+#[tauri::command]
+pub async fn latex_export(state: State<'_, AppState>, root: u32, main: String, job: String, overwrite: bool) -> R<ExportResult> {
+    let pdf = latex::output_pdf(&state.cache_dir, &job)?;
+    let pdf_rel = match main.rsplit_once('.') {
+        Some((stem, _)) => format!("{stem}.pdf"),
+        None => format!("{main}.pdf"),
+    };
+    let target = state.resolve(root, &pdf_rel)?;
+    let exists = target.exists();
+    if exists && !overwrite {
+        return Ok(ExportResult { path: pdf_rel, exists, written: false });
+    }
+    blocking(move || fs::copy(pdf, target).map(|_| ()).map_err(e)).await?;
+    Ok(ExportResult { path: pdf_rel, exists, written: true })
+}
+
+/// SyncTeX forward search: line of `path` → place in the PDF of `job`.
+#[tauri::command]
+pub async fn latex_forward(state: State<'_, AppState>, root: u32, job: String, path: String, line: u32) -> R<Option<synctex::PdfLoc>> {
+    let cache = state.cache_dir.clone();
+    let file = state.resolve(root, &path)?;
+    blocking(move || {
+        let (main_rel, build_tex, src_dir) = latex::job_meta(&cache, &job).ok_or("Compile the document first")?;
+        let sync = synctex::load(&latex::output_synctex(&cache, &job)?)?;
+        let alias = (main_rel == path).then_some(build_tex.as_path());
+        Ok(sync.forward(&file, alias, &src_dir, line))
+    })
+    .await
+}
+
+#[derive(Serialize)]
+pub struct SourceLoc {
+    pub path: String,
+    pub line: u32,
+}
+
+/// SyncTeX inverse search: point on a PDF page (bp from the top-left) → source file and line.
+#[tauri::command]
+pub async fn latex_inverse(state: State<'_, AppState>, root: u32, job: String, page: u32, x: f64, y: f64) -> R<Option<SourceLoc>> {
+    let cache = state.cache_dir.clone();
+    let library_root = state.root_path(root)?;
+    blocking(move || {
+        let (main_rel, build_tex, src_dir) = latex::job_meta(&cache, &job).ok_or("Compile the document first")?;
+        let main_abs = crate::state::safe_join(&library_root, &main_rel)?;
+        let sync = synctex::load(&latex::output_synctex(&cache, &job)?)?;
+        let Some((abs, line)) = sync.inverse(page, x, y, &src_dir, &build_tex, &main_abs) else { return Ok(None) };
+        Ok(to_rel(&library_root, &abs).filter(|r| !r.is_empty() && abs.is_file()).map(|path| SourceLoc { path, line }))
+    })
+    .await
+}
+
 // ------------------------------------------------------------------ search, tags, favorites, notes
 
 #[tauri::command]
@@ -626,6 +748,14 @@ pub fn reindex(app: AppHandle, state: State<AppState>, root: u32) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_note_latex_uses_tex_extension() {
+        let (file_name, content) = build_note_file("My notes", "tex-notes");
+        assert_eq!(file_name, "My notes.tex");
+        assert!(content.contains("\\title{My notes}"));
+        assert_eq!(build_note_file("x.tex", "tex").0, "x.tex");
+    }
 
     #[test]
     fn create_note_does_not_escape_markdown_title() {

@@ -7,6 +7,7 @@
 //!
 //! Two internal routes support the note preview frames:
 //! - `/__nd/frame-bridge.js` serves the preview bridge script.
+//! - `/__nd/vendor/katex/{katex.min.js,katex.inline.css}` serve KaTeX for Markdown math.
 //! - `/__preview/<token>` serves HTML the UI staged with `set_preview`.
 //!
 //! HTML responses carry their own CSP ([`NOTE_CSP`]). Notes are shown in
@@ -37,6 +38,9 @@ const ALLOWED_ORIGINS: &[&str] = &[
 pub const NOTE_CSP: &str = "default-src * notefile: http://notefile.localhost data: blob: 'unsafe-inline' 'unsafe-eval'";
 
 const FRAME_BRIDGE_JS: &str = include_str!("../../ui/frame-bridge.js");
+
+/// Files under `/__nd/vendor/katex/` that note pages may load.
+const KATEX_FILES: &[&str] = &["katex.min.js", "katex.inline.css"];
 
 /// Most staged previews kept at once; older ones are evicted first.
 const MAX_PREVIEWS: usize = 24;
@@ -134,6 +138,17 @@ pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Cow<'static, 
             FRAME_BRIDGE_JS.as_bytes().to_vec(),
             origin,
         );
+    }
+    // KaTeX for math in Markdown, served from the app's embedded UI assets.
+    if let Some(file) = trimmed.strip_prefix("__nd/vendor/katex/") {
+        if !KATEX_FILES.contains(&file) {
+            return not_found("no such file", origin);
+        }
+        let asset = app.asset_resolver().get(format!("vendor/katex/{file}"));
+        return match asset {
+            Some(a) => respond(StatusCode::OK, &a.mime_type, a.bytes.to_vec(), origin),
+            None => not_found("no such file", origin),
+        };
     }
     if let Some(token) = trimmed.strip_prefix("__preview/") {
         let html = app.try_state::<PreviewStore>().and_then(|st| st.get(token));

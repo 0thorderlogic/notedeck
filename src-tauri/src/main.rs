@@ -5,10 +5,12 @@ mod commands;
 mod convert;
 mod db;
 mod indexer;
+mod latex;
 mod library;
 mod markdown;
 mod protocol;
 mod sheets;
+mod synctex;
 mod state;
 mod watcher;
 
@@ -27,6 +29,7 @@ fn main() {
             let roots = st.roots();
             app.manage(st);
             app.manage(protocol::PreviewStore::default());
+            app.manage(std::sync::Arc::new(latex::LatexJobs::default()));
             for root in roots {
                 if root.path.is_dir() {
                     commands::activate_root(app.handle(), &root);
@@ -68,6 +71,14 @@ fn main() {
         commands::write_sheet,
         commands::convert_to_pdf,
         commands::has_libreoffice,
+        commands::latex_compile,
+        commands::latex_pdf,
+        commands::latex_cancel,
+        commands::latex_engines,
+        commands::latex_first_run,
+        commands::latex_export,
+        commands::latex_forward,
+        commands::latex_inverse,
         commands::search,
         commands::get_meta,
         commands::get_file_note,
@@ -112,6 +123,14 @@ fn main() {
         commands::write_sheet,
         commands::convert_to_pdf,
         commands::has_libreoffice,
+        commands::latex_compile,
+        commands::latex_pdf,
+        commands::latex_cancel,
+        commands::latex_engines,
+        commands::latex_first_run,
+        commands::latex_export,
+        commands::latex_forward,
+        commands::latex_inverse,
         commands::search,
         commands::get_meta,
         commands::get_file_note,

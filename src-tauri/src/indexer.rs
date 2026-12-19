@@ -69,7 +69,7 @@ fn is_pptx_text_part(name: &str) -> bool {
 
 pub fn extract_text(path: &Path) -> String {
     let text = match kind_of(path) {
-        "markdown" | "text" => read_string(path),
+        "markdown" | "text" | "latex" => read_string(path),
         "html" => strip_html(&read_string(path)),
         "pdf" => pdf_text(path),
         "docx" => zip_xml_text(path, is_docx_text_part),

@@ -30,6 +30,7 @@ pub fn kind_of(path: &Path) -> &'static str {
         "html" | "htm" | "xhtml" => "html",
         "md" | "markdown" | "mdown" | "mkd" => "markdown",
         "pdf" => "pdf",
+        "tex" | "ltx" | "latex" => "latex",
         "docx" => "docx",
         "xlsx" | "xlsm" | "xls" | "ods" | "csv" | "tsv" => "sheet",
         "pptx" => "pptx",
@@ -37,7 +38,7 @@ pub fn kind_of(path: &Path) -> &'static str {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif" | "ico" => "image",
         "txt" | "text" | "log" | "json" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf"
         | "xml" | "css" | "js" | "ts" | "py" | "rs" | "c" | "h" | "cpp" | "hpp" | "java"
-        | "go" | "sh" | "bash" | "sql" | "org" | "rst" | "tex" | "lua" | "rb" | "php"
+        | "go" | "sh" | "bash" | "sql" | "org" | "rst" | "bib" | "sty" | "cls" | "lua" | "rb" | "php"
         | "kt" | "swift" | "cs" => "text",
         _ => "other",
     }
@@ -229,13 +230,163 @@ pub fn note_template(kind: &str, title: &str) -> (&'static str, String) {
             ),
         ),
         "txt" => ("txt", String::new()),
+        k if k == "tex" || k.starts_with("tex-") => ("tex", latex_template(k, &escape_latex(title))),
         _ => ("md", format!("# {title}\n\n")),
+    }
+}
+
+/// Escape LaTeX's special characters so a note name can be used as a title.
+pub fn escape_latex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '&' | '%' | '$' | '#' | '_' | '{' | '}' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '~' => out.push_str("\\textasciitilde{}"),
+            '^' => out.push_str("\\textasciicircum{}"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Starter documents for "New note → LaTeX". `kind` is `tex` (article) or `tex-<template>`.
+fn latex_template(kind: &str, title: &str) -> String {
+    match kind {
+        "tex-notes" => format!(
+            r"\documentclass[11pt]{{article}}
+\usepackage[margin=2.5cm]{{geometry}}
+\usepackage{{amsmath, amssymb, amsthm}}
+\usepackage{{hyperref}}
+
+\newtheorem{{theorem}}{{Theorem}}[section]
+\newtheorem{{lemma}}[theorem]{{Lemma}}
+\theoremstyle{{definition}}
+\newtheorem{{definition}}[theorem]{{Definition}}
+\newtheorem*{{example}}{{Example}}
+
+\title{{{title}}}
+\author{{}}
+\date{{\today}}
+
+\begin{{document}}
+\maketitle
+
+\section{{Introduction}}
+
+\begin{{definition}}
+A \emph{{term}} is \dots
+\end{{definition}}
+
+\begin{{theorem}}
+For all $n \ge 1$,
+\begin{{equation}}
+  \sum_{{k=1}}^{{n}} k = \frac{{n(n+1)}}{{2}}.
+\end{{equation}}
+\end{{theorem}}
+
+\begin{{proof}}
+By induction on $n$.
+\end{{proof}}
+
+\end{{document}}
+"
+        ),
+        "tex-beamer" => format!(
+            r"\documentclass{{beamer}}
+\usetheme{{Madrid}}
+
+\title{{{title}}}
+\author{{}}
+\date{{\today}}
+
+\begin{{document}}
+
+\begin{{frame}}
+  \titlepage
+\end{{frame}}
+
+\begin{{frame}}{{First slide}}
+  \begin{{itemize}}
+    \item First point
+    \item Second point
+  \end{{itemize}}
+\end{{frame}}
+
+\end{{document}}
+"
+        ),
+        "tex-letter" => format!(
+            r"\documentclass[11pt]{{letter}}
+\usepackage[margin=2.5cm]{{geometry}}
+
+\signature{{Your Name}}
+\address{{Street \\ City}}
+
+\begin{{document}}
+
+\begin{{letter}}{{Recipient \\ Address}}
+\opening{{Dear Sir or Madam,}}
+
+% {title}
+Write your letter here.
+
+\closing{{Yours faithfully,}}
+\end{{letter}}
+
+\end{{document}}
+"
+        ),
+        _ => format!(
+            r"\documentclass[11pt]{{article}}
+\usepackage[margin=2.5cm]{{geometry}}
+\usepackage{{amsmath, amssymb}}
+\usepackage{{graphicx}}
+\usepackage{{hyperref}}
+
+\title{{{title}}}
+\author{{}}
+\date{{\today}}
+
+\begin{{document}}
+\maketitle
+
+\section{{Introduction}}
+
+Write here. Inline math: $e^{{i\pi}} + 1 = 0$.
+
+\end{{document}}
+"
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latex_files_have_their_own_kind() {
+        assert_eq!(kind_of(Path::new("a/Thesis.TEX")), "latex");
+        assert_eq!(kind_of(Path::new("x.ltx")), "latex");
+        assert_eq!(kind_of(Path::new("refs.bib")), "text");
+        assert_eq!(kind_of(Path::new("style.sty")), "text");
+    }
+
+    #[test]
+    fn latex_templates_escape_title_and_compile_shape() {
+        assert_eq!(escape_latex(r"50% & $x_1$ #1 {a} ~^\"), r"50\% \& \$x\_1\$ \#1 \{a\} \textasciitilde{}\textasciicircum{}\textbackslash{}");
+        for kind in ["tex", "tex-notes", "tex-beamer", "tex-letter"] {
+            let (ext, body) = note_template(kind, "A & B");
+            assert_eq!(ext, "tex");
+            assert!(body.starts_with("\\documentclass"), "{kind}");
+            assert!(body.contains("\\begin{document}") && body.contains("\\end{document}"), "{kind}");
+            assert!(body.contains("A \\& B"), "{kind}");
+        }
+    }
 
     #[test]
     fn natural_key_sorts_numbers_case_insensitively_without_overflow() {

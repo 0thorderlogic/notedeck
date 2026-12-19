@@ -5,6 +5,64 @@
 (function(){
   var me = document.currentScript;
   var TOKEN = me ? me.getAttribute("data-nd-token") : null;
+
+  // ---- Math: comrak marks $…$, $$…$$ and ```math as [data-math-style]; KaTeX
+  // (vendored next to this script) is loaded only when a page contains math.
+  var KATEX_BASE = me && me.src ? new URL("vendor/katex/", me.src).href : null;
+  var katexState = 0; // 0 idle, 1 loading, 2 ready, 3 failed
+  var katexWaiters = [];
+  var mathCache = new Map();
+  function loadKatex(cb) {
+    if (katexState === 2) return cb();
+    if (katexState === 3 || !KATEX_BASE) return;
+    katexWaiters.push(cb);
+    if (katexState === 1) return;
+    katexState = 1;
+    var link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = KATEX_BASE + "katex.inline.css";
+    (document.head || document.documentElement).appendChild(link);
+    var sc = document.createElement("script");
+    sc.src = KATEX_BASE + "katex.min.js";
+    sc.onload = function() {
+      katexState = window.katex ? 2 : 3;
+      var w = katexWaiters; katexWaiters = [];
+      if (katexState === 2) for (var i = 0; i < w.length; i++) w[i]();
+    };
+    sc.onerror = function() { katexState = 3; katexWaiters = []; };
+    (document.head || document.documentElement).appendChild(sc);
+  }
+  function renderMath(after) {
+    var els = document.querySelectorAll("[data-math-style]:not([data-nd-math])");
+    if (!els.length) { if (after) after(); return; }
+    loadKatex(function() {
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        var tex = el.textContent;
+        var display = el.getAttribute("data-math-style") === "display";
+        var key = (display ? "D" : "I") + tex;
+        var html = mathCache.get(key);
+        if (html == null) {
+          try { html = window.katex.renderToString(tex, { displayMode: display, throwOnError: false, output: "htmlAndMathml" }); }
+          catch (e) { continue; }
+          if (mathCache.size > 800) mathCache.clear();
+          mathCache.set(key, html);
+        }
+        var host = el;
+        // ```math blocks arrive as <pre><code data-math-style>: render them as a plain block.
+        if (el.tagName === "CODE" && el.parentElement && el.parentElement.tagName === "PRE") {
+          host = document.createElement("div");
+          host.className = "nd-math-block";
+          el.parentElement.replaceWith(host);
+        }
+        host.innerHTML = html;
+        host.setAttribute("data-nd-math", "1");
+      }
+      if (after) after();
+    });
+  }
+  renderMath();
+
   if (!TOKEN) return;
   var suppressScroll = false;
   var suppressTimer = null;
@@ -76,6 +134,8 @@
         if (!p) return NodeFilter.FILTER_REJECT;
         var tag = p.tagName;
         if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEXTAREA" || tag === "INPUT") return NodeFilter.FILTER_REJECT;
+        // KaTeX keeps a hidden MathML copy of each formula; search only the visible one.
+        if (p.closest && p.closest(".katex-mathml")) return NodeFilter.FILTER_REJECT;
         return node.nodeValue && node.nodeValue.toLowerCase().indexOf(ql) !== -1 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
       }
     });
@@ -133,14 +193,19 @@
       var prevY = window.scrollY;
       hits = [];
       document.body.innerHTML = d.html;
-      if (d.scrollRatio != null) {
-        setSuppress();
-        window.scrollTo(0, d.scrollRatio * maxScroll());
-      } else {
-        setSuppress();
-        window.scrollTo(0, prevY);
-      }
-      if (lastQuery) runFind(lastQuery, true, false, true);
+      var restore = function() {
+        if (d.scrollRatio != null) {
+          setSuppress();
+          window.scrollTo(0, d.scrollRatio * maxScroll());
+        } else {
+          setSuppress();
+          window.scrollTo(0, prevY);
+        }
+        if (lastQuery) runFind(lastQuery, true, false, true);
+      };
+      restore();
+      // Math changes heights, so restore the scroll position again once it is typeset.
+      renderMath(restore);
     } else if (d.type === "theme") {
       document.documentElement.dataset.theme = d.theme;
     } else if (d.type === "css") {

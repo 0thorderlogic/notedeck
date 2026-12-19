@@ -59,7 +59,7 @@ const S = {
 };
 
 const KIND_LABEL = {
-  folder: "Folder", html: "HTML", markdown: "Markdown", pdf: "PDF", docx: "Word",
+  folder: "Folder", html: "HTML", markdown: "Markdown", latex: "LaTeX", pdf: "PDF", docx: "Word",
   sheet: "Spreadsheet", pptx: "PowerPoint", office: "Document", image: "Image",
   text: "Text", other: "File",
 };
@@ -766,7 +766,7 @@ async function renderFile() {
 
   const actions = h(`<div class="tb-actions">
     <div class="tags-edit">${meta.tags.map((t) => `<span class="tag chip">#${esc(t)}<button data-rm="${esc(t)}" title="Remove tag">${icon("x")}</button></span>`).join("")}
-      <input class="tag-input" list="tag-options" placeholder="+ tag" spellcheck="false"></div>
+      <input class="tag-input" list="tag-options" placeholder="Add tag" spellcheck="false"></div>
     <button class="icon-btn ${meta.favorite ? "fav-on" : ""}" id="tb-fav" title="Favorite">${icon("star")}</button>
     ${isMd ? `<button class="icon-btn ${S.outlineOpen ? "active" : ""}" id="tb-outline" title="Table of contents">${icon("outline")}</button>` : ""}
     <button class="tb-note-btn ${S.notesOpen ? "active" : ""} ${c.hasNote ? "has-note" : ""}" id="tb-notes" title="Companion note (Alt+N)">
@@ -846,6 +846,12 @@ async function mountViewer() {
     },
     onFindCount: (res) => { if (S.current === c) updateFindCount(res); },
     setStatus: (t) => { if (S.current === c) setStatus(t); },
+    // Open another file of this library in the editor and jump to a line (LaTeX problems, SyncTeX).
+    openFile: async (path, line) => {
+      if (S.current !== c) return;
+      if (path !== c.path || !S.edit) await openEntry(c.root, path, { edit: true });
+      if (line) S.view?.gotoLine?.(line);
+    },
   };
   try {
     const ctrl = await openViewer(ctx);
@@ -932,7 +938,7 @@ function initNotesDrawer() {
       <button class="icon-btn small" id="notes-close" title="Close notes (Alt+N)">${icon("x")}</button>
     </div>
     <div class="notes-body">
-      <textarea id="notes-editor" class="notes-editor" placeholder="Jot thoughts, summaries, questions, or links for this file… (Markdown supported)" spellcheck="true"></textarea>
+      <textarea id="notes-editor" class="notes-editor" placeholder="Notes on this file, in Markdown" spellcheck="true"></textarea>
       <div id="notes-preview" class="notes-preview" hidden></div>
     </div>
     <div class="notes-foot">
@@ -1089,7 +1095,7 @@ function initFindBar() {
   if (!bar) return;
   bar.innerHTML = `
     ${icon("search")}
-    <input id="find-input" placeholder="Find in file…" spellcheck="false" autocomplete="off">
+    <input id="find-input" placeholder="Find" spellcheck="false" autocomplete="off">
     <span id="find-count" class="find-count"></span>
     <button class="icon-btn" id="find-prev" title="Previous match (Shift+Enter)">${icon("chevronUp")}</button>
     <button class="icon-btn" id="find-next" title="Next match (Enter)">${icon("chevronDown")}</button>
@@ -1283,7 +1289,7 @@ function fileList(entries, title, subtitle = "") {
       </div>
       <div class="folder-filter">
         ${icon("search")}
-        <input id="folder-filter-input" placeholder="Filter items…" value="${esc(S.folderFilter)}" spellcheck="false" autocomplete="off">
+        <input id="folder-filter-input" placeholder="Filter" value="${esc(S.folderFilter)}" spellcheck="false" autocomplete="off">
         <button class="folder-filter-clear" id="folder-filter-clear" title="Clear filter" ${S.folderFilter ? "" : "hidden"}>${icon("x")}</button>
       </div>
     </div>
@@ -1476,7 +1482,15 @@ async function newNote(root, parent) {
     title: "New note",
     fields: [
       { name: "name", label: "Name", value: "Untitled" },
-      { name: "kind", label: "Type", type: "select", value: localStorage.getItem("noteKind") || "md", options: [{ value: "md", label: "Markdown (.md)" }, { value: "html", label: "HTML page (.html)" }, { value: "txt", label: "Plain text (.txt)" }] },
+      { name: "kind", label: "Type", type: "select", value: localStorage.getItem("noteKind") || "md", options: [
+        { value: "md", label: "Markdown (.md)" },
+        { value: "html", label: "HTML page (.html)" },
+        { value: "txt", label: "Plain text (.txt)" },
+        { value: "tex", label: "LaTeX — article (.tex)" },
+        { value: "tex-notes", label: "LaTeX — lecture notes with theorems (.tex)" },
+        { value: "tex-beamer", label: "LaTeX — Beamer slides (.tex)" },
+        { value: "tex-letter", label: "LaTeX — letter (.tex)" },
+      ] },
     ],
     buttons: [{ label: "Cancel", value: null }, { label: "Create", value: "ok", primary: true }],
   });
@@ -1763,6 +1777,9 @@ function bindSearch() {
 // ================================================================== settings
 
 async function openSettings() {
+  const engines = await invoke("latex_engines").catch(() => []);
+  const have = Object.fromEntries(engines.map((e) => [e.name, e.available]));
+  const engineLabel = (name, label) => `${label}${name in have && !have[name] ? " — not installed" : ""}`;
   const r = await modal({
     title: "Settings",
     message: `Libraries: ${S.config.roots.map((rt) => `<b>${esc(rt.name)}</b> <span class="muted">${esc(rt.path)}</span>`).join("<br>") || "none"}<br><span class="muted small">Right-click a library in the sidebar to rename or remove it.</span>`,
@@ -1771,6 +1788,13 @@ async function openSettings() {
       { name: "font", label: "Editor font size", type: "select", value: String(S.config.font_size), options: [12, 13, 14, 15, 16, 18, 20, 22].map((n) => ({ value: String(n), label: n + " px" })) },
       { name: "defaultMode", label: "Default editor mode", type: "select", value: S.config.default_editor_mode || "view", options: [{ value: "view", label: "View (preview)" }, { value: "edit", label: "Edit" }] },
       { name: "autosave", label: "Autosave changes after 1.5s", type: "checkbox", value: S.config.autosave !== false },
+      { name: "latexEngine", label: "LaTeX engine", type: "select", value: S.config.latex_engine || "auto", options: [
+        { value: "auto", label: "Automatic (Tectonic if bundled, else installed TeX)" },
+        { value: "tectonic", label: engineLabel("tectonic", "Tectonic (bundled)") },
+        { value: "pdflatex", label: engineLabel("pdflatex", "pdflatex (installed TeX)") },
+        { value: "xelatex", label: engineLabel("xelatex", "xelatex (installed TeX)") },
+        { value: "lualatex", label: engineLabel("lualatex", "lualatex (installed TeX)") },
+      ] },
     ],
     buttons: [{ label: "Cancel", value: null }, { label: "Save", value: "ok", primary: true }],
   });
@@ -1779,17 +1803,22 @@ async function openSettings() {
   const newFont = +r.values.font;
   const newMode = r.values.defaultMode;
   const newAutosave = !!r.values.autosave;
+  const newEngine = r.values.latexEngine;
+  const engineChanged = newEngine !== (S.config.latex_engine || "auto");
   await invoke("set_settings", {
     theme: newTheme,
     fontSize: newFont,
     defaultEditorMode: newMode,
     autosave: newAutosave,
+    latexEngine: newEngine,
   }).catch(() => invoke("set_settings", { theme: newTheme, fontSize: newFont }));
 
   S.config.theme = newTheme;
   S.config.font_size = newFont;
   S.config.default_editor_mode = newMode;
   S.config.autosave = newAutosave;
+  S.config.latex_engine = newEngine;
+  if (engineChanged && S.current?.kind === "latex" && !S.dirty) rerenderView();
   document.documentElement.style.setProperty("--editor-font", S.config.font_size + "px");
   applyTheme();
   applyViewerTheme();

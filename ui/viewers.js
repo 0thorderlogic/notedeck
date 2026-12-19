@@ -15,10 +15,11 @@
 // }
 
 import { invoke, fileUrl, dirUrl, previewUrl, NOTE_BRIDGE_URL, esc, h, debounce, extOf, baseName, icon, toast } from "./util.js";
+import { latexEditor, latexView } from "./latex.js";
 
 const SANDBOX = "allow-scripts allow-popups allow-forms allow-modals allow-downloads";
 
-export const EDITABLE = new Set(["markdown", "html", "text", "sheet"]);
+export const EDITABLE = new Set(["markdown", "html", "text", "sheet", "latex"]);
 
 const SYNC_ICON = `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></svg>`;
 
@@ -31,6 +32,7 @@ export async function openViewer(ctx) {
     case "text": return textView(ctx);
     case "image": return imageView(ctx);
     case "pdf": return pdfView(ctx, await readBytes(ctx));
+    case "latex": return ctx.edit ? latexEditor(ctx) : latexView(ctx);
     case "docx": return docxView(ctx);
     case "sheet": return sheetView(ctx);
     case "pptx": return pptxView(ctx);
@@ -221,7 +223,7 @@ function createDomFinder(getRoot, onCount) {
   return { find, clear };
 }
 
-function createTextareaFinder(ta, onCount) {
+export function createTextareaFinder(ta, onCount) {
   let lastQuery = "";
   let matches = [];
   let activeIdx = -1;
@@ -684,7 +686,7 @@ function splitEditor(ctx, text, { mode, getPath, setPath, toolbar }) {
   };
 }
 
-function dragGutter(wrap) {
+export function dragGutter(wrap) {
   const g = wrap.querySelector(".split-gutter");
   g.addEventListener("pointerdown", (e) => {
     g.setPointerCapture(e.pointerId);
@@ -830,8 +832,13 @@ async function loadPdfJs() {
   return pdfMods;
 }
 
-export async function pdfView(ctx, data, note = "") {
-  let currentPath = ctx.path;
+/**
+ * PDF viewer. `data` may be null (shows a placeholder until `reload(bytes)`).
+ * Options: `mount` (element to attach to, default ctx.el), `compact` (hide the find box).
+ * `reload(bytes)` renders the new document behind the current one and swaps
+ * when it's drawn, keeping zoom and scroll position (used by the LaTeX preview).
+ */
+export async function pdfView(ctx, data, note = "", { mount = ctx.el, compact = false } = {}) {
   const { lib, viewer: V } = await loadPdfJs();
   const wrap = h(`<div class="pdf-wrap">
     <div class="sub-toolbar">
@@ -847,75 +854,148 @@ export async function pdfView(ctx, data, note = "") {
       </select>
       <button class="icon-btn" data-a="in" title="Zoom in (Ctrl +)">${icon("zoomIn")}</button>
       <span class="grow"></span>
-      <input class="find" placeholder="Find in document" spellcheck="false">
-      <button class="icon-btn small" data-a="find-prev" title="Previous match (Shift+Enter)">‹</button>
-      <button class="icon-btn small" data-a="find-next" title="Next match (Enter)">›</button>
-      <button class="icon-btn small" data-a="find-clear" title="Clear find">×</button>
-      <span class="find-count"></span>
+      <span class="pdf-extra"></span>
+      <span class="find-box" ${compact ? "hidden" : ""}>
+        <input class="find" placeholder="Find in document" spellcheck="false">
+        <button class="icon-btn small" data-a="find-prev" title="Previous match (Shift+Enter)">‹</button>
+        <button class="icon-btn small" data-a="find-next" title="Next match (Enter)">›</button>
+        <button class="icon-btn small" data-a="find-clear" title="Clear find">×</button>
+        <span class="find-count"></span>
+      </span>
     </div>
-    <div class="pdf-area"><div class="pdf-container"><div class="pdfViewer"></div></div></div>
+    <div class="pdf-area"><div class="pdf-placeholder empty-state"><p class="muted"></p></div></div>
   </div>`);
-  ctx.el.appendChild(wrap);
-  const container = wrap.querySelector(".pdf-container");
-  const eventBus = new V.EventBus();
-  const linkService = new V.PDFLinkService({ eventBus, externalLinkTarget: V.LinkTarget.BLANK });
-  const findController = new V.PDFFindController({ eventBus, linkService });
-  const pdfViewer = new V.PDFViewer({ container, eventBus, linkService, findController, removePageBorders: false });
-  linkService.setViewer(pdfViewer);
-
-  const base = new URL("./vendor/pdfjs/", import.meta.url).href;
-  const task = lib.getDocument({ data, cMapUrl: base + "cmaps/", cMapPacked: true, standardFontDataUrl: base + "standard_fonts/", isEvalSupported: false });
-  const doc = await task.promise;
-  pdfViewer.setDocument(doc);
-  linkService.setDocument(doc, null);
-
+  mount.appendChild(wrap);
+  const area = wrap.querySelector(".pdf-area");
+  const placeholder = wrap.querySelector(".pdf-placeholder");
   const pageInput = wrap.querySelector(".page-input");
+  const pageCount = wrap.querySelector(".page-count");
   const zoomSel = wrap.querySelector(".zoom");
   const findCount = wrap.querySelector(".find-count");
   const find = wrap.querySelector(".find");
-  wrap.querySelector(".page-count").textContent = doc.numPages;
-  eventBus.on("pagesinit", () => { pdfViewer.currentScaleValue = "page-width"; });
-  eventBus.on("pagechanging", (e) => { pageInput.value = e.pageNumber; });
-  eventBus.on("scalechanging", (e) => {
+  const base = new URL("./vendor/pdfjs/", import.meta.url).href;
+  let cur = null; // { container, eventBus, linkService, findController, pdfViewer, doc }
+  let reloadSeq = 0;
+  let destroyed = false;
+
+  const showScale = (e) => {
     const v = e.presetValue || String(Math.round(e.scale * 100) / 100);
     if (![...zoomSel.options].some((o) => o.value === v)) {
       zoomSel.querySelector(".custom")?.remove();
       zoomSel.appendChild(h(`<option class="custom" value="${v}">${Math.round(e.scale * 100)}%</option>`));
     }
     zoomSel.value = v;
-  });
-  eventBus.on("updatefindmatchescount", ({ matchesCount }) => {
-    const total = matchesCount.total || 0;
-    const current = matchesCount.current || 0;
-    findCount.textContent = total ? `${current}/${total}` : "";
-    ctx.onFindCount?.({ current, total });
-  });
+  };
+
+  function makeBundle() {
+    const container = h(`<div class="pdf-container"><div class="pdfViewer"></div></div>`);
+    area.appendChild(container);
+    const eventBus = new V.EventBus();
+    const linkService = new V.PDFLinkService({ eventBus, externalLinkTarget: V.LinkTarget.BLANK });
+    const findController = new V.PDFFindController({ eventBus, linkService });
+    const pdfViewer = new V.PDFViewer({ container, eventBus, linkService, findController, removePageBorders: false });
+    linkService.setViewer(pdfViewer);
+    const b = { container, eventBus, linkService, findController, pdfViewer, doc: null, scaleValue: null, scroll: null, ready: null };
+    eventBus.on("pagesinit", () => {
+      pdfViewer.currentScaleValue = b.scaleValue || "page-width";
+      if (b.scroll) {
+        container.scrollTop = b.scroll.top;
+        container.scrollLeft = b.scroll.left;
+      }
+      b.ready?.();
+    });
+    eventBus.on("pagechanging", (e) => { if (cur === b) pageInput.value = e.pageNumber; });
+    eventBus.on("scalechanging", (e) => { if (cur === b) showScale(e); });
+    eventBus.on("updatefindmatchescount", ({ matchesCount }) => {
+      if (cur !== b) return;
+      const total = matchesCount.total || 0;
+      const current = matchesCount.current || 0;
+      findCount.textContent = total ? `${current}/${total}` : "";
+      ctx.onFindCount?.({ current, total });
+    });
+    return b;
+  }
+
+  async function openDoc(b, bytes) {
+    const task = lib.getDocument({ data: bytes, cMapUrl: base + "cmaps/", cMapPacked: true, standardFontDataUrl: base + "standard_fonts/", isEvalSupported: false });
+    b.doc = await task.promise;
+    b.pdfViewer.setDocument(b.doc);
+    b.linkService.setDocument(b.doc, null);
+  }
+
+  function disposeBundle(b) {
+    try { b.pdfViewer.cleanup?.(); } catch { /* ignore */ }
+    b.doc?.destroy();
+    b.container.remove();
+  }
+
+  function adopt(b) {
+    const old = cur;
+    cur = b;
+    b.container.style.visibility = "";
+    placeholder.hidden = true;
+    pageCount.textContent = b.doc.numPages;
+    pageInput.value = b.pdfViewer.currentPageNumber || 1;
+    if (old) disposeBundle(old);
+  }
+
+  if (data) {
+    const b = makeBundle();
+    await openDoc(b, data);
+    adopt(b);
+    ctx.setStatus?.(`${b.doc.numPages} page${b.doc.numPages === 1 ? "" : "s"}`);
+  }
+
+  async function reload(bytes) {
+    const seq = ++reloadSeq;
+    const b = makeBundle();
+    b.container.style.visibility = "hidden";
+    if (cur) {
+      b.scaleValue = cur.pdfViewer.currentScaleValue;
+      b.scroll = { top: cur.container.scrollTop, left: cur.container.scrollLeft };
+    }
+    const ready = new Promise((r) => { b.ready = r; });
+    const drawn = new Promise((r) => b.eventBus.on("pagerendered", r));
+    try {
+      await openDoc(b, bytes);
+      await ready;
+      await Promise.race([drawn, new Promise((r) => setTimeout(r, 600))]);
+    } catch (e) {
+      disposeBundle(b);
+      throw e;
+    }
+    if (destroyed || seq !== reloadSeq) { disposeBundle(b); return false; }
+    adopt(b);
+    return true;
+  }
 
   const dispatchFind = (query, { again = false, prev = false } = {}) => {
+    if (!cur) return;
     const q = String(query || "");
     if (!q) {
       findCount.textContent = "";
       ctx.onFindCount?.({ current: 0, total: 0 });
-      eventBus.dispatch("find", {
+      cur.eventBus.dispatch("find", {
         source: null, type: "", query: "",
         caseSensitive: false, entireWord: false, highlightAll: false, findPrevious: false, matchDiacritics: false,
       });
       return;
     }
-    eventBus.dispatch("find", {
+    cur.eventBus.dispatch("find", {
       source: null, type: again ? "again" : "", query: q,
       caseSensitive: false, entireWord: false, highlightAll: true, findPrevious: prev, matchDiacritics: false,
     });
   };
 
   const doFind = (again = false, prev = false) => dispatchFind(find.value, { again, prev });
+  const V_ = () => cur?.pdfViewer;
 
-  pageInput.addEventListener("change", () => { pdfViewer.currentPageNumber = Math.min(doc.numPages, Math.max(1, +pageInput.value || 1)); });
-  zoomSel.addEventListener("change", () => { pdfViewer.currentScaleValue = zoomSel.value; });
-  wrap.querySelector("[data-a=prev]").onclick = () => pdfViewer.previousPage();
-  wrap.querySelector("[data-a=next]").onclick = () => pdfViewer.nextPage();
-  wrap.querySelector("[data-a=in]").onclick = () => pdfViewer.increaseScale();
-  wrap.querySelector("[data-a=out]").onclick = () => pdfViewer.decreaseScale();
+  pageInput.addEventListener("change", () => { if (cur) V_().currentPageNumber = Math.min(cur.doc.numPages, Math.max(1, +pageInput.value || 1)); });
+  zoomSel.addEventListener("change", () => { if (cur) V_().currentScaleValue = zoomSel.value; });
+  wrap.querySelector("[data-a=prev]").onclick = () => V_()?.previousPage();
+  wrap.querySelector("[data-a=next]").onclick = () => V_()?.nextPage();
+  wrap.querySelector("[data-a=in]").onclick = () => V_()?.increaseScale();
+  wrap.querySelector("[data-a=out]").onclick = () => V_()?.decreaseScale();
   wrap.querySelector("[data-a=find-prev]").onclick = () => { if (find.value) doFind(true, true); };
   wrap.querySelector("[data-a=find-next]").onclick = () => { if (find.value) doFind(true, false); };
   wrap.querySelector("[data-a=find-clear]").onclick = () => {
@@ -935,26 +1015,35 @@ export async function pdfView(ctx, data, note = "") {
   });
 
   const onPdfKey = (e) => {
-    if (document.querySelector(".modal-backdrop")) return;
+    if (document.querySelector(".modal-backdrop") || !cur) return;
     if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
     if (e.key === "+" || e.key === "=") {
       e.preventDefault();
-      pdfViewer.increaseScale();
+      cur.pdfViewer.increaseScale();
     } else if (e.key === "-" || e.key === "_") {
       e.preventDefault();
-      pdfViewer.decreaseScale();
+      cur.pdfViewer.decreaseScale();
     } else if (e.key === "0") {
       e.preventDefault();
-      pdfViewer.currentScaleValue = "page-width";
+      cur.pdfViewer.currentScaleValue = "page-width";
     }
   };
   document.addEventListener("keydown", onPdfKey);
 
-  ctx.setStatus(`${doc.numPages} page${doc.numPages === 1 ? "" : "s"}`);
-
   return {
     canEdit: false,
-    setPath(newPath) { currentPath = newPath; },
+    el: wrap,
+    setPath() {},
+    reload,
+    /** Show a message in place of the document (only while there is none). */
+    setPlaceholder(text) {
+      placeholder.querySelector("p").textContent = text || "";
+      placeholder.hidden = !!cur || !text;
+    },
+    /** Slot in the toolbar for extra controls. */
+    extraSlot: wrap.querySelector(".pdf-extra"),
+    getViewer: () => cur?.pdfViewer || null,
+    getContainer: () => cur?.container || null,
     find(query, opts) {
       if (query === undefined) { find.focus(); find.select(); return; }
       const { forward, again } = normalizeFindOpts(opts);
@@ -966,9 +1055,10 @@ export async function pdfView(ctx, data, note = "") {
       dispatchFind("");
     },
     destroy() {
+      destroyed = true;
       document.removeEventListener("keydown", onPdfKey);
-      pdfViewer.cleanup?.();
-      doc.destroy();
+      if (cur) disposeBundle(cur);
+      cur = null;
     },
   };
 }

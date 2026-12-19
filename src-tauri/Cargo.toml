@@ -25,6 +25,7 @@ syntect = { version = "5.3", default-features = false, features = ["default-fanc
 trash = "5"
 percent-encoding = "2"
 mime_guess = "2"
+flate2 = "1"
 
 [profile.release]
 codegen-units = 1

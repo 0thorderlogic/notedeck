@@ -72,6 +72,7 @@ const P = {
   file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
   text: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8M16 17H8M10 9H8"/>',
   code: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="m10 13-2 2 2 2M14 17l2-2-2-2"/>',
+  tex: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 12h3M9.5 12v5M12.5 14.5l3 3M15.5 14.5l-3 3"/>',
   md: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 15V9l2.5 3L11 9v6M15 9v6m0 0-2-2m2 2 2-2"/>',
   pdf: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 17v-4h1.2a1.2 1.2 0 0 1 0 2.4H8M13 13v4h.8a2 2 0 0 0 0-4Z"/>',
   sheet: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/>',
@@ -125,7 +126,7 @@ export function icon(name, cls = "") {
 
 export function kindIcon(kind, open = false) {
   return icon(
-    { folder: open ? "folderOpen" : "folder", html: "code", markdown: "md", pdf: "pdf", docx: "doc", sheet: "sheet", pptx: "slides", office: "doc", image: "image", text: "text" }[kind] || "file",
+    { folder: open ? "folderOpen" : "folder", html: "code", markdown: "md", pdf: "pdf", latex: "tex", docx: "doc", sheet: "sheet", pptx: "slides", office: "doc", image: "image", text: "text" }[kind] || "file",
     `k-${kind}`
   );
 }

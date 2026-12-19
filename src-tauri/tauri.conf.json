@@ -26,6 +26,7 @@
     "active": true,
     "targets": ["deb", "appimage", "msi", "nsis"],
     "category": "Productivity",
+    "externalBin": ["binaries/notedeck-tectonic"],
     "shortDescription": "Notes library for HTML, Markdown, PDF and Office files",
     "icon": [
       "icons/32x32.png",

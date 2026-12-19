@@ -2,3 +2,4 @@ src-tauri/target/
 src-tauri/gen/
 app-icon.png
 dist/
+src-tauri/binaries/

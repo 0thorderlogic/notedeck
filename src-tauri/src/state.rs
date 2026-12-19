@@ -34,6 +34,10 @@ fn default_editor_mode() -> String {
     "view".into()
 }
 
+fn default_latex_engine() -> String {
+    "auto".into()
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
@@ -49,6 +53,9 @@ pub struct Config {
     pub default_editor_mode: String,
     #[serde(default)]
     pub open_tabs: Vec<TabRef>,
+    /// "auto" | "tectonic" | "pdflatex" | "xelatex" | "lualatex"
+    #[serde(default = "default_latex_engine")]
+    pub latex_engine: String,
 }
 
 impl Default for Config {
@@ -62,6 +69,7 @@ impl Default for Config {
             autosave: default_true(),
             default_editor_mode: default_editor_mode(),
             open_tabs: Vec::new(),
+            latex_engine: default_latex_engine(),
         }
     }
 }
@@ -228,6 +236,7 @@ mod tests {
         assert!(cfg.autosave);
         assert_eq!(cfg.default_editor_mode, "view");
         assert!(cfg.open_tabs.is_empty());
+        assert_eq!(cfg.latex_engine, "auto");
     }
 
     #[test]
