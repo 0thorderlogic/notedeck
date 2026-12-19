@@ -229,36 +229,56 @@ pub fn render(text: &str) -> String {
 }
 
 /// Scope syntect's generated CSS rules under a theme selector so Light/Dark switches instantly.
+///
+/// syntect emits multi-line rules (`sel {` / declarations / `}`), so this parses whole rules
+/// rather than lines: every block must keep its declarations and closing brace, otherwise the
+/// browser sees deeply nested unclosed rules (CSS nesting) and selector matching can hang.
 fn scoped_syntect_css(scope: &str, theme: &Theme) -> String {
     let Ok(raw) = css_for_theme_with_class_style(theme, CLASS_STYLE) else {
         return String::new();
     };
-    let mut out = String::with_capacity(raw.len() + 2048);
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+    scope_css_rules(scope, &raw)
+}
+
+fn scope_css_rules(scope: &str, raw: &str) -> String {
+    let css = strip_css_comments(raw);
+    let mut out = String::with_capacity(css.len() + 2048);
+    let mut rest = css.as_str();
+    while let Some(open) = rest.find('{') {
+        let sel = rest[..open].trim();
+        let Some(close_rel) = rest[open..].find('}') else { break };
+        let body = rest[open + 1..open + close_rel].trim();
+        rest = &rest[open + close_rel + 1..];
+        // Skip bare `.code` background override so our surface color stays clean.
+        if sel.is_empty() || sel == ".code" {
             continue;
         }
-        if let Some(brace) = trimmed.find('{') {
-            let sel = trimmed[..brace].trim();
-            let rest = &trimmed[brace..];
-            // Skip bare `.code` background override so our surface color stays clean.
-            if sel == ".code" {
-                continue;
+        for (i, part) in sel.split(',').enumerate() {
+            if i > 0 {
+                out.push_str(", ");
             }
-            for (i, part) in sel.split(',').enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(scope);
-                out.push(' ');
-                out.push_str(part.trim());
-            }
+            out.push_str(scope);
             out.push(' ');
-            out.push_str(rest);
-            out.push('\n');
+            out.push_str(part.trim());
+        }
+        out.push_str(" { ");
+        out.push_str(body);
+        out.push_str(" }\n");
+    }
+    out
+}
+
+fn strip_css_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        match rest[start + 2..].find("*/") {
+            Some(end) => rest = &rest[start + 2 + end + 2..],
+            None => return out,
         }
     }
+    out.push_str(rest);
     out
 }
 
@@ -397,6 +417,16 @@ mod tests {
     }
 
     #[test]
+    fn page_css_rules_are_balanced_and_keep_declarations() {
+        let css = page_css();
+        assert_eq!(css.matches('{').count(), css.matches('}').count(), "unbalanced braces");
+        assert!(css.contains("pre.nd-hl .comment {"));
+        assert!(css.contains("color:"));
+        let scoped = scope_css_rules("pre.x", "/* c */\n.a,\n.b {\n color: red;\n}\n.code { background: #fff; }\n");
+        assert_eq!(scoped, "pre.x .a, pre.x .b { color: red; }\n");
+    }
+
+    #[test]
     fn highlight_code_emits_line_numbers_and_inline_styles() {
         let html = highlight_code("src/main.rs", "fn hello() {\n    println!(\"hi\");\n}\n", "dark");
         assert!(html.contains("data-lang=\"Rust\""));
@@ -412,3 +442,4 @@ mod tests {
         assert!(!html.contains("<script>"));
     }
 }
+

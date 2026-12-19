@@ -119,184 +119,16 @@ mark.nd-find-hit { background: rgba(250, 204, 21, 0.38); color: inherit; border-
 mark.nd-find-hit.nd-find-active { background: #f59e0b; color: #111; }
 `;
 
-function buildIframeBridgeScript(token) {
-  const safeToken = JSON.stringify(token);
-  return `(function(){
-  var TOKEN = ${safeToken};
-  var suppressScroll = false;
-  var suppressTimer = null;
-  var scrollRaf = null;
-  var lastQuery = "";
-  var hits = [];
-  var activeIdx = -1;
+// Absolute URL: preview docs carry a <base href="notefile://..."> that would
+// otherwise redirect a relative src.
+const BRIDGE_URL = new URL("frame-bridge.js", import.meta.url).href;
 
-  function maxScroll() {
-    return Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-  }
-  function clearMarks() {
-    if (!hits.length) {
-      var stray = document.querySelectorAll("mark.nd-find-hit");
-      for (var s = 0; s < stray.length; s++) {
-        var st = stray[s];
-        st.replaceWith(document.createTextNode(st.textContent));
-      }
-      hits = [];
-      activeIdx = -1;
-      document.body && document.body.normalize();
-      return;
-    }
-    for (var i = 0; i < hits.length; i++) {
-      var m = hits[i];
-      if (m.parentNode) m.replaceWith(document.createTextNode(m.textContent));
-    }
-    hits = [];
-    activeIdx = -1;
-    document.body && document.body.normalize();
-  }
-  function postCount() {
-    try {
-      window.parent.postMessage({ nd: true, type: "find-count", token: TOKEN, current: hits.length ? activeIdx + 1 : 0, total: hits.length }, "*");
-    } catch (e) {}
-  }
-  function setActive(idx, doScroll) {
-    if (!hits.length) { activeIdx = -1; return; }
-    if (activeIdx >= 0 && hits[activeIdx]) hits[activeIdx].classList.remove("nd-find-active");
-    activeIdx = ((idx % hits.length) + hits.length) % hits.length;
-    var el = hits[activeIdx];
-    el.classList.add("nd-find-active");
-    if (doScroll) {
-      try { el.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) {}
-    }
-  }
-  function runFind(query, forward, again, preserveActive) {
-    var q = String(query || "");
-    if (!q) {
-      lastQuery = "";
-      clearMarks();
-      postCount();
-      return;
-    }
-    if (again && q === lastQuery && hits.length) {
-      setActive(activeIdx + (forward ? 1 : -1), true);
-      postCount();
-      return;
-    }
-    var prevIdx = activeIdx;
-    clearMarks();
-    lastQuery = q;
-    var ql = q.toLowerCase();
-    var body = document.body;
-    if (!body) { postCount(); return; }
-    var walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
-      acceptNode: function(node) {
-        var p = node.parentElement;
-        if (!p) return NodeFilter.FILTER_REJECT;
-        var tag = p.tagName;
-        if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEXTAREA" || tag === "INPUT") return NodeFilter.FILTER_REJECT;
-        return node.nodeValue && node.nodeValue.toLowerCase().indexOf(ql) !== -1 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
-      }
-    });
-    var nodes = [];
-    var n;
-    while ((n = walker.nextNode())) nodes.push(n);
-    var qlLen = q.length;
-    for (var i = 0; i < nodes.length; i++) {
-      var tn = nodes[i];
-      var txt = tn.nodeValue;
-      var low = txt.toLowerCase();
-      var pos = low.indexOf(ql);
-      if (pos === -1) continue;
-      var frag = document.createDocumentFragment();
-      var last = 0;
-      while (pos !== -1) {
-        if (pos > last) frag.appendChild(document.createTextNode(txt.slice(last, pos)));
-        var mk = document.createElement("mark");
-        mk.className = "nd-find-hit";
-        mk.textContent = txt.slice(pos, pos + qlLen);
-        frag.appendChild(mk);
-        hits.push(mk);
-        last = pos + qlLen;
-        pos = low.indexOf(ql, last);
-      }
-      if (last < txt.length) frag.appendChild(document.createTextNode(txt.slice(last)));
-      tn.parentNode.replaceChild(frag, tn);
-    }
-    if (hits.length) {
-      var nextIdx = preserveActive && prevIdx >= 0 ? Math.min(prevIdx, hits.length - 1) : (forward ? 0 : hits.length - 1);
-      setActive(nextIdx, !preserveActive);
-    }
-    postCount();
-  }
-  function setSuppress() {
-    suppressScroll = true;
-    clearTimeout(suppressTimer);
-    suppressTimer = setTimeout(function(){ suppressScroll = false; }, 100);
-  }
-  window.addEventListener("scroll", function() {
-    if (suppressScroll || scrollRaf) return;
-    scrollRaf = requestAnimationFrame(function() {
-      scrollRaf = null;
-      var ms = maxScroll();
-      var ratio = ms > 0 ? window.scrollY / ms : 0;
-      try { window.parent.postMessage({ nd: true, type: "scroll", token: TOKEN, ratio: ratio }, "*"); } catch (e) {}
-    });
-  }, { passive: true });
-
-  window.addEventListener("message", function(e) {
-    if (e.source !== window.parent) return;
-    var d = e.data;
-    if (!d || d.nd !== true || d.token !== TOKEN) return;
-    if (d.type === "html") {
-      var prevY = window.scrollY;
-      hits = [];
-      document.body.innerHTML = d.html;
-      if (d.scrollRatio != null) {
-        setSuppress();
-        window.scrollTo(0, d.scrollRatio * maxScroll());
-      } else {
-        setSuppress();
-        window.scrollTo(0, prevY);
-      }
-      if (lastQuery) runFind(lastQuery, true, false, true);
-    } else if (d.type === "theme") {
-      document.documentElement.dataset.theme = d.theme;
-    } else if (d.type === "css") {
-      var st = document.getElementById("nd-md-css");
-      if (st) st.textContent = d.css;
-    } else if (d.type === "base") {
-      var b = document.querySelector("base");
-      if (b) b.setAttribute("href", d.href);
-      else if (document.head) {
-        b = document.createElement("base");
-        b.setAttribute("href", d.href);
-        document.head.insertBefore(b, document.head.firstChild);
-      }
-    } else if (d.type === "scroll-ratio") {
-      setSuppress();
-      window.scrollTo(0, d.ratio * maxScroll());
-    } else if (d.type === "scroll-heading") {
-      var hs = document.querySelectorAll("h1, h2, h3, h4");
-      var target = null;
-      if (typeof d.target === "number") target = hs[d.target];
-      else if (d.target) target = document.getElementById(String(d.target)) || hs[d.index];
-      if (!target && d.index != null) target = hs[d.index];
-      if (target) {
-        setSuppress();
-        target.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
-    } else if (d.type === "find") {
-      runFind(d.query, d.forward !== false, !!d.again, false);
-    } else if (d.type === "clear-find") {
-      lastQuery = "";
-      clearMarks();
-      postCount();
-    }
-  });
-})();`;
+function bridgeScriptTag(token) {
+  return `<script src="${esc(BRIDGE_URL)}" data-nd-token="${esc(token)}"></script>`;
 }
 
 function buildMdDoc(body, css, theme, base, token) {
-  return `<!DOCTYPE html><html data-theme="${esc(theme)}"><head><meta charset="utf-8"><base href="${esc(base)}"><style id="nd-md-css">${css}</style><style>${IFRAME_BRIDGE_STYLE}</style></head><body>${body}</body><script>${buildIframeBridgeScript(token)}</script></html>`;
+  return `<!DOCTYPE html><html data-theme="${esc(theme)}"><head><meta charset="utf-8"><base href="${esc(base)}"><style id="nd-md-css">${css}</style><style>${IFRAME_BRIDGE_STYLE}</style></head><body>${body}</body>${bridgeScriptTag(token)}</html>`;
 }
 
 function normalizeFindOpts(opts) {
@@ -455,7 +287,7 @@ function injectIntoHtml(html, base, token) {
   let out = html;
   if (/<head[^>]*>/i.test(out)) out = out.replace(/<head[^>]*>/i, (m) => m + headInject);
   else out = headInject + out;
-  const bridge = `<script>${buildIframeBridgeScript(token)}</script>`;
+  const bridge = `${bridgeScriptTag(token)}`;
   if (/<\/body>/i.test(out)) out = out.replace(/<\/body>/i, bridge + "</body>");
   else out += bridge;
   return out;
