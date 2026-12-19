@@ -1,23 +1,595 @@
-//! PDF viewer on pdf.js (viewers.js `pdfView`, `loadPdfJs`). OWNER: pdf-latex agent (stub).
+//! PDF viewer on pdf.js (viewers.js `pdfView`, `loadPdfJs`). OWNER: pdf-latex agent.
 //!
 //! PUBLIC API (fixed: the documents agent's office/pptx views and the LaTeX editor use it):
 //! - `PdfFileView(ctx)`: a library .pdf file (reads it with `read_bytes`).
 //! - `PdfPane(ctx, bytes, note)`: PDF from bytes with the full toolbar (page nav, zoom, find),
 //!   registering its `ViewerApi` through `ctx.register`. `note` is the badge text
 //!   (e.g. "LibreOffice preview"). Used for LibreOffice conversions and pptx high fidelity.
-//! The LaTeX editor's compact preview is internal to this agent (pdf.rs + latex.rs).
+//!
+//! Internal (shared with `latex.rs`): `PdfHandle` + `PdfSurface`, the toolbar and the document
+//! area without a `ViewerCtx`. pdf.js itself is driven by `pdf_glue.js` (the app CSP has no
+//! eval, so it is loaded with plain dynamic `import()` from `vendor/pdfjs/`).
 
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Duration;
+
+use leptos::ev;
+use leptos::html;
+use leptos::leptos_dom::helpers::{set_timeout_with_handle, window_event_listener, TimeoutHandle};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
 
-use super::{not_ported, ViewerCtx};
+use super::common::read_bytes;
+use super::{Cb, FindCount, LocalFuture, ViewerApi, ViewerCtx};
+use crate::util::icon;
 
-#[component]
-pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
-    not_ported(&ctx, "PDF")
+// ------------------------------------------------------------------ pdf.js glue
+
+#[wasm_bindgen(module = "/src/viewers/pdf_glue.js")]
+extern "C" {
+    type PdfCore;
+
+    #[wasm_bindgen(constructor)]
+    fn new(area: &web_sys::Element, cb: &JsValue) -> PdfCore;
+    #[wasm_bindgen(method, js_name = reload)]
+    fn reload_promise(this: &PdfCore, bytes: &js_sys::Uint8Array) -> js_sys::Promise;
+    #[wasm_bindgen(method, js_name = numPages)]
+    fn num_pages(this: &PdfCore) -> u32;
+    #[wasm_bindgen(method, js_name = setPage)]
+    fn set_page(this: &PdfCore, n: u32);
+    #[wasm_bindgen(method)]
+    fn prev(this: &PdfCore);
+    #[wasm_bindgen(method)]
+    fn next(this: &PdfCore);
+    #[wasm_bindgen(method, js_name = zoomIn)]
+    fn zoom_in(this: &PdfCore);
+    #[wasm_bindgen(method, js_name = zoomOut)]
+    fn zoom_out(this: &PdfCore);
+    #[wasm_bindgen(method, js_name = setScale)]
+    fn set_scale(this: &PdfCore, v: &str);
+    #[wasm_bindgen(method)]
+    fn find(this: &PdfCore, query: &str, again: bool, prev: bool) -> js_sys::Promise;
+    #[wasm_bindgen(method, js_name = clearFind)]
+    fn clear_find(this: &PdfCore);
+    #[wasm_bindgen(method, js_name = inverseAt)]
+    fn inverse_at(this: &PdfCore, x: f64, y: f64, target: &web_sys::Element) -> JsValue;
+    #[wasm_bindgen(method, js_name = showLocation)]
+    fn show_location(this: &PdfCore, page: u32, x: f64, y: f64, w: f64, h: f64) -> bool;
+    #[wasm_bindgen(method)]
+    fn destroy(this: &PdfCore);
 }
 
+/// Zoom presets of the toolbar select (value, label).
+const ZOOM_PRESETS: &[(&str, &str)] = &[
+    ("page-width", "Fit width"),
+    ("page-fit", "Fit page"),
+    ("auto", "Auto"),
+    ("0.75", "75%"),
+    ("1", "100%"),
+    ("1.25", "125%"),
+    ("1.5", "150%"),
+    ("2", "200%"),
+];
+
+// ------------------------------------------------------------------ handle
+
+struct Inner {
+    core: RefCell<Option<PdfCore>>,
+    /// Closures handed to JS; kept alive until `destroy`.
+    keep: RefCell<Vec<Box<dyn Any>>>,
+    on_find: RefCell<Option<Cb<FindCount>>>,
+    destroyed: Cell<bool>,
+    has_doc: RwSignal<bool>,
+    placeholder: RwSignal<String>,
+    pages: RwSignal<u32>,
+    page: RwSignal<String>,
+    zoom: RwSignal<String>,
+    custom_zoom: RwSignal<Option<(String, String)>>,
+    find_text: RwSignal<String>,
+    find_label: RwSignal<String>,
+}
+
+/// Controls one PDF surface (`PdfSurface`). Cheap to clone.
+#[derive(Clone)]
+pub struct PdfHandle(Rc<Inner>);
+
+impl PdfHandle {
+    pub fn new() -> Self {
+        PdfHandle(Rc::new(Inner {
+            core: RefCell::new(None),
+            keep: RefCell::new(Vec::new()),
+            on_find: RefCell::new(None),
+            destroyed: Cell::new(false),
+            has_doc: RwSignal::new(false),
+            placeholder: RwSignal::new(String::new()),
+            pages: RwSignal::new(0),
+            page: RwSignal::new("1".into()),
+            zoom: RwSignal::new("page-width".into()),
+            custom_zoom: RwSignal::new(None),
+            find_text: RwSignal::new(String::new()),
+            find_label: RwSignal::new(String::new()),
+        }))
+    }
+
+    /// Where find counts go (the shell's find bar).
+    pub fn set_on_find(&self, cb: Cb<FindCount>) {
+        *self.0.on_find.borrow_mut() = Some(cb);
+    }
+
+    /// Create the pdf.js side inside `area` (called once the surface is mounted).
+    fn attach(&self, area: web_sys::Element) {
+        if self.0.destroyed.get() || self.0.core.borrow().is_some() {
+            return;
+        }
+        let i = &self.0;
+        let cb = js_sys::Object::new();
+        let set = |name: &str, f: &JsValue| {
+            let _ = js_sys::Reflect::set(&cb, &JsValue::from_str(name), f);
+        };
+        let (has_doc, pages, page, zoom, custom, label) = (i.has_doc, i.pages, i.page, i.zoom, i.custom_zoom, i.find_label);
+        let on_doc = Closure::<dyn Fn(u32)>::new(move |n: u32| {
+            has_doc.try_set(true);
+            pages.try_set(n);
+        });
+        let on_page = Closure::<dyn Fn(u32)>::new(move |n: u32| {
+            page.try_set(n.to_string());
+        });
+        let on_scale = Closure::<dyn Fn(String, f64)>::new(move |preset: String, scale: f64| {
+            let v = if preset.is_empty() { format!("{}", (scale * 100.0).round() / 100.0) } else { preset };
+            if !ZOOM_PRESETS.iter().any(|(p, _)| *p == v) {
+                custom.try_set(Some((v.clone(), format!("{}%", (scale * 100.0).round()))));
+            }
+            zoom.try_set(v);
+        });
+        let me = Rc::downgrade(&self.0);
+        let on_find = Closure::<dyn Fn(u32, u32)>::new(move |current: u32, total: u32| {
+            label.try_set(if total > 0 { format!("{current}/{total}") } else { String::new() });
+            if let Some(i) = me.upgrade() {
+                let cbk = i.on_find.borrow().clone();
+                if let Some(cbk) = cbk {
+                    cbk(FindCount { current: current as usize, total: total as usize });
+                }
+            }
+        });
+        set("onDoc", on_doc.as_ref());
+        set("onPage", on_page.as_ref());
+        set("onScale", on_scale.as_ref());
+        set("onFind", on_find.as_ref());
+        i.keep.borrow_mut().extend([Box::new(on_doc) as Box<dyn Any>, Box::new(on_page), Box::new(on_scale), Box::new(on_find)]);
+        *i.core.borrow_mut() = Some(PdfCore::new(&area, &cb));
+    }
+
+    async fn wait_core(&self) -> Result<(), String> {
+        for _ in 0..600 {
+            if self.0.destroyed.get() {
+                return Err("closed".into());
+            }
+            if self.0.core.borrow().is_some() {
+                return Ok(());
+            }
+            next_frame().await;
+        }
+        Err("PDF viewer did not start".into())
+    }
+
+    /// Render `bytes` behind the current document and swap when drawn, keeping zoom and scroll.
+    /// Ok(None) when a newer reload superseded this one.
+    pub async fn reload(&self, bytes: &js_sys::Uint8Array) -> Result<Option<u32>, String> {
+        self.wait_core().await?;
+        let promise = {
+            let core = self.0.core.borrow();
+            let Some(core) = core.as_ref() else { return Err("closed".into()) };
+            core.reload_promise(bytes)
+        };
+        let v = JsFuture::from(promise).await.map_err(|e| js_err(&e))?;
+        let n = v.as_f64().unwrap_or(0.0) as u32;
+        Ok((n > 0).then_some(n))
+    }
+
+    /// Show a message in place of the document (only while there is none).
+    pub fn set_placeholder(&self, text: &str) {
+        self.0.placeholder.try_set(text.to_string());
+    }
+
+    pub fn has_doc(&self) -> bool {
+        self.0.has_doc.try_get_untracked().unwrap_or(false)
+    }
+
+    pub fn num_pages(&self) -> u32 {
+        self.0.core.borrow().as_ref().map_or(0, |c| c.num_pages())
+    }
+
+    /// pdf.js find; `again` steps to the next/previous match of the same query.
+    pub async fn find(&self, query: &str, again: bool, prev: bool) -> FindCount {
+        let p = {
+            let core = self.0.core.borrow();
+            match core.as_ref() {
+                Some(c) => c.find(query, again, prev),
+                None => return FindCount::default(),
+            }
+        };
+        match JsFuture::from(p).await {
+            Ok(v) => {
+                let a = js_sys::Array::from(&v);
+                FindCount {
+                    current: a.get(0).as_f64().unwrap_or(0.0) as usize,
+                    total: a.get(1).as_f64().unwrap_or(0.0) as usize,
+                }
+            }
+            Err(_) => FindCount::default(),
+        }
+    }
+
+    pub fn clear_find(&self) {
+        self.0.find_text.try_set(String::new());
+        if let Some(c) = self.0.core.borrow().as_ref() {
+            c.clear_find();
+        }
+    }
+
+    /// Mirror the query in the toolbar's own find box (the shell's bar drives pdf.js).
+    pub fn show_query(&self, q: &str) {
+        self.0.find_text.try_set(q.to_string());
+    }
+
+    /// SyncTeX inverse search: a click in the document -> (page, x, y) in bp from the page's top-left.
+    pub fn inverse_at(&self, client_x: f64, client_y: f64, target: &web_sys::Element) -> Option<(u32, f64, f64)> {
+        let core = self.0.core.borrow();
+        let v = core.as_ref()?.inverse_at(client_x, client_y, target);
+        if v.is_null() || v.is_undefined() {
+            return None;
+        }
+        let a = js_sys::Array::from(&v);
+        Some((a.get(0).as_f64()? as u32, a.get(1).as_f64()?, a.get(2).as_f64()?))
+    }
+
+    /// SyncTeX forward search: scroll to the place and flash a marker. False when the page isn't there.
+    pub fn show_location(&self, page: u32, x: f64, y: f64, w: f64, h: f64) -> bool {
+        self.0.core.borrow().as_ref().is_some_and(|c| c.show_location(page, x, y, w, h))
+    }
+
+    pub fn destroy(&self) {
+        self.0.destroyed.set(true);
+        if let Some(c) = self.0.core.borrow_mut().take() {
+            c.destroy();
+        }
+        self.0.keep.borrow_mut().clear();
+    }
+}
+
+impl Default for PdfHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn js_err(e: &JsValue) -> String {
+    if let Some(s) = e.as_string() {
+        return s;
+    }
+    js_sys::Reflect::get(e, &JsValue::from_str("message"))
+        .ok()
+        .and_then(|m| m.as_string())
+        .unwrap_or_else(|| format!("{e:?}"))
+}
+
+async fn next_frame() {
+    let p = js_sys::Promise::new(&mut |resolve, _| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.request_animation_frame(&resolve);
+        }
+    });
+    let _ = JsFuture::from(p).await;
+}
+
+// ------------------------------------------------------------------ surface
+
+fn modal_open() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.query_selector(".modal-backdrop").ok().flatten())
+        .is_some()
+}
+
+/// Toolbar and document area (viewers.js `pdfView` markup). `extra` fills the `.pdf-extra` slot
+/// (LaTeX: status chip, recompile, export). `compact` hides the find box.
+#[component]
+pub fn PdfSurface(
+    handle: PdfHandle,
+    #[prop(optional)] compact: bool,
+    #[prop(optional, into)] note: String,
+    #[prop(optional)] extra: Option<Rc<dyn Fn() -> AnyView>>,
+) -> impl IntoView {
+    let i = handle.0.clone();
+    let area_ref = NodeRef::<html::Div>::new();
+    let zoom_ref = NodeRef::<html::Select>::new();
+    let find_ref = NodeRef::<html::Input>::new();
+
+    {
+        let handle = handle.clone();
+        area_ref.on_load(move |el| {
+            spawn_local(async move {
+                for _ in 0..60 {
+                    if el.is_connected() {
+                        break;
+                    }
+                    next_frame().await;
+                }
+                handle.attach(el.unchecked_into());
+            });
+        });
+    }
+
+    // Keep the select in step with the zoom signals (custom option first, then the value).
+    {
+        let (zoom, custom) = (i.zoom, i.custom_zoom);
+        Effect::new(move |_| {
+            let v = zoom.get();
+            let _ = custom.get();
+            if let Some(sel) = zoom_ref.get() {
+                sel.set_value(&v);
+            }
+        });
+    }
+
+    // Ctrl +/-/0 zoom (viewers.js onPdfKey).
+    {
+        let h = handle.clone();
+        let key_listener = window_event_listener(ev::keydown, move |e: web_sys::KeyboardEvent| {
+            if modal_open() || h.0.destroyed.get() || !(e.ctrl_key() || e.meta_key()) || e.alt_key() {
+                return;
+            }
+            let core = h.0.core.borrow();
+            let Some(core) = core.as_ref() else { return };
+            match e.key().as_str() {
+                "+" | "=" => {
+                    e.prevent_default();
+                    core.zoom_in();
+                }
+                "-" | "_" => {
+                    e.prevent_default();
+                    core.zoom_out();
+                }
+                "0" => {
+                    e.prevent_default();
+                    core.set_scale("page-width");
+                }
+                _ => {}
+            }
+        });
+        on_cleanup(move || key_listener.remove());
+    }
+
+    let find_timer: StoredValue<Option<TimeoutHandle>, LocalStorage> = StoredValue::new_local(None);
+    let do_find = {
+        let h = handle.clone();
+        move |again: bool, prev: bool| {
+            let q = h.0.find_text.get_untracked();
+            if q.is_empty() {
+                return;
+            }
+            let h = h.clone();
+            spawn_local(async move {
+                h.find(&q, again, prev).await;
+            });
+        }
+    };
+
+    let on_cleanup_handle: StoredValue<PdfHandle, LocalStorage> = StoredValue::new_local(handle.clone());
+    on_cleanup(move || {
+        on_cleanup_handle.with_value(|h| h.destroy());
+    });
+
+    let with_core = {
+        let h = handle.clone();
+        move |f: &dyn Fn(&PdfCore)| {
+            if let Some(c) = h.0.core.borrow().as_ref() {
+                f(c);
+            }
+        }
+    };
+
+    let (page, pages, has_doc, placeholder) = (i.page, i.pages, i.has_doc, i.placeholder);
+    let (custom, find_text, find_label) = (i.custom_zoom, i.find_text, i.find_label);
+    let wc = with_core.clone();
+    let on_prev = move |_| wc(&|c| c.prev());
+    let wc = with_core.clone();
+    let on_next = move |_| wc(&|c| c.next());
+    let wc = with_core.clone();
+    let on_in = move |_| wc(&|c| c.zoom_in());
+    let wc = with_core.clone();
+    let on_out = move |_| wc(&|c| c.zoom_out());
+    let wc = with_core.clone();
+    let on_page_change = move |ev: web_sys::Event| {
+        let n = ev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+            .and_then(|i| i.value().trim().parse::<u32>().ok())
+            .unwrap_or(1);
+        wc(&|c| c.set_page(n));
+    };
+    let wc = with_core.clone();
+    let on_zoom = move |ev: web_sys::Event| {
+        let v = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlSelectElement>().ok()).map(|s| s.value());
+        if let Some(v) = v {
+            wc(&|c| c.set_scale(&v));
+        }
+    };
+
+    let h1 = handle.clone();
+    let on_find_input = move |ev: web_sys::Event| {
+        let v = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()).map(|s| s.value()).unwrap_or_default();
+        h1.0.find_text.set(v.clone());
+        if let Some(t) = find_timer.get_value() {
+            t.clear();
+        }
+        if v.is_empty() {
+            if let Some(c) = h1.0.core.borrow().as_ref() {
+                c.clear_find();
+            }
+        } else {
+            let do_find = do_find.clone();
+            let t = set_timeout_with_handle(move || do_find(false, false), Duration::from_millis(180)).ok();
+            find_timer.set_value(t);
+        }
+    };
+    let do_find_k = {
+        let h = handle.clone();
+        let find_text_sig = find_text;
+        move |again: bool, prev: bool| {
+            let q = find_text_sig.get_untracked();
+            if q.is_empty() {
+                return;
+            }
+            let h = h.clone();
+            spawn_local(async move {
+                h.find(&q, again, prev).await;
+            });
+        }
+    };
+    let dk = do_find_k.clone();
+    let hk = handle.clone();
+    let on_find_key = move |e: web_sys::KeyboardEvent| match e.key().as_str() {
+        "Enter" => {
+            e.prevent_default();
+            dk(true, e.shift_key());
+        }
+        "Escape" => hk.clear_find(),
+        _ => {}
+    };
+    let dk1 = do_find_k.clone();
+    let dk2 = do_find_k;
+    let hclear = handle.clone();
+
+    let extra_view = extra.map(|f| view! { <span class="pdf-extra">{f()}</span> });
+    let note_view = (!note.is_empty()).then(|| view! { <span class="note-badge">{note.clone()}</span> });
+
+    view! {
+        <div class="pdf-wrap">
+            <div class="sub-toolbar">
+                {note_view}
+                <button class="icon-btn" title="Previous page" on:click=on_prev>"‹"</button>
+                <span class="pager">
+                    <input class="page-input" prop:value=move || page.get() on:change=on_page_change/>
+                    " / "
+                    <span class="page-count">{move || if pages.get() > 0 { pages.get().to_string() } else { "–".to_string() }}</span>
+                </span>
+                <button class="icon-btn" title="Next page" on:click=on_next>"›"</button>
+                <span class="sep"></span>
+                <button class="icon-btn" title="Zoom out (Ctrl -)" inner_html=icon("zoomOut", "") on:click=on_out></button>
+                <select class="zoom" node_ref=zoom_ref on:change=on_zoom>
+                    {ZOOM_PRESETS.iter().map(|(v, l)| view! { <option value=*v>{*l}</option> }).collect_view()}
+                    {move || custom.get().map(|(v, l)| view! { <option class="custom" value=v>{l}</option> })}
+                </select>
+                <button class="icon-btn" title="Zoom in (Ctrl +)" inner_html=icon("zoomIn", "") on:click=on_in></button>
+                <span class="grow"></span>
+                {extra_view}
+                <span class="find-box" hidden=compact>
+                    <input
+                        class="find"
+                        placeholder="Find in document"
+                        spellcheck="false"
+                        node_ref=find_ref
+                        prop:value=move || find_text.get()
+                        on:input=on_find_input
+                        on:keydown=on_find_key
+                    />
+                    <button class="icon-btn small" title="Previous match (Shift+Enter)" on:click=move |_| dk1(true, true)>"‹"</button>
+                    <button class="icon-btn small" title="Next match (Enter)" on:click=move |_| dk2(true, false)>"›"</button>
+                    <button
+                        class="icon-btn small"
+                        title="Clear find"
+                        on:click=move |_| {
+                            hclear.clear_find();
+                            if let Some(f) = find_ref.get_untracked() {
+                                let _ = f.focus();
+                            }
+                        }
+                    >"×"</button>
+                    <span class="find-count">{move || find_label.get()}</span>
+                </span>
+            </div>
+            <div class="pdf-area" node_ref=area_ref>
+                <div class="pdf-placeholder empty-state" hidden=move || has_doc.get() || placeholder.get().is_empty()>
+                    <p class="muted">{move || placeholder.get()}</p>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+// ------------------------------------------------------------------ public viewers
+
+/// ViewerApi shared by the PDF viewers (find through pdf.js, no editing).
+pub(super) fn pdf_api(handle: &PdfHandle) -> ViewerApi {
+    let h = handle.clone();
+    let find: Rc<dyn Fn(String, bool, bool) -> LocalFuture<FindCount>> = Rc::new(move |q, forward, again| {
+        let h = h.clone();
+        Box::pin(async move {
+            if q.is_empty() {
+                h.clear_find();
+                return FindCount::default();
+            }
+            h.show_query(&q);
+            h.find(&q, again, !forward).await
+        })
+    });
+    let h = handle.clone();
+    let clear: Rc<dyn Fn()> = Rc::new(move || h.clear_find());
+    ViewerApi { can_edit: false, find: Some(find), clear_find: Some(clear), set_path: Some(Rc::new(|_| {})), ..Default::default() }
+}
+
+fn pages_status(n: u32) -> String {
+    format!("{n} page{}", if n == 1 { "" } else { "s" })
+}
+
+/// A library .pdf file.
+#[component]
+pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
+    let handle = PdfHandle::new();
+    handle.set_on_find(ctx.on_find_count.clone());
+    (ctx.register)(pdf_api(&handle));
+    handle.set_placeholder("Loading…");
+    {
+        let (handle, ctx) = (handle.clone(), ctx.clone());
+        spawn_local(async move {
+            let bytes = match read_bytes(ctx.root, &ctx.path).await {
+                Ok(b) => b,
+                Err(e) => {
+                    handle.set_placeholder(&e);
+                    return;
+                }
+            };
+            match handle.reload(&bytes).await {
+                Ok(Some(n)) => (ctx.set_status)(pages_status(n)),
+                Ok(None) => {}
+                Err(e) => handle.set_placeholder(&format!("Cannot open this PDF: {e}")),
+            }
+        });
+    }
+    view! { <PdfSurface handle=handle/> }
+}
+
+/// PDF from bytes with the full toolbar; `note` is the badge text.
 #[component]
 pub fn PdfPane(ctx: ViewerCtx, bytes: js_sys::Uint8Array, #[prop(optional, into)] note: String) -> impl IntoView {
-    let _ = (bytes, note);
-    not_ported(&ctx, "PDF")
+    let handle = PdfHandle::new();
+    handle.set_on_find(ctx.on_find_count.clone());
+    (ctx.register)(pdf_api(&handle));
+    {
+        let (handle, ctx) = (handle.clone(), ctx.clone());
+        spawn_local(async move {
+            match handle.reload(&bytes).await {
+                Ok(Some(n)) => (ctx.set_status)(pages_status(n)),
+                Ok(None) => {}
+                Err(e) => handle.set_placeholder(&format!("Cannot open this PDF: {e}")),
+            }
+        });
+    }
+    view! { <PdfSurface handle=handle note=note/> }
 }
