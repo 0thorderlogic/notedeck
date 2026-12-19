@@ -1,58 +1,22 @@
-//! Shell layout. Element ids and classes match `ui/index.html` so `ui/app.css` applies as is.
+//! Shell layout and viewer mounting. Element ids and classes match `ui/index.html` so
+//! `ui/app.css` applies as is.
+
+use std::rc::Rc;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use notedeck_types::{Config, Node};
-use serde::Serialize;
 
-use crate::sidebar::Trees;
-use crate::state::{use_store, Current, Store};
-use crate::tauri::{invoke, NoArgs};
-use crate::util::{base_name, icon};
+use crate::dialogs::Overlays;
+use crate::findbar::{FindBar, OutlinePopover};
+use crate::folder::{FolderView, Home, Missing, TagView};
+use crate::notes::NotesDrawer;
+use crate::search::SearchOverlay;
+use crate::sidebar::{DropOverlay, Sidebar};
+use crate::state::{use_store, Current, MainView, Store};
+use crate::tabs::TabBar;
+use crate::toolbar::Toolbar;
+use crate::util::{body_class, locale_num, sleep, spawn};
 use crate::viewers::{Viewer, ViewerCtx};
-
-#[derive(Serialize)]
-struct RootArg {
-    root: u32,
-}
-
-/// Load config and every library tree (port of `refreshAll`).
-pub async fn refresh_all(store: Store) {
-    match invoke::<_, Config>("get_config", &NoArgs {}).await {
-        Ok(cfg) => {
-            apply_theme(&cfg);
-            let ids: Vec<u32> = cfg.roots.iter().map(|r| r.id).collect();
-            store.config.set(cfg);
-            for id in ids {
-                let nodes = invoke::<_, Vec<Node>>("list_tree", &RootArg { root: id }).await.unwrap_or_default();
-                store.trees.update(|t| {
-                    t.insert(id, nodes);
-                });
-            }
-        }
-        Err(e) => store.status.set(format!("Cannot load settings: {e}")),
-    }
-}
-
-/// Light/dark from the config (custom themes: their base only, until stage 3 ports the rest).
-fn apply_theme(cfg: &Config) {
-    let custom_base = cfg.theme.strip_prefix("custom:").and_then(|id| {
-        cfg.custom_themes
-            .iter()
-            .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(id))
-            .and_then(|t| t.get("base").and_then(|v| v.as_str()).map(str::to_string))
-    });
-    let dark_sys = web_sys::window()
-        .and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten())
-        .is_some_and(|m| m.matches());
-    let pick = custom_base.unwrap_or_else(|| match cfg.theme.as_str() {
-        "light" | "dark" => cfg.theme.clone(),
-        _ => if dark_sys { "dark".into() } else { "light".into() },
-    });
-    if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) {
-        let _ = el.set_attribute("data-theme", if pick == "dark" { "dark" } else { "light" });
-    }
-}
 
 #[component]
 pub fn App() -> impl IntoView {
@@ -60,91 +24,138 @@ pub fn App() -> impl IntoView {
     provide_context(store);
     #[cfg(debug_assertions)]
     crate::debug::install(store);
-    spawn_local(refresh_all(store));
+    crate::keys::install(store);
 
+    Effect::new(move |_| body_class("dirty", store.dirty.get()));
+    Effect::new(move |_| body_class("sidebar-collapsed", store.sidebar_collapsed.get()));
+    spawn_local(store.init());
+
+    let words = move || {
+        store.words.get().map(|s| {
+            let mins = if s.reading_mins > 0 { s.reading_mins } else { (s.words.div_ceil(200)).max(1) };
+            format!("{} word{} \u{b7} {} min read", locale_num(s.words), if s.words == 1 { "" } else { "s" }, mins)
+        })
+    };
     view! {
         <div id="app">
-            <aside id="sidebar">
-                <div class="side-head">
-                    <div class="brand"><img src="icon.png" alt=""/><span>"NoteDeck"</span></div>
-                </div>
-                <div id="side-scroll">
-                    <section class="side-section" id="sec-libs">
-                        <h3>"Libraries"</h3>
-                        <div id="trees"><Trees/></div>
-                    </section>
-                </div>
-            </aside>
-            <div id="resizer"></div>
+            <Sidebar/>
             <main id="main">
-                <header id="toolbar"><Breadcrumb/></header>
+                <TabBar/>
+                <Toolbar/>
                 <div id="viewer-wrap">
-                    <div id="viewer" class="viewer"><Main/></div>
+                    <div id="viewer" class=move || store.viewer_class.get()><Main/></div>
+                    <FindBar/>
+                    <OutlinePopover/>
                 </div>
                 <footer id="statusbar">
-                    <span class="status-left"><span class="status-text">{move || store.status.get()}</span></span>
+                    <span class="status-left">
+                        <span class="status-text">{move || store.status.get()}</span>
+                        <span id="status-words" class="status-words">{words}</span>
+                    </span>
+                    <span class="status-right">
+                        <span id="status-note-saved" class="status-note-saved">{move || store.saved_hint.get()}</span>
+                        <span class="status-dirty">"Unsaved changes"</span>
+                    </span>
                 </footer>
             </main>
+            <NotesDrawer/>
         </div>
+        <SearchOverlay/>
+        <DropOverlay/>
+        <datalist id="tag-options">
+            {move || store.overview.with(|o| o.tags.clone()).into_iter().map(|(t, _)| view! { <option value=t></option> }).collect_view()}
+        </datalist>
+        <Overlays/>
     }
 }
 
-#[component]
-fn Breadcrumb() -> impl IntoView {
-    let store = use_store();
-    move || {
-        let label = match store.current.get() {
-            Some(Current::Entry { path, .. }) if !path.is_empty() => base_name(&path).to_string(),
-            Some(Current::Tag(t)) => format!("#{t}"),
-            _ => "NoteDeck".to_string(),
-        };
-        view! { <nav class="breadcrumb"><span class="crumb current">{label}</span></nav> }
+/// Build what a mounted viewer gets from the shell. Every callback is guarded by the mount's
+/// epoch, so a viewer that was replaced cannot touch the shell.
+fn viewer_ctx(store: Store, epoch: u64, root: u32, path: String, kind: String) -> ViewerCtx {
+    let live = move || store.epoch_live(epoch);
+    ViewerCtx {
+        root,
+        path,
+        kind,
+        edit: store.edit.get_untracked(),
+        theme: store.theme.into(),
+        preview_vars: store.preview_vars.into(),
+        has_libreoffice: store.has_libreoffice.get_untracked(),
+        autosave: store.config.with_untracked(|c| c.autosave),
+        register: Rc::new(move |api| {
+            if live() {
+                store.viewer.set_value(Some(api));
+            }
+        }),
+        on_dirty: Rc::new(move |d| {
+            if live() {
+                store.set_dirty(d);
+            }
+        }),
+        on_stats: Rc::new(move |s| {
+            if live() {
+                store.words.set(Some(s));
+            }
+        }),
+        on_outline: Rc::new(move |items| {
+            if live() {
+                store.outline_items.set(items);
+            }
+        }),
+        on_find_count: Rc::new(move |c| {
+            if live() {
+                store.update_find_count(Some(c));
+            }
+        }),
+        set_status: Rc::new(move |t| {
+            if live() {
+                store.status.set(t);
+            }
+        }),
+        // Open another file of this library in the editor and jump to a line (LaTeX problems, SyncTeX).
+        open_file: Rc::new(move |p: String, line: Option<u32>| {
+            if !live() {
+                return;
+            }
+            spawn(async move {
+                let cur = store.current.get_untracked();
+                let same = matches!(&cur, Some(Current::Entry { path, .. }) if *path == p);
+                if !same || !store.edit.get_untracked() {
+                    store.open_entry(root, &p, Some(true)).await;
+                }
+                if let Some(l) = line {
+                    for _ in 0..100 {
+                        if let Some(f) = store.viewer.get_value().and_then(|a| a.goto_line) {
+                            f(l);
+                            break;
+                        }
+                        sleep(50).await;
+                    }
+                }
+            });
+        }),
     }
 }
 
 #[component]
 fn Main() -> impl IntoView {
     let store = use_store();
-    move || match store.current.get() {
-        Some(Current::Entry { root, path, kind, is_dir: false }) => {
-            let _remount_on_mode_change = store.edit.get();
-            store.viewer.set_value(None);
-            // Minimal wiring; the shell stage connects find bar, outline, word count and dirty state.
-            let ctx = ViewerCtx {
-                root,
-                path,
-                kind,
-                edit: store.edit.get_untracked(),
-                theme: Signal::derive(|| {
-                    web_sys::window()
-                        .and_then(|w| w.document())
-                        .and_then(|d| d.document_element())
-                        .and_then(|e| e.get_attribute("data-theme"))
-                        .unwrap_or_else(|| "light".into())
-                }),
-                preview_vars: Signal::derive(|| None),
-                has_libreoffice: false,
-                autosave: store.config.with_untracked(|c| c.autosave),
-                register: std::rc::Rc::new(move |api| store.viewer.set_value(Some(api))),
-                on_dirty: std::rc::Rc::new(move |d| store.dirty.set(d)),
-                on_stats: std::rc::Rc::new(|_| {}),
-                on_outline: std::rc::Rc::new(|_| {}),
-                on_find_count: std::rc::Rc::new(|_| {}),
-                set_status: std::rc::Rc::new(move |t| store.status.set(t)),
-                open_file: std::rc::Rc::new(|_, _| {}),
-            };
-            view! { <Viewer ctx=ctx/> }.into_any()
-        }
-        Some(Current::Entry { is_dir: true, .. }) => {
-            view! { <div class="empty-state"><p class="muted">"Folder view is ported in stage 3."</p></div> }.into_any()
-        }
-        _ => view! {
-            <div class="empty-state">
-                <div class="big-icon" inner_html=icon("library", "")></div>
-                <h2>"NoteDeck (Rust UI preview)"</h2>
-                <p class="muted">"Pick a file in the sidebar."</p>
-            </div>
-        }
-        .into_any(),
+    move || {
+        let main = store.main.get();
+        untrack(|| match main {
+            MainView::Home => view! { <Home/> }.into_any(),
+            MainView::Folder => view! { <FolderView/> }.into_any(),
+            MainView::Tag(t) => view! { <TagView tag=t/> }.into_any(),
+            MainView::Missing(_) => view! { <Missing/> }.into_any(),
+            MainView::File(epoch) => match store.current.get_untracked() {
+                Some(Current::Entry { root, path, kind, .. }) => {
+                    store.viewer.set_value(None);
+                    store.words.set(None);
+                    let ctx = viewer_ctx(store, epoch, root, path, kind);
+                    view! { <Viewer ctx=ctx/> }.into_any()
+                }
+                _ => view! { <Home/> }.into_any(),
+            },
+        })
     }
 }

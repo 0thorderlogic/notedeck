@@ -3,18 +3,34 @@
 // Contracts (state, IPC, viewer API) are written ahead of the stages that use them.
 #![allow(dead_code)]
 
+mod actions;
 mod app;
 #[cfg(debug_assertions)]
 mod debug;
+mod dialogs;
+mod findbar;
+mod folder;
+mod keys;
+mod nav;
+mod notes;
+mod search;
+mod settings;
 mod sidebar;
 mod state;
+mod tabs;
 mod tauri;
+mod theme;
+mod toolbar;
 mod util;
 mod viewers;
 
 use leptos::prelude::*;
 
 fn main() {
+    #[cfg(debug_assertions)]
+    debug::install_error_hooks();
+    #[cfg(not(debug_assertions))]
     console_error_panic_hook::set_once();
+    dialogs::init();
     mount_to_body(app::App);
 }
