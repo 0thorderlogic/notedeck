@@ -1,0 +1,77 @@
+name: Bug report
+description: Something doesn't work or a file renders wrong
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please check the [existing issues](https://github.com/snehangshu2002/notedeck/issues) first.
+  - type: input
+    id: version
+    attributes:
+      label: NoteDeck version
+      placeholder: "0.2.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux (.deb)
+        - Linux (AppImage)
+        - Windows
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: OS version
+      placeholder: "Ubuntu 24.04, Linux Mint 22, Windows 11 23H2…"
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part of the app?
+      multiple: true
+      options:
+        - Markdown
+        - HTML notes
+        - LaTeX
+        - PDF
+        - Word (.docx)
+        - PowerPoint (.pptx)
+        - Spreadsheets
+        - LibreOffice formats (.doc .odt .ppt …)
+        - Search
+        - Sidebar / tabs / navigation
+        - Companion notes, tags, favorites
+        - Themes / settings
+        - Installer / startup
+        - Other
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead. Screenshots help.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open …
+        2. Click …
+        3. See …
+  - type: textarea
+    id: sample
+    attributes:
+      label: Sample file
+      description: If a specific file misbehaves, attach a small sample that reproduces it. Remove anything private first.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error messages or logs
+      description: Anything shown in the app or printed in a terminal (run `notedeck` from a terminal on Linux to see output).
+      render: text

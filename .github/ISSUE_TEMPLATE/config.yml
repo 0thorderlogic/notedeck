@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Download the latest release
+    url: https://github.com/snehangshu2002/notedeck/releases/latest
+    about: Installers for Linux and Windows. Please check the newest version still has the problem.
+  - name: Contributing guide
+    url: https://github.com/snehangshu2002/notedeck/blob/main/CONTRIBUTING.md
+    about: Setup, tests and project rules for code contributions.
