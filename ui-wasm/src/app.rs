@@ -9,6 +9,7 @@ use leptos::task::spawn_local;
 use crate::dialogs::Overlays;
 use crate::findbar::{FindBar, OutlinePopover};
 use crate::folder::{FolderView, Home, Missing, TagView};
+use crate::graph::GraphView;
 use crate::notes::NotesDrawer;
 use crate::search::SearchOverlay;
 use crate::sidebar::{DropOverlay, Sidebar};
@@ -146,6 +147,7 @@ fn Main() -> impl IntoView {
             MainView::Home => view! { <Home/> }.into_any(),
             MainView::Folder => view! { <FolderView/> }.into_any(),
             MainView::Tag(t) => view! { <TagView tag=t/> }.into_any(),
+            MainView::Graph => view! { <GraphView/> }.into_any(),
             MainView::Missing(_) => view! { <Missing/> }.into_any(),
             MainView::File(epoch) => match store.current.get_untracked() {
                 Some(Current::Entry { root, path, kind, .. }) => {

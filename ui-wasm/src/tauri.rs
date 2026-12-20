@@ -58,3 +58,190 @@ pub async fn listen<F: FnMut(JsValue) + 'static>(event: &str, mut handler: F) ->
 /// Empty argument object for commands without parameters.
 #[derive(Serialize)]
 pub struct NoArgs {}
+
+#[derive(Serialize)]
+struct LinkTargetArgs<'a> {
+    root: u32,
+    query: &'a str,
+}
+
+/// Query indexed files matching `query` for `[[wikilink]]` autocomplete.
+pub async fn list_link_targets(root: u32, query: &str) -> Result<Vec<notedeck_types::LinkTarget>, String> {
+    invoke("list_link_targets", &LinkTargetArgs { root, query }).await
+}
+
+#[derive(Serialize)]
+struct BacklinkArgs<'a> {
+    root: u32,
+    path: &'a str,
+}
+
+/// Incoming links (backlinks) pointing to `path`.
+pub async fn get_backlinks(root: u32, path: &str) -> Result<Vec<notedeck_types::Backlink>, String> {
+    invoke("get_backlinks", &BacklinkArgs { root, path }).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveLinkArgs<'a> {
+    root: u32,
+    from_path: &'a str,
+    raw_target: &'a str,
+}
+
+/// Resolve a `[[wikilink]]` target (including optional `#fragment`) relative to `from_path`.
+pub async fn resolve_link(
+    root: u32,
+    from_path: &str,
+    raw_target: &str,
+) -> Result<Option<notedeck_types::ResolvedLink>, String> {
+    invoke("resolve_link", &ResolveLinkArgs { root, from_path, raw_target }).await
+}
+
+#[derive(Serialize)]
+struct RootArg {
+    root: u32,
+}
+
+/// Force-directed graph data for all resolved links in `root`.
+pub async fn get_graph_data(root: u32) -> Result<notedeck_types::GraphData, String> {
+    invoke("get_graph_data", &RootArg { root }).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderViewQuery<'a> {
+    pub root: u32,
+    pub folder_path: &'a str,
+    pub include_subfolders: Option<bool>,
+    pub filter_ext: Option<&'a str>,
+    pub filter_tag: Option<&'a str>,
+    pub sort_by: Option<&'a str>,
+    pub sort_dir: Option<&'a str>,
+}
+
+/// Query folder-as-a-database rows, properties, tags, and extensions.
+pub async fn query_folder_view(q: &FolderViewQuery<'_>) -> Result<notedeck_types::FolderViewResult, String> {
+    invoke("query_folder_view", q).await
+}
+
+#[derive(Serialize)]
+struct UpdatePropArgs<'a> {
+    root: u32,
+    path: &'a str,
+    key: &'a str,
+    value: &'a str,
+}
+
+/// Update (or delete when `value` is blank) a YAML frontmatter / sidecar property.
+pub async fn update_note_property(root: u32, path: &str, key: &str, value: &str) -> Result<(), String> {
+    invoke_unit("update_note_property", &UpdatePropArgs { root, path, key, value }).await
+}
+
+#[derive(Serialize)]
+struct SetTagsArgs<'a> {
+    root: u32,
+    path: &'a str,
+    tags: &'a [String],
+}
+
+/// Replace the tags on a file.
+pub async fn set_tags(root: u32, path: &str, tags: &[String]) -> Result<(), String> {
+    invoke_unit("set_tags", &SetTagsArgs { root, path, tags }).await
+}
+
+#[derive(Serialize)]
+struct ResolveEmbedArgs<'a> {
+    root: u32,
+    target: &'a str,
+    fragment: Option<&'a str>,
+}
+
+/// Resolve a cross-format `![[target#fragment]]` embed.
+pub async fn resolve_embed(
+    root: u32,
+    target: &str,
+    fragment: Option<&str>,
+) -> Result<notedeck_types::EmbedContent, String> {
+    invoke("resolve_embed", &ResolveEmbedArgs { root, target, fragment }).await
+}
+
+/// List non-destructive PDF annotations for `path`.
+pub async fn list_pdf_annotations(root: u32, path: &str) -> Result<Vec<notedeck_types::PdfAnnotation>, String> {
+    invoke("list_pdf_annotations", &BacklinkArgs { root, path }).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AddPdfAnnotArgs<'a> {
+    root: u32,
+    path: &'a str,
+    page: i64,
+    rect_json: &'a str,
+    quote: &'a str,
+    comment: &'a str,
+    color: &'a str,
+}
+
+/// Create a non-destructive PDF annotation and sync `<file>.notes.md`.
+pub async fn add_pdf_annotation(
+    root: u32,
+    path: &str,
+    page: i64,
+    rect_json: &str,
+    quote: &str,
+    comment: &str,
+    color: &str,
+) -> Result<notedeck_types::PdfAnnotation, String> {
+    invoke("add_pdf_annotation", &AddPdfAnnotArgs { root, path, page, rect_json, quote, comment, color }).await
+}
+
+#[derive(Serialize)]
+struct UpdatePdfAnnotArgs<'a> {
+    root: u32,
+    id: &'a str,
+    comment: &'a str,
+    color: &'a str,
+}
+
+/// Update comment/color on a PDF annotation and sync `<file>.notes.md`.
+pub async fn update_pdf_annotation(
+    root: u32,
+    id: &str,
+    comment: &str,
+    color: &str,
+) -> Result<notedeck_types::PdfAnnotation, String> {
+    invoke("update_pdf_annotation", &UpdatePdfAnnotArgs { root, id, comment, color }).await
+}
+
+#[derive(Serialize)]
+struct DeletePdfAnnotArgs<'a> {
+    root: u32,
+    id: &'a str,
+}
+
+/// Delete a PDF annotation and sync `<file>.notes.md`.
+pub async fn delete_pdf_annotation(root: u32, id: &str) -> Result<(), String> {
+    invoke_unit("delete_pdf_annotation", &DeletePdfAnnotArgs { root, id }).await
+}
+
+#[derive(Serialize)]
+struct SheetLatexArgs<'a> {
+    root: u32,
+    path: &'a str,
+    sheet: &'a str,
+    range: &'a str,
+}
+
+/// Convert a spreadsheet range into a LaTeX `booktabs` tabular block.
+pub async fn sheet_range_to_latex(root: u32, path: &str, sheet: &str, range: &str) -> Result<String, String> {
+    invoke("sheet_range_to_latex", &SheetLatexArgs { root, path, sheet, range }).await
+}
+
+/// Regenerate `% notedeck:table ...` blocks inside a `.tex` file.
+pub async fn refresh_latex_tables(
+    root: u32,
+    path: &str,
+) -> Result<notedeck_types::LatexTableRefreshResult, String> {
+    invoke("refresh_latex_tables", &BacklinkArgs { root, path }).await
+}

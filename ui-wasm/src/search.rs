@@ -8,7 +8,26 @@ use wasm_bindgen::JsCast;
 use crate::state::{use_store, SearchRow, Store};
 use notedeck_types::SearchResult;
 use crate::tauri::invoke;
-use crate::util::{by_id, kind_icon_static, parent_path, query, spawn, timeout};
+use crate::util::{by_id, kind_icon_static, parent_path, query, sleep, spawn, timeout};
+
+const SEARCH_CHIPS: &[&str] = &["ext:pdf", "ext:md", "ext:tex", "ext:xlsx", "in:note"];
+
+fn has_chip_token(q: &str, token: &str) -> bool {
+    let tok = token.to_ascii_lowercase();
+    q.split_whitespace().any(|t| t.to_ascii_lowercase() == tok)
+}
+
+fn toggle_chip_token(q: &str, token: &str) -> String {
+    let tok = token.to_ascii_lowercase();
+    let mut parts: Vec<&str> = q.split_whitespace().collect();
+    if let Some(pos) = parts.iter().position(|t| t.to_ascii_lowercase() == tok) {
+        parts.remove(pos);
+    } else {
+        parts.insert(0, token);
+    }
+    let out = parts.join(" ");
+    if out.is_empty() { out } else { format!("{out} ") }
+}
 
 fn input_el() -> Option<web_sys::HtmlInputElement> {
     by_id("search-input").and_then(|e| e.dyn_into().ok())
@@ -54,6 +73,10 @@ impl Store {
                     snippet: None,
                     source: String::new(),
                     section: "Recent",
+                    match_kind: String::new(),
+                    page: None,
+                    sheet: None,
+                    line: None,
                 })
                 .collect()
         } else {
@@ -64,10 +87,14 @@ impl Store {
             }
             hits.into_iter()
                 .map(|h| SearchRow {
-                    section: match h.source.as_str() {
-                        "name" => "Files & folders",
-                        "note" => "Companion notes",
-                        _ => "In notes",
+                    section: if h.match_kind == "annotation" {
+                        "PDF Highlights"
+                    } else {
+                        match h.source.as_str() {
+                            "name" => "Files & folders",
+                            "note" => "Companion notes",
+                            _ => "In notes",
+                        }
                     },
                     root: h.root,
                     path: h.path,
@@ -76,6 +103,10 @@ impl Store {
                     is_dir: h.is_dir,
                     snippet: h.snippet,
                     source: h.source,
+                    match_kind: h.match_kind,
+                    page: h.page,
+                    sheet: h.sheet,
+                    line: h.line,
                 })
                 .collect()
         };
@@ -87,10 +118,21 @@ impl Store {
         let Some(r) = self.search_results.with_untracked(|v| v.get(i).cloned()) else { return };
         self.close_search();
         self.reveal_in_tree(r.root, &r.path);
+        let target_jump = r.page.or(r.line).filter(|&n| n > 0).map(|n| n as u32);
+        let open_notes = r.source == "note" || r.match_kind == "annotation";
         spawn(async move {
             self.open_entry(r.root, &r.path, None).await;
-            if r.source == "note" {
+            if open_notes {
                 self.toggle_notes(Some(true));
+            }
+            if let Some(pos) = target_jump {
+                for _ in 0..80 {
+                    if let Some(go) = self.viewer.get_value().and_then(|v| v.goto_line) {
+                        go(pos);
+                        break;
+                    }
+                    sleep(50).await;
+                }
             }
         });
     }
@@ -139,7 +181,16 @@ pub fn SearchOverlay() -> impl IntoView {
                 last = r.section;
             }
             let path = if r.path.contains('/') { format!("{} / {}", store.root_name(r.root), parent_path(&r.path)) } else { store.root_name(r.root) };
-            let badge = (r.source == "note").then(|| view! { <span class="sr-badge">"Note"</span> });
+            let badge = if r.match_kind == "annotation" {
+                let lbl = r.page.map(|p| format!("highlight p. {p}")).unwrap_or_else(|| "highlight".into());
+                Some(view! { <span class="sr-badge search-match-badge">{lbl}</span> })
+            } else if r.source == "note" || r.match_kind == "note" {
+                Some(view! { <span class="sr-badge search-match-badge">{"note".to_string()}</span> })
+            } else if let Some(sh) = r.sheet.as_ref().filter(|s| !s.is_empty()) {
+                Some(view! { <span class="sr-badge search-match-badge">{format!("sheet {sh}")}</span> })
+            } else {
+                None
+            };
             let snip = r.snippet.clone().filter(|s| !s.is_empty()).map(|s| view! { <div class="sr-snip" inner_html=s></div> });
             out.push(
                 view! {
@@ -167,6 +218,24 @@ pub fn SearchOverlay() -> impl IntoView {
                         on:input=move |ev| { store.search_query.set(event_target_value(&ev)); store.run_search(); }
                         on:keydown=on_key/>
                     <kbd>"Esc"</kbd>
+                </div>
+                <div class="search-chips" role="group" aria-label="Search filters">
+                    {SEARCH_CHIPS.iter().map(|&tok| {
+                        view! {
+                            <button
+                                class="search-chip"
+                                class:active=move || has_chip_token(&store.search_query.get(), tok)
+                                on:click=move |_| {
+                                    let cur = store.search_query.get_untracked();
+                                    store.search_query.set(toggle_chip_token(&cur, tok));
+                                    store.run_search();
+                                    if let Some(el) = input_el() {
+                                        let _ = el.focus();
+                                    }
+                                }
+                            >{tok}</button>
+                        }
+                    }).collect_view()}
                 </div>
                 <div id="search-results" on:click=move |ev: web_sys::MouseEvent| {
                     let e: web_sys::Event = ev.into();

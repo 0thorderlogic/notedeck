@@ -25,8 +25,8 @@ use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, Event, EventTarget, HtmlElement, KeyboardEvent, ResizeObserver, Window};
 
 use super::{FindCount, LocalFuture, ViewerApi, ViewerCtx};
-use crate::tauri::{invoke, invoke_unit};
-use crate::util::{esc, ext_of};
+use crate::tauri::{invoke, invoke_unit, sheet_range_to_latex};
+use crate::util::{esc, ext_of, toast};
 
 const ROW_H: f64 = 26.0;
 const COL_W: f64 = 112.0;
@@ -933,7 +933,8 @@ fn setup(ctx: &ViewerCtx, wrap: &HtmlElement, info: BookInfo, path: String) -> R
     let trunc = if info.truncated { r#"<span class="muted">· Very large workbook: only the first part is shown.</span>"# } else { "" };
 
     let q = |sel: &str| -> HtmlElement { wrap.query_selector(sel).ok().flatten().expect("sheet skeleton").unchecked_into() };
-    q(".sub-toolbar").set_inner_html(&format!("{badge}{trunc}"));
+    let sub_tb = q(".sub-toolbar");
+    sub_tb.set_inner_html(&format!("{badge}{trunc}"));
 
     let window = web_sys::window().expect("window");
     let sh = Rc::new(Sh {
@@ -973,6 +974,58 @@ fn setup(ctx: &ViewerCtx, wrap: &HtmlElement, info: BookInfo, path: String) -> R
     // Closures hold a Weak so the only strong owners are the shell's API and the unmount hook.
     let weak: Weak<Sh> = Rc::downgrade(&sh);
     let w = |weak: &Weak<Sh>| weak.clone();
+
+    // 5D: "Copy as LaTeX" button using booktabs bridge (`sheet_range_to_latex`).
+    if let Ok(btn) = sh.doc.create_element("button") {
+        btn.set_class_name("btn small sheet-latex-btn");
+        btn.set_text_content(Some("Copy as LaTeX"));
+        let _ = btn.set_attribute("title", "Copy active sheet range (up to 50 rows) as a LaTeX booktabs table");
+        let _ = sub_tb.append_child(&btn);
+        let wk = w(&weak);
+        sh.listen(btn.unchecked_ref(), "click", false, move |_| {
+            let Some(s) = wk.upgrade() else { return };
+            let (root, path, sheet_name, range) = {
+                let si = s.active.get();
+                let sheets = s.sheets.borrow();
+                let meta = sheets.get(si);
+                let name = meta.map(|m| m.name.clone()).unwrap_or_else(|| "Sheet1".into());
+                let rows = meta.map(|m| m.rows).unwrap_or(1).clamp(1, 50);
+                let cols = meta.map(|m| m.cols).unwrap_or(1).clamp(1, 26);
+                (s.root, s.path.borrow().clone(), name, format!("A1:{}{rows}", col_label(cols - 1)))
+            };
+            spawn_local(async move {
+                match sheet_range_to_latex(root, &path, &sheet_name, &range).await {
+                    Ok(tex) => {
+                        let copied = if let Some(win) = web_sys::window() {
+                            let nav = win.navigator();
+                            if let Ok(cb) = js_sys::Reflect::get(&nav, &JsValue::from_str("clipboard")) {
+                                if let Ok(f) = js_sys::Reflect::get(&cb, &JsValue::from_str("writeText")) {
+                                    if let Ok(func) = f.dyn_into::<js_sys::Function>() {
+                                        let _ = func.call1(&cb, &JsValue::from_str(&tex));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if copied {
+                            toast(format!("Copied {sheet_name}!{range} as LaTeX booktabs table"), "info");
+                        } else {
+                            toast("Generated LaTeX table (clipboard unavailable)", "info");
+                        }
+                    }
+                    Err(e) => toast(format!("LaTeX export failed: {e}"), "error"),
+                }
+            });
+        });
+    }
 
     // Scroll: throttled with requestAnimationFrame.
     {

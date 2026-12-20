@@ -1,0 +1,905 @@
+//! Backlinks, wikilink resolution, graph data, and atomic link rewriting on rename/move.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use notedeck_types::{Backlink, GraphData, GraphEdge, GraphNode, ResolvedLink};
+use rusqlite::{params, Connection};
+
+use crate::db;
+use crate::indexer;
+use crate::library;
+use crate::state::safe_join;
+
+const SNIPPET_MAX_CHARS: usize = 160;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn file_name_lower(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_lowercase()
+}
+
+fn stem_of(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name)
+}
+
+fn stem_lower(path: &str) -> String {
+    stem_of(path).to_lowercase()
+}
+
+fn ext_lower(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+fn dir_of(path: &str) -> &str {
+    path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+fn is_markdown_path(path: &str) -> bool {
+    matches!(ext_lower(path).as_str(), "md" | "markdown" | "mdown" | "mkd")
+}
+
+fn load_titles(conn: &Connection) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT path, value FROM note_props WHERE lower(key) = 'title' AND trim(value) != ''",
+    ) else {
+        return out;
+    };
+    if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+        for r in rows.flatten() {
+            out.insert(r.0, r.1.trim().to_string());
+        }
+    }
+    out
+}
+
+fn title_for(titles: &HashMap<String, String>, path: &str) -> String {
+    titles
+        .get(path)
+        .cloned()
+        .unwrap_or_else(|| stem_of(path).to_string())
+}
+
+fn build_path_maps(paths: &[String]) -> (HashMap<String, String>, HashMap<String, Vec<String>>, HashMap<String, Vec<String>>) {
+    let mut exact_lower: HashMap<String, String> = HashMap::with_capacity(paths.len());
+    let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
+    for p in paths {
+        by_name.entry(file_name_lower(p)).or_default().push(p.clone());
+        by_stem.entry(stem_lower(p)).or_default().push(p.clone());
+        exact_lower.insert(p.to_lowercase(), p.clone());
+    }
+    (exact_lower, by_name, by_stem)
+}
+
+fn collapse_and_truncate(line: &str, focus: &str) -> String {
+    let clean: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= SNIPPET_MAX_CHARS {
+        return clean;
+    }
+    let focus_lower = focus.to_lowercase();
+    let clean_lower = clean.to_lowercase();
+    let center = clean_lower
+        .find(&focus_lower)
+        .map(|byte_idx| clean[..byte_idx].chars().count())
+        .unwrap_or(0);
+    let half = SNIPPET_MAX_CHARS / 2;
+    let start = center.saturating_sub(half);
+    let end = (start + SNIPPET_MAX_CHARS).min(chars.len());
+    let start = end.saturating_sub(SNIPPET_MAX_CHARS);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn extract_snippet(content: &str, raw_target: &str, fragment: Option<&str>, kind: &str) -> String {
+    let needle_with_frag = match fragment {
+        Some(f) => format!("{raw_target}#{f}"),
+        None => raw_target.to_string(),
+    };
+    let needle_l = if raw_target.is_empty() {
+        fragment.unwrap_or("").to_lowercase()
+    } else {
+        raw_target.to_lowercase()
+    };
+    if !needle_l.is_empty() {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_lowercase();
+            let matched = if kind == "wikilink" || kind == "embed" {
+                lower.contains(&format!("[[{needle_l}"))
+                    || lower.contains(&format!("[[{}", needle_with_frag.to_lowercase()))
+                    || (!needle_with_frag.is_empty() && lower.contains(&needle_with_frag.to_lowercase()))
+            } else {
+                lower.contains(&needle_l)
+            };
+            if matched {
+                return collapse_and_truncate(trimmed, &needle_l);
+            }
+        }
+    }
+    if needle_with_frag.is_empty() {
+        String::new()
+    } else {
+        format!("[[{needle_with_frag}]]")
+    }
+}
+
+/// Return all incoming links pointing to `target_path`, with readable context snippets
+/// extracted safely from each source file.
+pub fn get_backlinks(
+    conn: &Connection,
+    root_path: &Path,
+    target_path: &str,
+) -> Result<Vec<Backlink>, String> {
+    let titles = load_titles(conn);
+    let mut stmt = conn
+        .prepare(
+            "SELECT src_path, raw_target, fragment, kind
+             FROM links
+             WHERE dst_path = ?1
+             ORDER BY src_path, rowid",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String, Option<String>, String)> = stmt
+        .query_map(params![target_path], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(|e| e.to_string())?;
+
+    let mut file_cache: HashMap<String, String> = HashMap::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for (src_path, raw_target, fragment, kind) in rows {
+        let content = file_cache.entry(src_path.clone()).or_insert_with(|| {
+            safe_join(root_path, &src_path)
+                .ok()
+                .and_then(|abs| fs::read(abs).ok())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default()
+        });
+        let snippet = extract_snippet(content, &raw_target, fragment.as_deref(), &kind);
+        out.push(Backlink {
+            title: title_for(&titles, &src_path),
+            src_path,
+            snippet,
+            fragment,
+            kind,
+        });
+    }
+    Ok(out)
+}
+
+/// Split `raw_target` (supporting optional `#fragment` and stripping any `|alias`)
+/// and resolve it to a canonical library-relative path using the same rules as indexing.
+pub fn resolve_link(conn: &Connection, from_path: &str, raw_target: &str) -> Option<ResolvedLink> {
+    let before_alias = raw_target.split('|').next().unwrap_or("").trim();
+    let (target, fragment) = match before_alias.split_once('#') {
+        Some((t, f)) => {
+            let f = f.trim();
+            (t.trim(), (!f.is_empty()).then(|| f.to_string()))
+        }
+        None => (before_alias, None),
+    };
+    if target.is_empty() && fragment.is_none() {
+        return None;
+    }
+    if target.is_empty() {
+        return Some(ResolvedLink {
+            path: from_path.to_string(),
+            fragment,
+        });
+    }
+    let paths = db::all_indexed_paths(conn).ok()?;
+    let (exact_lower, by_name, by_stem) = build_path_maps(&paths);
+    let resolved = indexer::resolve_link_target(from_path, target, "wikilink", &exact_lower, &by_name, &by_stem)?;
+    Some(ResolvedLink {
+        path: resolved,
+        fragment,
+    })
+}
+
+/// Build the library link graph across all resolved links (all file types).
+pub fn get_graph_data(conn: &Connection) -> Result<GraphData, String> {
+    let titles = load_titles(conn);
+    let mut tag_counts: HashMap<String, usize> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT path, count(*) FROM tags GROUP BY path")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for r in rows.flatten() {
+            tag_counts.insert(r.0, r.1.max(0) as usize);
+        }
+    }
+
+    let mut edge_set: BTreeSet<(String, String, String)> = BTreeSet::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT src_path, dst_path, kind
+                 FROM links
+                 WHERE dst_path IS NOT NULL AND src_path != dst_path",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for r in rows.flatten() {
+            edge_set.insert(r);
+        }
+    }
+
+    let mut degrees: BTreeMap<String, usize> = BTreeMap::new();
+    let mut edges: Vec<GraphEdge> = Vec::with_capacity(edge_set.len());
+    for (source, target, kind) in edge_set {
+        *degrees.entry(source.clone()).or_default() += 1;
+        *degrees.entry(target.clone()).or_default() += 1;
+        edges.push(GraphEdge {
+            source,
+            target,
+            kind,
+        });
+    }
+
+    let nodes: Vec<GraphNode> = degrees
+        .into_iter()
+        .map(|(path, degree)| GraphNode {
+            id: path.clone(),
+            label: title_for(&titles, &path),
+            ext: ext_lower(&path),
+            tag_count: tag_counts.get(&path).copied().unwrap_or(0),
+            degree,
+            path,
+        })
+        .collect();
+
+    Ok(GraphData { nodes, edges })
+}
+
+// ---------------------------------------------------------------- Atomic link rewriting on rename/move
+
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
+        i += 1;
+    }
+    let ch = *bytes.get(i)? as char;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let mut count = 0;
+    while i + count < bytes.len() && bytes[i + count] as char == ch {
+        count += 1;
+    }
+    (count >= 3).then_some((ch, count))
+}
+
+fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target.parent().ok_or("Invalid target path")?;
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "note".into());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        let _ = f.sync_all();
+    }
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+/// Compute a relative path from `from_dir` to `to_path` using `/`-separated segments.
+fn relative_path(from_dir: &str, to_path: &str) -> String {
+    let from_parts: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to_parts: Vec<&str> = to_path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0;
+    while common < from_parts.len() && common < to_parts.len() && from_parts[common] == to_parts[common] {
+        common += 1;
+    }
+    let mut out = Vec::new();
+    for _ in common..from_parts.len() {
+        out.push("..");
+    }
+    for seg in &to_parts[common..] {
+        out.push(*seg);
+    }
+    if out.is_empty() {
+        to_parts.last().copied().unwrap_or(to_path).to_string()
+    } else {
+        out.join("/")
+    }
+}
+
+/// Strip `.md` (or `.markdown`) only when the original raw target omitted its extension.
+fn match_ext_style(raw_target: &str, candidate: &str) -> String {
+    let raw_has_ext = raw_target
+        .rsplit('/')
+        .next()
+        .unwrap_or(raw_target)
+        .contains('.');
+    if !raw_has_ext {
+        for ext in [".md", ".markdown", ".tex"] {
+            if candidate.len() > ext.len()
+                && candidate[candidate.len() - ext.len()..].eq_ignore_ascii_case(ext)
+            {
+                return candidate[..candidate.len() - ext.len()].to_string();
+            }
+        }
+    }
+    candidate.to_string()
+}
+
+fn format_rewritten_target(
+    src_path: &str,
+    raw_target: &str,
+    new_dst: &str,
+    by_name: &HashMap<String, Vec<String>>,
+    by_stem: &HashMap<String, Vec<String>>,
+) -> String {
+    let norm_raw = raw_target.replace('\\', "/");
+    let raw_has_slash = norm_raw.contains('/');
+    let raw_is_dot_rel = norm_raw.starts_with("./") || norm_raw.starts_with("../");
+
+    if raw_is_dot_rel {
+        let rel = relative_path(dir_of(src_path), new_dst);
+        let formatted = match_ext_style(&norm_raw, &rel);
+        if norm_raw.starts_with("./") && !formatted.starts_with("../") && !formatted.starts_with("./") {
+            return format!("./{formatted}");
+        }
+        return formatted;
+    }
+
+    if raw_has_slash {
+        return match_ext_style(&norm_raw, new_dst);
+    }
+
+    // Bare name: keep bare if unique in the library, otherwise use the full path so it's unambiguous.
+    let raw_has_ext = norm_raw.contains('.');
+    let unique = if raw_has_ext {
+        by_name.get(&file_name_lower(new_dst)).map(|v| v.len() == 1).unwrap_or(true)
+    } else {
+        by_stem.get(&stem_lower(new_dst)).map(|v| v.len() == 1).unwrap_or(true)
+    };
+    if unique {
+        let bare = new_dst.rsplit('/').next().unwrap_or(new_dst);
+        match_ext_style(&norm_raw, bare)
+    } else {
+        match_ext_style(&norm_raw, new_dst)
+    }
+}
+
+/// Rewrite matching `[[target...]]` and `![[target...]]` links in Markdown text,
+/// preserving `#fragment` and `|alias` while skipping fenced code blocks, inline code,
+/// and HTML comments. Returns `(new_content, changed)`.
+fn rewrite_markdown_wikilinks(
+    src_path: &str,
+    old_src_path: &str,
+    content: &str,
+    old_to_new: &HashMap<String, String>,
+    old_exact_lower: &HashMap<String, String>,
+    old_by_name: &HashMap<String, Vec<String>>,
+    old_by_stem: &HashMap<String, Vec<String>>,
+    new_by_name: &HashMap<String, Vec<String>>,
+    new_by_stem: &HashMap<String, Vec<String>>,
+) -> (String, bool) {
+    let mut out = String::with_capacity(content.len());
+    let mut changed = false;
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for chunk in content.split_inclusive('\n') {
+        let (line, line_end) = if let Some(s) = chunk.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = chunk.strip_suffix('\n') {
+            (s, "\n")
+        } else {
+            (chunk, "")
+        };
+
+        if let Some((fc, flen)) = in_fence {
+            if let Some((c, len)) = fence_marker(line) {
+                if c == fc && len >= flen && line.trim().bytes().all(|b| b as char == fc) {
+                    in_fence = None;
+                }
+            }
+            out.push_str(line);
+            out.push_str(line_end);
+            continue;
+        }
+        if let Some((fc, flen)) = fence_marker(line) {
+            let after_fence = line.trim_start_matches(' ').get(flen..).unwrap_or("");
+            if fc == '~' || !after_fence.contains('`') {
+                in_fence = Some((fc, flen));
+                out.push_str(line);
+                out.push_str(line_end);
+                continue;
+            }
+        }
+
+        let chars: Vec<(usize, char)> = line.char_indices().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let (byte_pos, ch) = chars[i];
+
+            // Inline code span: emit verbatim.
+            if ch == '`' {
+                let mut tick_len = 0;
+                while i + tick_len < chars.len() && chars[i + tick_len].1 == '`' {
+                    tick_len += 1;
+                }
+                let mut j = i + tick_len;
+                let mut found_close = None;
+                while j < chars.len() {
+                    if chars[j].1 == '`' {
+                        let mut close_len = 0;
+                        while j + close_len < chars.len() && chars[j + close_len].1 == '`' {
+                            close_len += 1;
+                        }
+                        if close_len == tick_len {
+                            found_close = Some(j + close_len);
+                            break;
+                        }
+                        j += close_len;
+                    } else {
+                        j += 1;
+                    }
+                }
+                let next_i = found_close.unwrap_or(i + tick_len);
+                let end_byte = if next_i < chars.len() { chars[next_i].0 } else { line.len() };
+                out.push_str(&line[byte_pos..end_byte]);
+                i = next_i;
+                continue;
+            }
+
+            // Inline HTML comment: emit verbatim.
+            if ch == '<' && line[byte_pos..].starts_with("<!--") {
+                if let Some(end_off) = line[byte_pos + 4..].find("-->") {
+                    let target_byte = byte_pos + 4 + end_off + 3;
+                    out.push_str(&line[byte_pos..target_byte]);
+                    while i < chars.len() && chars[i].0 < target_byte {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+
+            // Wikilink or embed: `[[...]]` or `![[...]]`.
+            let is_embed = ch == '!'
+                && i + 2 < chars.len()
+                && chars[i + 1].1 == '['
+                && chars[i + 2].1 == '[';
+            let is_link = !is_embed
+                && ch == '['
+                && i + 1 < chars.len()
+                && chars[i + 1].1 == '[';
+
+            if is_embed || is_link {
+                let open_prefix = if is_embed { "![[" } else { "[[" };
+                let inner_start = byte_pos + open_prefix.len();
+                if let Some(close_off) = line[inner_start..].find("]]") {
+                    let inner = &line[inner_start..inner_start + close_off];
+                    let target_byte = inner_start + close_off + 2;
+                    let (before_alias, alias_part) = match inner.split_once('|') {
+                        Some((a, b)) => (a, Some(b)),
+                        None => (inner, None),
+                    };
+                    let (raw_target, frag_part) = match before_alias.split_once('#') {
+                        Some((t, f)) => (t, Some(f)),
+                        None => (before_alias, None),
+                    };
+                    let trimmed_target = raw_target.trim();
+                    let kind = if is_embed { "embed" } else { "wikilink" };
+                    let maybe_new_dst = if trimmed_target.is_empty() {
+                        None
+                    } else {
+                        indexer::resolve_link_target(
+                            old_src_path,
+                            trimmed_target,
+                            kind,
+                            old_exact_lower,
+                            old_by_name,
+                            old_by_stem,
+                        )
+                        .and_then(|old_dst| old_to_new.get(&old_dst).cloned())
+                    };
+
+                    if let Some(new_dst) = maybe_new_dst {
+                        let new_target = format_rewritten_target(
+                            src_path,
+                            trimmed_target,
+                            &new_dst,
+                            new_by_name,
+                            new_by_stem,
+                        );
+                        // Preserve any surrounding whitespace around target if originally present.
+                        let lead_ws = &raw_target[..raw_target.len() - raw_target.trim_start().len()];
+                        let trail_ws = &raw_target[raw_target.trim_end().len()..];
+                        out.push_str(open_prefix);
+                        out.push_str(lead_ws);
+                        out.push_str(&new_target);
+                        out.push_str(trail_ws);
+                        if let Some(frag) = frag_part {
+                            out.push('#');
+                            out.push_str(frag);
+                        }
+                        if let Some(alias) = alias_part {
+                            out.push('|');
+                            out.push_str(alias);
+                        }
+                        out.push_str("]]");
+                        if new_target != trimmed_target {
+                            changed = true;
+                        }
+                    } else {
+                        out.push_str(&line[byte_pos..target_byte]);
+                    }
+                    while i < chars.len() && chars[i].0 < target_byte {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+
+            out.push(ch);
+            i += 1;
+        }
+        out.push_str(line_end);
+    }
+
+    (out, changed)
+}
+
+/// Rewrite incoming `[[old]]` / `![[old]]` references in Markdown files after a rename or move.
+/// Call **after** the filesystem rename and `db::rename_path(conn, old_rel, new_rel)` so paths
+/// in `files` and `links` match the live filesystem layout.
+/// Returns the number of `.md` files rewritten on disk.
+pub fn rewrite_links_on_rename(
+    conn: &mut Connection,
+    root_path: &Path,
+    old_rel: &str,
+    new_rel: &str,
+    is_dir: bool,
+) -> Result<usize, String> {
+    if old_rel == new_rel {
+        return Ok(0);
+    }
+
+    let new_paths = db::all_indexed_paths(conn).map_err(|e| e.to_string())?;
+    let old_prefix = format!("{old_rel}/");
+    let new_prefix = format!("{new_rel}/");
+
+    // Map each affected file's old path -> new path and reconstruct the pre-rename path list
+    // so relative links inside renamed folders still resolve cleanly against old locations.
+    let mut old_to_new: HashMap<String, String> = HashMap::new();
+    let mut new_to_old: HashMap<String, String> = HashMap::new();
+    let mut old_paths: Vec<String> = Vec::with_capacity(new_paths.len());
+
+    for np in &new_paths {
+        let matched = if is_dir {
+            np.strip_prefix(&new_prefix)
+                .map(|rest| format!("{old_prefix}{rest}"))
+        } else {
+            (np == new_rel).then(|| old_rel.to_string())
+        };
+        if let Some(op) = matched {
+            old_to_new.insert(op.clone(), np.clone());
+            new_to_old.insert(np.clone(), op.clone());
+            old_paths.push(op);
+        } else {
+            old_paths.push(np.clone());
+        }
+    }
+
+    if old_to_new.is_empty() {
+        return Ok(0);
+    }
+
+    let (old_exact_lower, old_by_name, old_by_stem) = build_path_maps(&old_paths);
+    let (_, new_by_name, new_by_stem) = build_path_maps(&new_paths);
+
+    // Candidate Markdown source files: every indexed `.md` file currently linking to any renamed path.
+    let new_prefix_len = new_prefix.chars().count() as i64;
+    let mut candidate_srcs: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT src_path FROM links
+                 WHERE kind IN ('wikilink', 'embed')
+                   AND (dst_path = ?1 OR (?2 AND substr(dst_path, 1, ?3) = ?4))",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![new_rel, is_dir, new_prefix_len, new_prefix], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| e.to_string())?;
+        for r in rows.flatten() {
+            if is_markdown_path(&r) {
+                candidate_srcs.insert(r);
+            }
+        }
+    }
+
+    // Also include moved Markdown files themselves in case their relative links changed base dir.
+    let mut moved_md: HashSet<String> = HashSet::new();
+    for np in new_to_old.keys() {
+        if is_markdown_path(np) {
+            moved_md.insert(np.clone());
+            candidate_srcs.insert(np.clone());
+        }
+    }
+
+    let mut updated_count = 0usize;
+    let mut rewritten_any = false;
+    for src_path in candidate_srcs {
+        let Ok(abs) = safe_join(root_path, &src_path) else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(&abs) else {
+            continue;
+        };
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let old_src_path = new_to_old.get(&src_path).map(String::as_str).unwrap_or(&src_path);
+        let (new_content, changed) = rewrite_markdown_wikilinks(
+            &src_path,
+            old_src_path,
+            &content,
+            &old_to_new,
+            &old_exact_lower,
+            &old_by_name,
+            &old_by_stem,
+            &new_by_name,
+            &new_by_stem,
+        );
+        if !changed {
+            continue;
+        }
+        atomic_write(&abs, new_content.as_bytes())?;
+        updated_count += 1;
+        rewritten_any = true;
+
+        // Re-extract links/props/inline tags and update file stamp for the rewritten file.
+        let (_, _, md_body) = indexer::parse_frontmatter(&new_content);
+        let (new_links, _) = indexer::extract_markdown_links_and_tags(&src_path, md_body);
+        let _ = db::replace_links(conn, &src_path, &new_links);
+        if let Some((mtime, size)) = library::stamp(&abs) {
+            let name = abs
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let _ = db::upsert_file(conn, &src_path, mtime, size, &name, &new_content);
+        }
+    }
+
+    if rewritten_any || !moved_md.is_empty() {
+        indexer::resolve_all_links(conn);
+    }
+
+    Ok(updated_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("notedeck-links-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn index_all(root: &Path) -> std::sync::Arc<std::sync::Mutex<Connection>> {
+        let conn = db::open(root).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        indexer::index_root(root, &db);
+        db
+    }
+
+    #[test]
+    fn backlinks_return_titles_snippets_fragments_and_kinds() {
+        let root = temp_dir("backlinks");
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::write(
+            root.join("notes/source.md"),
+            "---\ntitle: Quantum Review\n---\nIntro line.\nSee [[target#Derivation|the proof]] for details.\nAlso embed ![[diagram.png#p1]].\n",
+        )
+        .unwrap();
+        fs::write(root.join("notes/target.md"), "# Target\n").unwrap();
+        fs::write(root.join("notes/diagram.png"), b"\x89PNG").unwrap();
+
+        let db = index_all(&root);
+        let conn = db.lock().unwrap();
+
+        let bls = get_backlinks(&conn, &root, "notes/target.md").unwrap();
+        assert_eq!(bls.len(), 1);
+        assert_eq!(bls[0].src_path, "notes/source.md");
+        assert_eq!(bls[0].title, "Quantum Review");
+        assert_eq!(bls[0].fragment.as_deref(), Some("Derivation"));
+        assert_eq!(bls[0].kind, "wikilink");
+        assert!(bls[0].snippet.contains("[[target#Derivation|the proof]]"));
+
+        let embed_bls = get_backlinks(&conn, &root, "notes/diagram.png").unwrap();
+        assert_eq!(embed_bls.len(), 1);
+        assert_eq!(embed_bls[0].kind, "embed");
+        assert_eq!(embed_bls[0].fragment.as_deref(), Some("p1"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_link_handles_shortest_path_relative_and_fragments() {
+        let root = temp_dir("resolve");
+        fs::create_dir_all(root.join("a/sub")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("a/main.md"), "hi").unwrap();
+        fs::write(root.join("a/sub/child.md"), "hi").unwrap();
+        fs::write(root.join("b/spec.md"), "hi").unwrap();
+
+        let db = index_all(&root);
+        let conn = db.lock().unwrap();
+
+        assert_eq!(
+            resolve_link(&conn, "a/main.md", "spec#Intro"),
+            Some(ResolvedLink {
+                path: "b/spec.md".into(),
+                fragment: Some("Intro".into()),
+            })
+        );
+        assert_eq!(
+            resolve_link(&conn, "a/main.md", "./sub/child#S2|Alias"),
+            Some(ResolvedLink {
+                path: "a/sub/child.md".into(),
+                fragment: Some("S2".into()),
+            })
+        );
+        assert_eq!(
+            resolve_link(&conn, "a/sub/child.md", "../main"),
+            Some(ResolvedLink {
+                path: "a/main.md".into(),
+                fragment: None,
+            })
+        );
+        assert_eq!(
+            resolve_link(&conn, "a/main.md", "#Local"),
+            Some(ResolvedLink {
+                path: "a/main.md".into(),
+                fragment: Some("Local".into()),
+            })
+        );
+        assert_eq!(resolve_link(&conn, "a/main.md", "missing"), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn graph_data_collects_nodes_edges_degrees_and_tag_counts() {
+        let root = temp_dir("graph");
+        fs::write(
+            root.join("alpha.md"),
+            "---\ntitle: Alpha\ntags: [one, two]\n---\nLink to [[paper.pdf]] and [[beta]] and [[beta#S2]].\n",
+        )
+        .unwrap();
+        fs::write(root.join("beta.md"), "# Beta\nBack to [[alpha]].\n").unwrap();
+        fs::write(root.join("paper.pdf"), b"%PDF-1.4\n").unwrap();
+        fs::write(root.join("orphan.md"), "# Orphan\n").unwrap();
+
+        let db = index_all(&root);
+        let conn = db.lock().unwrap();
+        let g = get_graph_data(&conn).unwrap();
+
+        let node_map: HashMap<&str, &GraphNode> = g.nodes.iter().map(|n| (n.path.as_str(), n)).collect();
+        assert_eq!(node_map.len(), 3, "orphan should not be in linked graph");
+        assert_eq!(node_map["alpha.md"].label, "Alpha");
+        assert_eq!(node_map["alpha.md"].tag_count, 2);
+        assert_eq!(node_map["alpha.md"].degree, 3); // -> beta, -> paper.pdf, <- beta
+        assert_eq!(node_map["beta.md"].degree, 2);
+        assert_eq!(node_map["paper.pdf"].ext, "pdf");
+        assert_eq!(node_map["paper.pdf"].degree, 1);
+        assert_eq!(g.edges.len(), 3); // deduped alpha->beta
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rewrite_links_on_single_file_rename_preserves_syntax_and_skips_code() {
+        let root = temp_dir("rewrite-file");
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::write(root.join("notes/old.md"), "# Old\n").unwrap();
+        let referring = concat!(
+            "Plain [[old]] and frag [[old#Sec 1|Display]] and path [[notes/old.md]].\n",
+            "Inline code `[[old]]` stays.\n",
+            "```md\n",
+            "[[old]]\n",
+            "```\n",
+        );
+        fs::write(root.join("ref.md"), referring).unwrap();
+        fs::write(root.join("untouched.md"), "No links here.\n").unwrap();
+
+        let db = index_all(&root);
+        let mut conn = db.lock().unwrap();
+
+        fs::rename(root.join("notes/old.md"), root.join("notes/new.md")).unwrap();
+        db::rename_path(&mut conn, "notes/old.md", "notes/new.md").unwrap();
+        let updated = rewrite_links_on_rename(&mut conn, &root, "notes/old.md", "notes/new.md", false).unwrap();
+        assert_eq!(updated, 1);
+
+        let after = fs::read_to_string(root.join("ref.md")).unwrap();
+        assert_eq!(
+            after,
+            concat!(
+                "Plain [[new]] and frag [[new#Sec 1|Display]] and path [[notes/new.md]].\n",
+                "Inline code `[[old]]` stays.\n",
+                "```md\n",
+                "[[old]]\n",
+                "```\n",
+            )
+        );
+        // Backlinks resolve cleanly to the new path.
+        let bls = get_backlinks(&conn, &root, "notes/new.md").unwrap();
+        assert_eq!(bls.len(), 3);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rewrite_links_on_folder_rename_updates_paths_and_embeds() {
+        let root = temp_dir("rewrite-dir");
+        fs::create_dir_all(root.join("olddir")).unwrap();
+        fs::write(root.join("olddir/spec.md"), "# Spec\n").unwrap();
+        fs::write(root.join("olddir/fig.png"), b"\x89PNG").unwrap();
+        fs::write(
+            root.join("index.md"),
+            "Doc [[olddir/spec#Overview|Spec]] and ![[olddir/fig.png]].\n",
+        )
+        .unwrap();
+
+        let db = index_all(&root);
+        let mut conn = db.lock().unwrap();
+
+        fs::rename(root.join("olddir"), root.join("newdir")).unwrap();
+        db::rename_path(&mut conn, "olddir", "newdir").unwrap();
+        let updated = rewrite_links_on_rename(&mut conn, &root, "olddir", "newdir", true).unwrap();
+        assert_eq!(updated, 1);
+
+        let after = fs::read_to_string(root.join("index.md")).unwrap();
+        assert_eq!(after, "Doc [[newdir/spec#Overview|Spec]] and ![[newdir/fig.png]].\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

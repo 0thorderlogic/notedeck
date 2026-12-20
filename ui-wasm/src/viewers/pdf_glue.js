@@ -47,6 +47,7 @@ export class PdfCore {
     this.cur = null; // { container, eventBus, linkService, findController, pdfViewer, doc }
     this.reloadSeq = 0;
     this.destroyed = false;
+    this.highlights = [];
   }
 
   makeBundle(V) {
@@ -64,8 +65,10 @@ export class PdfCore {
         container.scrollTop = b.scroll.top;
         container.scrollLeft = b.scroll.left;
       }
+      this.paintHighlights();
       b.ready?.();
     });
+    eventBus.on("pagerendered", () => { if (this.cur === b) this.paintHighlights(); });
     eventBus.on("pagechanging", (e) => { if (this.cur === b) this.cb.onPage(e.pageNumber); });
     eventBus.on("scalechanging", (e) => { if (this.cur === b) this.cb.onScale(e.presetValue || "", e.scale); });
     eventBus.on("updatefindmatchescount", ({ matchesCount }) => {
@@ -212,6 +215,88 @@ export class PdfCore {
     pv.div.appendChild(mark);
     setTimeout(() => mark.remove(), 1600);
     return true;
+  }
+
+  setHighlights(annots) {
+    this.highlights = Array.isArray(annots) ? annots : [];
+    this.paintHighlights();
+  }
+
+  paintHighlights() {
+    const container = this.cur?.container;
+    if (!container) return;
+    container.querySelectorAll(".nd-pdf-hl-layer").forEach((el) => el.remove());
+    if (!this.highlights.length) return;
+    const byPage = new Map();
+    for (const a of this.highlights) {
+      const p = Number(a.page) || 0;
+      if (!p) continue;
+      if (!byPage.has(p)) byPage.set(p, []);
+      byPage.get(p).push(a);
+    }
+    const colorMap = {
+      yellow: "rgba(250, 204, 21, 0.34)",
+      green: "rgba(74, 222, 128, 0.30)",
+      blue: "rgba(96, 165, 250, 0.30)",
+      pink: "rgba(244, 114, 182, 0.32)",
+    };
+    for (const [page, list] of byPage.entries()) {
+      const pageEl = container.querySelector(`.page[data-page-number="${page}"]`);
+      if (!pageEl) continue;
+      const layer = document.createElement("div");
+      layer.className = "nd-pdf-hl-layer";
+      for (const a of list) {
+        let rects = [];
+        try { rects = JSON.parse(a.rect_json || "[]"); } catch { rects = []; }
+        if (!Array.isArray(rects)) continue;
+        const bg = colorMap[String(a.color || "yellow").toLowerCase()] || a.color || colorMap.yellow;
+        for (const r of rects) {
+          if (!r || typeof r.x !== "number" || typeof r.y !== "number") continue;
+          const div = document.createElement("div");
+          div.className = "nd-pdf-hl";
+          div.style.left = `${(r.x * 100).toFixed(3)}%`;
+          div.style.top = `${(r.y * 100).toFixed(3)}%`;
+          div.style.width = `${(Math.max(r.w || 0, 0.005) * 100).toFixed(3)}%`;
+          div.style.height = `${(Math.max(r.h || 0, 0.01) * 100).toFixed(3)}%`;
+          div.style.background = bg;
+          if (a.comment) div.title = a.comment;
+          layer.appendChild(div);
+        }
+      }
+      pageEl.appendChild(layer);
+    }
+  }
+
+  /** Normalized page rects for the current text selection inside the PDF viewer. */
+  selectionRect() {
+    const container = this.cur?.container;
+    const sel = window.getSelection();
+    if (!container || !sel || sel.isCollapsed || !sel.rangeCount) return null;
+    const range = sel.getRangeAt(0);
+    const quote = sel.toString().trim();
+    if (!quote) return null;
+    const anchor = range.commonAncestorContainer.nodeType === 1
+      ? range.commonAncestorContainer
+      : range.commonAncestorContainer.parentElement;
+    const pageEl = anchor?.closest?.(".page[data-page-number]");
+    if (!pageEl || !container.contains(pageEl)) return null;
+    const pr = pageEl.getBoundingClientRect();
+    if (pr.width <= 0 || pr.height <= 0) return null;
+    const rects = [];
+    for (const r of Array.from(range.getClientRects())) {
+      if (r.width < 1 || r.height < 1) continue;
+      const x = Math.max(0, Math.min(1, (r.left - pr.left) / pr.width));
+      const y = Math.max(0, Math.min(1, (r.top - pr.top) / pr.height));
+      const w = Math.max(0, Math.min(1 - x, r.width / pr.width));
+      const h = Math.max(0, Math.min(1 - y, r.height / pr.height));
+      rects.push({ x, y, w, h });
+    }
+    if (!rects.length) return null;
+    return {
+      page: Number(pageEl.dataset.pageNumber) || 1,
+      rect_json: JSON.stringify(rects),
+      quote,
+    };
   }
 
   destroy() {

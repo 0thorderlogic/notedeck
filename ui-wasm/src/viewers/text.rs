@@ -12,10 +12,11 @@ use leptos::task::spawn_local;
 use notedeck_types::WordStats;
 use serde::Serialize;
 use wasm_bindgen::JsCast;
-use web_sys::{Element, HtmlTextAreaElement};
+use web_sys::Element;
 
-use super::text_util::{insert_tab, read_text, word_stats, write_text, Debounce, Local};
-use super::common::{DomFinder, TextareaFinder};
+use super::common::DomFinder;
+use super::editor_bridge::{EditorCallbacks, EditorConfig, EditorHandle};
+use super::text_util::{read_text, word_stats, write_text, Debounce, Local};
 use super::{FindCount, LocalFuture, ViewerApi, ViewerCtx};
 use crate::tauri::invoke;
 use crate::util::{base_name, ext_of};
@@ -223,19 +224,38 @@ fn TextReader(ctx: ViewerCtx) -> impl IntoView {
 
 #[component]
 fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
-    let ta_ref = NodeRef::<html::Textarea>::new();
+    let host_ref = NodeRef::<html::Div>::new();
     let destroyed = Rc::new(Cell::new(false));
     let path = Rc::new(RefCell::new(ctx.path.clone()));
     let original = Rc::new(RefCell::new(String::new()));
+    let editor_slot: Rc<RefCell<Option<EditorHandle>>> = Rc::new(RefCell::new(None));
     let stats_debounce = Rc::new(Debounce::default());
+    let autosave_debounce = Rc::new(Debounce::default());
     let refresher = StatsRefresher { ctx: ctx.clone(), seq: Rc::new(Cell::new(0)), destroyed: destroyed.clone() };
 
     {
-        let (destroyed, path, original, ctx, refresher) =
-            (destroyed.clone(), path.clone(), original.clone(), ctx.clone(), refresher.clone());
-        ta_ref.on_load(move |ta| {
-            let ta: HtmlTextAreaElement = ta.unchecked_into();
-            let _ = ta.set_attribute("readonly", "");
+        let editor_slot = editor_slot.clone();
+        Effect::new(move |_| {
+            let theme = ctx.theme.get();
+            if let Some(ed) = editor_slot.borrow().as_ref() {
+                ed.set_theme(&theme);
+            }
+        });
+    }
+
+    {
+        let (destroyed, path, original, editor_slot, ctx, refresher, stats_debounce, autosave_debounce) = (
+            destroyed.clone(),
+            path.clone(),
+            original.clone(),
+            editor_slot.clone(),
+            ctx.clone(),
+            refresher.clone(),
+            stats_debounce.clone(),
+            autosave_debounce.clone(),
+        );
+        host_ref.on_load(move |el| {
+            let el: Element = el.unchecked_into();
             spawn_local(async move {
                 let p = path.borrow().clone();
                 let t = match read_text(ctx.root, &p).await {
@@ -248,80 +268,134 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
                 if destroyed.get() {
                     return;
                 }
-                ta.set_value(&t);
-                let _ = ta.remove_attribute("readonly");
                 *original.borrow_mut() = t.clone();
-                refresher.refresh(t);
-                let ta_focus = ta.clone();
+                refresher.refresh(t.clone());
+
+                let ext = ext_of(&p);
+                let lang = if ext.is_empty() { base_name(&p).to_lowercase() } else { ext };
+                let cfg = EditorConfig {
+                    value: t,
+                    mode: "code".into(),
+                    lang: Some(lang),
+                    line_numbers: true,
+                    wrap: false,
+                    read_only: false,
+                    theme: ctx.theme.get_untracked(),
+                };
+
+                let (orig_c, ctx_c, ref_c, sdb_c, adb_c, path_c) = (
+                    original.clone(),
+                    ctx.clone(),
+                    refresher.clone(),
+                    stats_debounce.clone(),
+                    autosave_debounce.clone(),
+                    path.clone(),
+                );
+                let slot_for_save: Rc<RefCell<Option<EditorHandle>>> = Rc::new(RefCell::new(None));
+                let save_slot_cb = slot_for_save.clone();
+                let do_save = {
+                    let (orig_s, path_s, ctx_s, slot_s) =
+                        (original.clone(), path.clone(), ctx.clone(), editor_slot.clone());
+                    Rc::new(move || -> LocalFuture<Result<bool, String>> {
+                        let (orig, path, ctx, slot) = (orig_s.clone(), path_s.clone(), ctx_s.clone(), slot_s.clone());
+                        Box::pin(async move {
+                            let Some(ed) = slot.borrow().clone() else { return Ok(false) };
+                            let content = ed.get_value();
+                            let p = path.borrow().clone();
+                            write_text(ctx.root, &p, &content).await?;
+                            *orig.borrow_mut() = content;
+                            (ctx.on_dirty)(ed.get_value() != *orig.borrow());
+                            Ok(true)
+                        })
+                    })
+                };
+                let save_on_key = do_save.clone();
+                let cbs = EditorCallbacks {
+                    on_change: Some(Rc::new(move |value: String| {
+                        let dirty = value != *orig_c.borrow();
+                        (ctx_c.on_dirty)(dirty);
+                        let r = ref_c.clone();
+                        let v_stats = value.clone();
+                        sdb_c.call(180, move || r.refresh(v_stats));
+                        if ctx_c.autosave && dirty {
+                            let (orig_a, path_a, ctx_a, sl_a) =
+                                (orig_c.clone(), path_c.clone(), ctx_c.clone(), save_slot_cb.clone());
+                            adb_c.call(900, move || {
+                                spawn_local(async move {
+                                    let Some(ed) = sl_a.borrow().clone() else { return };
+                                    let content = ed.get_value();
+                                    let p = path_a.borrow().clone();
+                                    if write_text(ctx_a.root, &p, &content).await.is_ok() {
+                                        *orig_a.borrow_mut() = content;
+                                        (ctx_a.on_dirty)(ed.get_value() != *orig_a.borrow());
+                                    }
+                                });
+                            });
+                        }
+                    })),
+                    on_save: Some(Rc::new(move || {
+                        let s = save_on_key.clone();
+                        spawn_local(async move {
+                            let _ = s().await;
+                        });
+                    })),
+                    ..Default::default()
+                };
+
+                let ed = match EditorHandle::mount(&el, cfg, cbs) {
+                    Ok(ed) => ed,
+                    Err(e) => {
+                        (ctx.set_status)(format!("Editor failed to load: {e}"));
+                        return;
+                    }
+                };
+                *slot_for_save.borrow_mut() = Some(ed.clone());
+                *editor_slot.borrow_mut() = Some(ed.clone());
+
+                let ed_focus = ed.clone();
+                let d_focus = destroyed.clone();
                 super::text_util::set_timeout(0, move || {
-                    let _ = ta_focus.focus();
+                    if !d_focus.get() {
+                        ed_focus.focus();
+                    }
                 });
 
-                let finder = TextareaFinder::new(ta.clone());
-                let (f1, ctx1) = (finder.clone(), ctx.clone());
-                let find: Rc<dyn Fn(String, bool, bool) -> LocalFuture<FindCount>> = Rc::new(move |q, fwd, again| {
-                    let c = f1.find(&q, fwd, again);
-                    (ctx1.on_find_count)(c);
-                    Box::pin(async move { c })
+                let ed_find = ed.clone();
+                let find: Rc<dyn Fn(String, bool, bool) -> LocalFuture<FindCount>> = Rc::new(move |_q, _fwd, _again| {
+                    ed_find.open_search();
+                    Box::pin(async move { FindCount::default() })
                 });
-                let (f2, ctx2) = (finder, ctx.clone());
-                let clear: Rc<dyn Fn()> = Rc::new(move || {
-                    let c = f2.clear();
-                    (ctx2.on_find_count)(c);
-                });
-                let (ta3, path3, original3, ctx3) = (ta.clone(), path.clone(), original.clone(), ctx.clone());
-                let save: Rc<dyn Fn() -> LocalFuture<Result<bool, String>>> = Rc::new(move || {
-                    let (ta, path, original, ctx) = (ta3.clone(), path3.clone(), original3.clone(), ctx3.clone());
-                    Box::pin(async move {
-                        let content = ta.value();
-                        let p = path.borrow().clone();
-                        write_text(ctx.root, &p, &content).await?;
-                        *original.borrow_mut() = content;
-                        (ctx.on_dirty)(ta.value() != *original.borrow());
-                        Ok(true)
-                    })
-                });
+                let clear: Rc<dyn Fn()> = Rc::new(|| {});
                 let path4 = path.clone();
                 let set_path: Rc<dyn Fn(String)> = Rc::new(move |np| *path4.borrow_mut() = np);
+                let ed_goto = ed.clone();
+                let goto_line: Rc<dyn Fn(u32)> = Rc::new(move |line| ed_goto.reveal_line(line));
                 (ctx.register)(ViewerApi {
                     can_edit: true,
                     find: Some(find),
                     clear_find: Some(clear),
-                    save: Some(save),
+                    save: Some(do_save),
                     jump_to_heading: None,
                     set_path: Some(set_path),
-                    goto_line: None,
+                    goto_line: Some(goto_line),
                 });
             });
         });
     }
 
     {
-        let cleanup = Local::new((destroyed, stats_debounce.clone()));
+        let cleanup = Local::new((destroyed, stats_debounce, autosave_debounce, editor_slot));
         on_cleanup(move || {
-            let (d, db) = cleanup.take();
+            let (d, sdb, adb, slot) = cleanup.take();
             d.set(true);
-            db.cancel();
+            sdb.cancel();
+            adb.cancel();
+            let ed = slot.borrow_mut().take();
+            if let Some(ed) = ed {
+                ed.destroy();
+            }
         });
     }
 
-    let (ctx_i, original_i, db_i) = (ctx.clone(), original.clone(), stats_debounce);
-    view! {
-        <textarea class="editor full" spellcheck="false" node_ref=ta_ref
-            on:input=move |_| {
-                let Some(ta) = ta_ref.get_untracked() else { return };
-                let value = ta.value();
-                (ctx_i.on_dirty)(value != *original_i.borrow());
-                let r = refresher.clone();
-                db_i.call(180, move || r.refresh(value));
-            }
-            on:keydown=move |e: web_sys::KeyboardEvent| {
-                if e.key() == "Tab" {
-                    e.prevent_default();
-                    if let Some(ta) = ta_ref.get_untracked() {
-                        insert_tab(&ta);
-                    }
-                }
-            }></textarea>
-    }
+    view! { <div class="editor full nd-cm-host" node_ref=host_ref></div> }
 }

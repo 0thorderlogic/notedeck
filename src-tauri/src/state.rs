@@ -71,13 +71,18 @@ impl AppState {
         safe_join(&root, rel)
     }
 
+    pub fn adjacent_sidecars(&self) -> bool {
+        self.config.lock().unwrap_or_else(|e| e.into_inner()).adjacent_sidecars
+    }
+
     pub fn db(&self, id: u32) -> Result<Db, String> {
         let mut dbs = self.dbs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(db) = dbs.get(&id) {
             return Ok(db.clone());
         }
         let root = self.root_path(id)?;
-        let conn = db::open(&root).map_err(|e| format!("Cannot open index: {e}"))?;
+        let adjacent = self.adjacent_sidecars();
+        let conn = db::open_with_sidecars(&root, adjacent).map_err(|e| format!("Cannot open index: {e}"))?;
         let db = Arc::new(Mutex::new(conn));
         dbs.insert(id, db.clone());
         Ok(db)
@@ -178,6 +183,7 @@ mod tests {
         assert_eq!(cfg.default_editor_mode, "view");
         assert!(cfg.open_tabs.is_empty());
         assert_eq!(cfg.latex_engine, "auto");
+        assert!(!cfg.adjacent_sidecars);
     }
 
     #[test]

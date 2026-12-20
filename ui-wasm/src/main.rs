@@ -10,6 +10,8 @@ mod debug;
 mod dialogs;
 mod findbar;
 mod folder;
+mod folder_views;
+mod graph;
 mod keys;
 mod nav;
 mod notes;

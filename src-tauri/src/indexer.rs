@@ -1,20 +1,22 @@
-//! Text extraction and background full-text indexing.
+//! Text extraction, structural metadata, YAML frontmatter, links, tags, and background indexing.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 
 use walkdir::WalkDir;
+use yaml_rust::{Yaml, YamlLoader};
 
-use crate::db;
+use crate::db::{self, FileMeta, LinkRow, PropRow};
 use crate::library::{is_hidden, kind_of, stamp};
+use crate::meta_sync;
 use crate::state::{to_rel, Db};
 
 const MAX_TEXT: usize = 2_000_000; // chars stored per file
 const MAX_PDF_BYTES: u64 = 60 * 1024 * 1024;
 
-/// Full scan: index new/changed files and drop entries for deleted ones.
+/// Full scan: index new/changed files, drop deleted ones, and resolve link targets.
 pub fn index_root(root: &Path, db: &Db) {
     let known: HashSet<String> = {
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
@@ -28,31 +30,77 @@ pub fn index_root(root: &Path, db: &Db) {
         if !entry.file_type().is_file() {
             continue;
         }
+        if meta_sync::is_adjacent_sidecar(entry.path()) {
+            continue;
+        }
         let Some(rel) = to_rel(root, entry.path()) else { continue };
         seen.insert(rel.clone());
-        index_file(root, db, entry.path());
+        index_file_inner(root, db, entry.path(), false);
     }
-    let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+    let mut conn = db.lock().unwrap_or_else(|e| e.into_inner());
     for gone in known.difference(&seen) {
         let _ = db::remove_index(&conn, gone);
     }
+    resolve_all_links(&mut conn);
 }
 
-/// Index one file if it changed since it was last indexed.
+/// Index one file if it changed since it was last indexed (and re-resolve links).
 pub fn index_file(root: &Path, db: &Db, abs: &Path) {
+    if meta_sync::is_adjacent_sidecar(abs) {
+        return;
+    }
+    index_file_inner(root, db, abs, true);
+}
+
+fn index_file_inner(root: &Path, db: &Db, abs: &Path, resolve_after: bool) {
     let Some(rel) = to_rel(root, abs) else { return };
     let Some((mtime, size)) = stamp(abs) else { return };
     {
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        if db::file_stamp(&conn, &rel) == Some((mtime, size)) {
+        if db::file_stamp(&conn, &rel) == Some((mtime, size)) && db::has_file_meta(&conn, &rel) {
             return;
         }
     }
     // Extract outside the lock: it can be slow for big PDFs.
-    let body = extract_text(abs);
+    let kind = kind_of(abs);
+    let raw_text = match kind {
+        "markdown" | "text" | "latex" => read_string(abs),
+        _ => String::new(),
+    };
+    let body = match kind {
+        "markdown" | "text" | "latex" => truncate(raw_text.clone()),
+        _ => extract_text(abs),
+    };
+    let (props, links, inline_tags) = match kind {
+        "markdown" => {
+            let (props, fm_tags, md_body) = parse_frontmatter(&raw_text);
+            let (links, mut tags) = extract_markdown_links_and_tags(&rel, md_body);
+            for t in fm_tags {
+                if !tags.contains(&t) {
+                    tags.push(t);
+                }
+            }
+            (props, links, tags)
+        }
+        "latex" => (Vec::new(), extract_latex_links(&rel, &raw_text), Vec::new()),
+        _ => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    let file_meta = extract_file_meta(&rel, abs);
     let name = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut conn = db.lock().unwrap_or_else(|e| e.into_inner());
     let _ = db::upsert_file(&conn, &rel, mtime, size, &name, &body);
+    let _ = db::upsert_file_meta(&conn, &file_meta);
+    if kind == "markdown" {
+        let _ = db::replace_note_props(&conn, &rel, &props);
+        let _ = db::replace_links(&conn, &rel, &links);
+        let _ = db::set_inline_tags(&conn, &rel, &inline_tags);
+    } else if kind == "latex" {
+        let _ = db::replace_links(&conn, &rel, &links);
+    }
+    if resolve_after {
+        resolve_all_links(&mut conn);
+    }
 }
 
 fn is_docx_text_part(name: &str) -> bool {
@@ -288,6 +336,798 @@ fn sheet_text(path: &Path) -> String {
     out
 }
 
+// ---------------------------------------------------------------- structural file_meta
+
+pub fn extract_file_meta(rel: &str, abs: &Path) -> FileMeta {
+    let ext = abs
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let (page_count, sheet_names, slide_count) = match ext.as_str() {
+        "pdf" => (pdf_page_count(abs), None, None),
+        "xlsx" | "xlsm" | "xls" | "ods" | "csv" | "tsv" => (None, sheet_names_json(abs, &ext), None),
+        "pptx" => (None, None, pptx_slide_count(abs)),
+        _ => (None, None, None),
+    };
+    FileMeta {
+        path: rel.to_string(),
+        ext,
+        page_count,
+        sheet_names,
+        slide_count,
+    }
+}
+
+fn pdf_page_count(path: &Path) -> Option<i64> {
+    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_PDF_BYTES {
+        return None;
+    }
+    let p = path.to_path_buf();
+    std::panic::catch_unwind(move || {
+        lopdf::Document::load(&p)
+            .ok()
+            .map(|doc| doc.get_pages().len() as i64)
+    })
+    .ok()
+    .flatten()
+}
+
+fn sheet_names_json(path: &Path, ext: &str) -> Option<String> {
+    use calamine::{open_workbook_auto, Reader};
+    if ext == "csv" || ext == "tsv" {
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Sheet1".into());
+        return serde_json::to_string(&vec![name]).ok();
+    }
+    let wb = open_workbook_auto(path).ok()?;
+    let names = wb.sheet_names();
+    serde_json::to_string(&names).ok()
+}
+
+fn pptx_slide_count(path: &Path) -> Option<i64> {
+    let file = fs::File::open(path).ok()?;
+    pptx_slide_count_from_reader(file)
+}
+
+fn pptx_slide_count_from_reader<R: Read + std::io::Seek>(reader: R) -> Option<i64> {
+    let zip = zip::ZipArchive::new(reader).ok()?;
+    let count = zip
+        .file_names()
+        .filter(|n| {
+            n.starts_with("ppt/slides/slide")
+                && n.ends_with(".xml")
+                && n["ppt/slides/slide".len()..n.len() - ".xml".len()]
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+                && n.len() > "ppt/slides/slide.xml".len()
+        })
+        .count();
+    Some(count as i64)
+}
+
+// ---------------------------------------------------------------- YAML frontmatter
+
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 10 {
+        return false;
+    }
+    if !(b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[4] == b'-'
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[7] == b'-'
+        && b[8..10].iter().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let month: u32 = s[5..7].parse().unwrap_or(0);
+    let day: u32 = s[8..10].parse().unwrap_or(0);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return false;
+    }
+    if b.len() == 10 {
+        return true;
+    }
+    matches!(b[10], b'T' | b't' | b' ')
+        && b.len() >= 16
+        && b[11..13].iter().all(|c| c.is_ascii_digit())
+        && b[13] == b':'
+        && b[14..16].iter().all(|c| c.is_ascii_digit())
+}
+
+fn yaml_to_json(v: &Yaml) -> serde_json::Value {
+    match v {
+        Yaml::Real(s) => s
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(serde_json::Value::Number)
+            .unwrap_or_else(|| serde_json::Value::String(s.clone())),
+        Yaml::Integer(i) => serde_json::Value::Number((*i).into()),
+        Yaml::String(s) => serde_json::Value::String(s.clone()),
+        Yaml::Boolean(b) => serde_json::Value::Bool(*b),
+        Yaml::Array(arr) => serde_json::Value::Array(arr.iter().map(yaml_to_json).collect()),
+        Yaml::Hash(map) => {
+            let mut obj = serde_json::Map::new();
+            for (k, val) in map {
+                let key = match k {
+                    Yaml::String(s) => s.clone(),
+                    Yaml::Integer(i) => i.to_string(),
+                    Yaml::Real(s) => s.clone(),
+                    Yaml::Boolean(b) => b.to_string(),
+                    _ => continue,
+                };
+                obj.insert(key, yaml_to_json(val));
+            }
+            serde_json::Value::Object(obj)
+        }
+        Yaml::Null | Yaml::BadValue | Yaml::Alias(_) => serde_json::Value::Null,
+    }
+}
+
+fn yaml_prop(key: &str, val: &Yaml) -> PropRow {
+    let (value, value_type) = match val {
+        Yaml::Boolean(b) => (b.to_string(), "bool"),
+        Yaml::Integer(i) => (i.to_string(), "number"),
+        Yaml::Real(s) => (s.clone(), "number"),
+        Yaml::String(s) => {
+            let vt = if is_iso_date(s.trim()) { "date" } else { "string" };
+            (s.clone(), vt)
+        }
+        Yaml::Array(_) => {
+            let json = serde_json::to_string(&yaml_to_json(val)).unwrap_or_else(|_| "[]".into());
+            (json, "list")
+        }
+        Yaml::Hash(_) => {
+            let json = serde_json::to_string(&yaml_to_json(val)).unwrap_or_else(|_| "{}".into());
+            (json, "object")
+        }
+        Yaml::Null | Yaml::BadValue | Yaml::Alias(_) => (String::new(), "null"),
+    };
+    PropRow {
+        key: key.to_string(),
+        value,
+        value_type: value_type.to_string(),
+    }
+}
+
+fn collect_frontmatter_tags(val: &Yaml, out: &mut Vec<String>) {
+    match val {
+        Yaml::Array(items) => {
+            for item in items {
+                if let Yaml::String(s) = item {
+                    let t = s.trim().trim_start_matches('#').to_lowercase();
+                    if !t.is_empty() {
+                        out.push(t);
+                    }
+                }
+            }
+        }
+        Yaml::String(s) => {
+            for part in s.split(|c: char| c == ',' || c.is_whitespace()) {
+                let t = part.trim().trim_start_matches('#').to_lowercase();
+                if !t.is_empty() {
+                    out.push(t);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Split leading YAML frontmatter (`--- ... ---`) from a Markdown document.
+/// Returns `(props, frontmatter_tags, body_after_frontmatter)`.
+pub fn parse_frontmatter(text: &str) -> (Vec<PropRow>, Vec<String>, &str) {
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let after_open = if let Some(rest) = trimmed.strip_prefix("---\r\n") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("---\n") {
+        rest
+    } else {
+        return (Vec::new(), Vec::new(), text);
+    };
+
+    let mut pos = 0usize;
+    let mut close_range: Option<(usize, usize)> = None;
+    for chunk in after_open.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        if line == "---" || line == "..." {
+            close_range = Some((pos, pos + chunk.len()));
+            break;
+        }
+        pos += chunk.len();
+    }
+    if close_range.is_none() {
+        let tail = &after_open[pos..];
+        let line = tail.trim_end_matches(['\r', '\n']);
+        if line == "---" || line == "..." {
+            close_range = Some((pos, after_open.len()));
+        }
+    }
+    let Some((yaml_end, body_start)) = close_range else {
+        return (Vec::new(), Vec::new(), text);
+    };
+
+    let yaml_src = &after_open[..yaml_end];
+    let body = &after_open[body_start..];
+    let docs = match YamlLoader::load_from_str(yaml_src) {
+        Ok(d) => d,
+        Err(_) => return (Vec::new(), Vec::new(), body),
+    };
+    let Some(Yaml::Hash(map)) = docs.first() else {
+        return (Vec::new(), Vec::new(), body);
+    };
+
+    let mut props = Vec::new();
+    let mut tags = Vec::new();
+    for (k, v) in map {
+        let Some(key) = k.as_str() else { continue };
+        if key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag") {
+            collect_frontmatter_tags(v, &mut tags);
+        }
+        props.push(yaml_prop(key, v));
+    }
+    (props, tags, body)
+}
+
+// ---------------------------------------------------------------- Markdown links & inline tags
+
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
+        i += 1;
+    }
+    let ch = *bytes.get(i)? as char;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let mut count = 0;
+    while i + count < bytes.len() && bytes[i + count] as char == ch {
+        count += 1;
+    }
+    if count >= 3 {
+        Some((ch, count))
+    } else {
+        None
+    }
+}
+
+fn is_md_heading_start(line: &str) -> bool {
+    let s = line.trim_start_matches(' ');
+    let hashes = s.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        matches!(s.as_bytes().get(hashes), Some(b' ' | b'\t') | None)
+    } else {
+        false
+    }
+}
+
+fn is_valid_inline_tag(tag: &str) -> bool {
+    if tag.is_empty() {
+        return false;
+    }
+    // Must contain at least one letter (skips pure numeric tags like #123 or #2024).
+    if !tag.chars().any(|c| c.is_alphabetic()) {
+        return false;
+    }
+    // Skip CSS-style hex colors: 3, 6, or 8 ASCII hex digits.
+    if matches!(tag.len(), 3 | 6 | 8) && tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    true
+}
+
+fn parse_wikilink_inner(src_path: &str, inner: &str, kind: &str) -> Option<LinkRow> {
+    if inner.contains('\n') || inner.contains('\r') {
+        return None;
+    }
+    let before_alias = inner.split('|').next().unwrap_or("").trim();
+    let (raw_target, fragment) = match before_alias.split_once('#') {
+        Some((t, f)) => {
+            let f = f.trim();
+            (t.trim(), if f.is_empty() { None } else { Some(f.to_string()) })
+        }
+        None => (before_alias, None),
+    };
+    if raw_target.is_empty() && fragment.is_none() {
+        return None;
+    }
+    Some(LinkRow {
+        src_path: src_path.to_string(),
+        dst_path: None,
+        raw_target: raw_target.to_string(),
+        fragment,
+        kind: kind.to_string(),
+    })
+}
+
+/// Extract `[[wikilinks]]`, `![[embeds]]`, and inline `#tags` from Markdown body text.
+/// Skips fenced code blocks, inline code spans, ATX headings, URLs, HTML entities, and hex colors.
+pub fn extract_markdown_links_and_tags(src_path: &str, body: &str) -> (Vec<LinkRow>, Vec<String>) {
+    let mut links = Vec::new();
+    let mut tags_set = BTreeSet::new();
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some((fc, flen)) = in_fence {
+            if let Some((c, len)) = fence_marker(line) {
+                if c == fc && len >= flen && line.trim().bytes().all(|b| b as char == fc) {
+                    in_fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some((fc, flen)) = fence_marker(line) {
+            let after_fence = line.trim_start_matches(' ').get(flen..).unwrap_or("");
+            if fc == '~' || !after_fence.contains('`') {
+                in_fence = Some((fc, flen));
+                continue;
+            }
+        }
+
+        let is_heading = is_md_heading_start(line);
+        let chars: Vec<(usize, char)> = line.char_indices().collect();
+        let mut i = 0usize;
+
+        while i < chars.len() {
+            let (byte_pos, ch) = chars[i];
+
+            // Skip inline code spans (matching backtick run length).
+            if ch == '`' {
+                let mut tick_len = 0;
+                while i + tick_len < chars.len() && chars[i + tick_len].1 == '`' {
+                    tick_len += 1;
+                }
+                let mut j = i + tick_len;
+                let mut found_close = None;
+                while j < chars.len() {
+                    if chars[j].1 == '`' {
+                        let mut close_len = 0;
+                        while j + close_len < chars.len() && chars[j + close_len].1 == '`' {
+                            close_len += 1;
+                        }
+                        if close_len == tick_len {
+                            found_close = Some(j + close_len);
+                            break;
+                        }
+                        j += close_len;
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = found_close.unwrap_or(i + tick_len);
+                continue;
+            }
+
+            // Skip inline HTML comments `<!-- ... -->`.
+            if ch == '<' && line[byte_pos..].starts_with("<!--") {
+                if let Some(end_off) = line[byte_pos + 4..].find("-->") {
+                    let target_byte = byte_pos + 4 + end_off + 3;
+                    while i < chars.len() && chars[i].0 < target_byte {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+
+            // Embed: ![[...]]
+            if ch == '!'
+                && i + 2 < chars.len()
+                && chars[i + 1].1 == '['
+                && chars[i + 2].1 == '['
+            {
+                let inner_start = chars[i + 2].0 + 1;
+                if let Some(close_off) = line[inner_start..].find("]]") {
+                    let inner = &line[inner_start..inner_start + close_off];
+                    if let Some(link) = parse_wikilink_inner(src_path, inner, "embed") {
+                        links.push(link);
+                    }
+                    let target_byte = inner_start + close_off + 2;
+                    while i < chars.len() && chars[i].0 < target_byte {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+
+            // Wikilink: [[...]]
+            if ch == '[' && i + 1 < chars.len() && chars[i + 1].1 == '[' {
+                let inner_start = chars[i + 1].0 + 1;
+                if let Some(close_off) = line[inner_start..].find("]]") {
+                    let inner = &line[inner_start..inner_start + close_off];
+                    if let Some(link) = parse_wikilink_inner(src_path, inner, "wikilink") {
+                        links.push(link);
+                    }
+                    let target_byte = inner_start + close_off + 2;
+                    while i < chars.len() && chars[i].0 < target_byte {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+
+            // Inline #tag (skip ATX heading lines and Markdown anchor link targets `](#frag)`).
+            if ch == '#' && !is_heading {
+                let is_md_anchor = i >= 2 && chars[i - 1].1 == '(' && chars[i - 2].1 == ']';
+                let prev_ok = i == 0
+                    || matches!(chars[i - 1].1, c if c.is_whitespace() || matches!(c, '(' | '[' | ',' | ';' | ':'));
+                if prev_ok && !is_md_anchor {
+                    let mut j = i + 1;
+                    while j < chars.len() {
+                        let c = chars[j].1;
+                        if c.is_alphanumeric() || matches!(c, '_' | '-' | '/') {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if j > i + 1 {
+                        let end_byte = if j < chars.len() { chars[j].0 } else { line.len() };
+                        let raw_tag = line[byte_pos + 1..end_byte].trim_end_matches('/');
+                        if is_valid_inline_tag(raw_tag) {
+                            tags_set.insert(raw_tag.to_lowercase());
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+
+            i += 1;
+        }
+    }
+
+    (links, tags_set.into_iter().collect())
+}
+
+// ---------------------------------------------------------------- LaTeX links & cites
+
+/// Strip unescaped `% ...` comments and verbatim environments from a LaTeX document.
+fn strip_tex_comments_and_verbatim(tex: &str) -> String {
+    let mut out = String::with_capacity(tex.len());
+    let mut verbatim_env: Option<&'static str> = None;
+    for line in tex.lines() {
+        let mut active = line;
+        if let Some(env) = verbatim_env {
+            let end_marker = format!("\\end{{{env}}}");
+            if let Some(idx) = line.find(&end_marker) {
+                verbatim_env = None;
+                active = &line[idx + end_marker.len()..];
+            } else {
+                out.push('\n');
+                continue;
+            }
+        }
+        // Cut at first unescaped `%`.
+        let bytes = active.as_bytes();
+        let mut cut = bytes.len();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let mut bs = 0;
+                let mut k = i;
+                while k > 0 && bytes[k - 1] == b'\\' {
+                    bs += 1;
+                    k -= 1;
+                }
+                if bs % 2 == 0 {
+                    cut = i;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let clean_line = &active[..cut];
+        let mut entered_verbatim = false;
+        for env in ["verbatim", "lstlisting", "minted"] {
+            let begin_marker = format!("\\begin{{{env}}}");
+            if let Some(idx) = clean_line.find(&begin_marker) {
+                out.push_str(&clean_line[..idx]);
+                let after = &clean_line[idx + begin_marker.len()..];
+                let end_marker = format!("\\end{{{env}}}");
+                if let Some(end_idx) = after.find(&end_marker) {
+                    out.push_str(&after[end_idx + end_marker.len()..]);
+                } else {
+                    verbatim_env = Some(env);
+                }
+                out.push('\n');
+                entered_verbatim = true;
+                break;
+            }
+        }
+        if !entered_verbatim {
+            out.push_str(clean_line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn skip_tex_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_tex_bracket_arg(bytes: &[u8], mut i: usize) -> usize {
+    i = skip_tex_ws(bytes, i);
+    if i >= bytes.len() || bytes[i] != b'[' {
+        return i;
+    }
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn read_tex_brace_arg(s: &str, mut i: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    i = skip_tex_ws(bytes, i);
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return None;
+    }
+    let start = i + 1;
+    let mut depth = 1usize;
+    i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((s[start..i].to_string(), i + 1));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Extract LaTeX `\input`, `\include`, `\includegraphics` (`tex_input`) and `\cite*` (`tex_cite`) links.
+pub fn extract_latex_links(src_path: &str, tex: &str) -> Vec<LinkRow> {
+    let clean = strip_tex_comments_and_verbatim(tex);
+    let bytes = clean.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let cmd_start = i + 1;
+        let mut cmd_end = cmd_start;
+        while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic() {
+            cmd_end += 1;
+        }
+        if cmd_end == cmd_start {
+            i += 2;
+            continue;
+        }
+        let cmd = &clean[cmd_start..cmd_end];
+        let mut after_cmd = cmd_end;
+        // Skip `\verb<delim>...<delim>`.
+        if cmd == "verb" {
+            if after_cmd < bytes.len() && bytes[after_cmd] == b'*' {
+                after_cmd += 1;
+            }
+            if after_cmd < bytes.len() {
+                let delim = bytes[after_cmd];
+                after_cmd += 1;
+                while after_cmd < bytes.len() && bytes[after_cmd] != delim {
+                    after_cmd += 1;
+                }
+                i = (after_cmd + 1).min(bytes.len());
+                continue;
+            }
+        }
+        if after_cmd < bytes.len() && bytes[after_cmd] == b'*' {
+            after_cmd += 1;
+        }
+
+        let kind = match cmd {
+            "input" | "include" | "includegraphics" => Some("tex_input"),
+            "cite" | "citet" | "citep" | "citeauthor" | "citeyear" | "autocite" | "textcite"
+            | "parencite" | "nocite" => Some("tex_cite"),
+            _ => None,
+        };
+
+        if let Some(kind) = kind {
+            let mut pos = skip_tex_bracket_arg(bytes, after_cmd);
+            pos = skip_tex_bracket_arg(bytes, pos);
+            if let Some((arg, next_pos)) = read_tex_brace_arg(&clean, pos) {
+                if kind == "tex_cite" {
+                    for key in arg.split(',') {
+                        let k = key.trim();
+                        if !k.is_empty() {
+                            out.push(LinkRow {
+                                src_path: src_path.to_string(),
+                                dst_path: None,
+                                raw_target: k.to_string(),
+                                fragment: None,
+                                kind: "tex_cite".to_string(),
+                            });
+                        }
+                    }
+                } else {
+                    let target = arg.trim();
+                    if !target.is_empty() {
+                        out.push(LinkRow {
+                            src_path: src_path.to_string(),
+                            dst_path: None,
+                            raw_target: target.to_string(),
+                            fragment: None,
+                            kind: "tex_input".to_string(),
+                        });
+                    }
+                }
+                i = next_pos;
+                continue;
+            }
+        }
+        i = cmd_end;
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------- Link target resolution
+
+fn normalize_rel(base_dir: &str, rel: &str) -> String {
+    let mut parts: Vec<&str> = if base_dir.is_empty() || rel.starts_with('/') {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    let normalized = rel.replace('\\', "/");
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn dir_of(path: &str) -> &str {
+    path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+fn file_name_lower(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_lowercase()
+}
+
+fn stem_lower(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name).to_lowercase()
+}
+
+/// Resolve a single `raw_target` for `kind` from `src_path` against `indexed_paths`.
+pub fn resolve_link_target(
+    src_path: &str,
+    raw_target: &str,
+    kind: &str,
+    exact_lower: &HashMap<String, String>,
+    by_name: &HashMap<String, Vec<String>>,
+    by_stem: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    if kind == "tex_cite" {
+        return None;
+    }
+    if raw_target.is_empty() {
+        return (kind == "wikilink" || kind == "embed").then(|| src_path.to_string());
+    }
+
+    let base_dir = dir_of(src_path);
+    let rel_norm = normalize_rel(base_dir, raw_target);
+    let root_norm = normalize_rel("", raw_target);
+
+    let exts: &[&str] = if kind == "tex_input" {
+        &["", ".tex", ".pdf", ".png", ".jpg", ".jpeg", ".svg", ".eps"]
+    } else {
+        &["", ".md", ".markdown", ".tex"]
+    };
+
+    // 1. Relative to source directory.
+    if !rel_norm.is_empty() {
+        for ext in exts {
+            let cand = format!("{rel_norm}{ext}").to_lowercase();
+            if let Some(hit) = exact_lower.get(&cand) {
+                return Some(hit.clone());
+            }
+        }
+    }
+    // 2. Root-relative match.
+    if !root_norm.is_empty() && root_norm != rel_norm {
+        for ext in exts {
+            let cand = format!("{root_norm}{ext}").to_lowercase();
+            if let Some(hit) = exact_lower.get(&cand) {
+                return Some(hit.clone());
+            }
+        }
+    }
+    // 3. Basename / stem fallback for wikilinks and embeds.
+    if kind == "wikilink" || kind == "embed" {
+        let lower_name = file_name_lower(&root_norm);
+        let pick_best = |cands: &[String]| -> Option<String> {
+            cands
+                .iter()
+                .min_by_key(|p| {
+                    let same_dir = dir_of(p) == base_dir;
+                    (!same_dir, p.len(), p.as_str())
+                })
+                .cloned()
+        };
+        if let Some(cands) = by_name.get(&lower_name) {
+            return pick_best(cands);
+        }
+        if !lower_name.contains('.') {
+            if let Some(cands) = by_stem.get(&lower_name) {
+                return pick_best(cands);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve `dst_path` for all resolvable links in the DB against the current `files` table.
+pub fn resolve_all_links(conn: &mut rusqlite::Connection) {
+    let Ok(paths) = db::all_indexed_paths(conn) else {
+        return;
+    };
+    let mut exact_lower: HashMap<String, String> = HashMap::with_capacity(paths.len());
+    let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
+    for p in paths {
+        let lower = p.to_lowercase();
+        by_name.entry(file_name_lower(&p)).or_default().push(p.clone());
+        by_stem.entry(stem_lower(&p)).or_default().push(p.clone());
+        exact_lower.insert(lower, p);
+    }
+
+    let Ok(rows) = db::all_resolvable_links(conn) else {
+        return;
+    };
+    let mut updates = Vec::new();
+    for (rowid, src, raw_target, kind, cur_dst) in rows {
+        let resolved = resolve_link_target(&src, &raw_target, &kind, &exact_lower, &by_name, &by_stem);
+        if resolved != cur_dst {
+            updates.push((rowid, resolved));
+        }
+    }
+    let _ = db::update_link_destinations(conn, &updates);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +1184,204 @@ mod tests {
         assert!(!extracted.contains("Ignored theme"), "unexpected theme text: {extracted}");
         assert!(extracted.find("Slide two").unwrap() < extracted.find("Slide ten").unwrap());
         assert!(extracted.find("Speaker note two").unwrap() < extracted.find("Speaker note ten").unwrap());
+    }
+
+    #[test]
+    fn yaml_frontmatter_parses_types_and_tags() {
+        let md = "\u{feff}---\ntitle: Quantum Notes\ncount: 42\nratio: 3.5\npublished: true\ncreated: 2026-12-19\nscheduled: 2026-12-19 09:30\nnote: 2025-03-14 meeting notes\ntags:\n  - Physics\n  - \"#research\"\naliases: [QN, Quantum]\nempty: null\n---\n# Heading\nBody text with #inline-tag";
+        let (props, fm_tags, body) = parse_frontmatter(md);
+        assert!(body.starts_with("# Heading"));
+        assert_eq!(fm_tags, vec!["physics", "research"]);
+
+        let by_key: HashMap<&str, (&str, &str)> = props
+            .iter()
+            .map(|p| (p.key.as_str(), (p.value.as_str(), p.value_type.as_str())))
+            .collect();
+        assert_eq!(by_key.get("title"), Some(&("Quantum Notes", "string")));
+        assert_eq!(by_key.get("count"), Some(&("42", "number")));
+        assert_eq!(by_key.get("ratio"), Some(&("3.5", "number")));
+        assert_eq!(by_key.get("published"), Some(&("true", "bool")));
+        assert_eq!(by_key.get("created"), Some(&("2026-12-19", "date")));
+        assert_eq!(by_key.get("scheduled"), Some(&("2026-12-19 09:30", "date")));
+        assert_eq!(by_key.get("note"), Some(&("2025-03-14 meeting notes", "string")));
+        assert_eq!(by_key.get("tags").map(|x| x.1), Some("list"));
+        assert_eq!(by_key.get("aliases").map(|x| x.1), Some("list"));
+        assert_eq!(by_key.get("empty"), Some(&("", "null")));
+    }
+
+    #[test]
+    fn markdown_extracts_wikilinks_embeds_and_skips_bad_tags() {
+        let md = r#"# Main Heading #not-in-heading
+## Subheading [[HeadingLink]]
+See [[Other Note]], [[folder/Spec#Section 2|Custom Label]], and ![[diagram.png#page=2]].
+Self link: [[#Local Anchor]].
+Real tags: #ml/nlp, #study_2026 (#todo).
+Skip hex colors: #fff #1a2b3c #deadbeef and pure numbers #123 #2026.
+Skip URLs: https://example.com/page#frag and [Go to intro](#introduction) and entities &#123; and word#notatag.
+Skip inline code: `[[Fake]] #fake-tag` and ``![[AlsoFake]] #nope``.
+```markdown
+[[CodeFenceLink]]
+#code-fence-tag
+```
+~~~
+#tilde-fence-tag
+~~~
+After fence: #after
+"#;
+        let (links, tags) = extract_markdown_links_and_tags("notes/main.md", md);
+        let summary: Vec<(&str, &str, Option<&str>)> = links
+            .iter()
+            .map(|l| (l.kind.as_str(), l.raw_target.as_str(), l.fragment.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("wikilink", "HeadingLink", None),
+                ("wikilink", "Other Note", None),
+                ("wikilink", "folder/Spec", Some("Section 2")),
+                ("embed", "diagram.png", Some("page=2")),
+                ("wikilink", "", Some("Local Anchor")),
+            ]
+        );
+        assert_eq!(tags, vec!["after", "ml/nlp", "study_2026", "todo"]);
+    }
+
+    #[test]
+    fn latex_extracts_inputs_and_cites_skipping_comments_and_verbatim() {
+        let tex = r#"
+% \input{commented_out} \cite{ignored}
+\input{chapters/intro}
+\include{chapters/methods} % trailing comment \cite{also_ignored}
+\includegraphics[width=0.8\linewidth]{figs/plot}
+Cost is 50\% and \cite{smith2020, doe2021}.
+\parencite[see][p.~4]{knuth1984}
+\verb|\input{verb_ignored} \cite{verb_cite}|
+\begin{verbatim}
+\input{block_ignored}
+\cite{block_cite}
+\end{verbatim}
+\citet{einstein1905}
+"#;
+        let links = extract_latex_links("paper/main.tex", tex);
+        let summary: Vec<(&str, &str)> = links
+            .iter()
+            .map(|l| (l.kind.as_str(), l.raw_target.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("tex_input", "chapters/intro"),
+                ("tex_input", "chapters/methods"),
+                ("tex_input", "figs/plot"),
+                ("tex_cite", "smith2020"),
+                ("tex_cite", "doe2021"),
+                ("tex_cite", "knuth1984"),
+                ("tex_cite", "einstein1905"),
+            ]
+        );
+    }
+
+    #[test]
+    fn link_resolution_and_file_meta_work_end_to_end() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("notedeck-idx-test-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::create_dir_all(root.join("paper/chapters")).unwrap();
+        fs::create_dir_all(root.join("paper/figs")).unwrap();
+
+        fs::write(
+            root.join("notes/index.md"),
+            "---\nstatus: draft\n---\nLinks: [[target]], [[#Top]], #inline-tag\n",
+        )
+        .unwrap();
+        fs::write(root.join("notes/target.md"), "# Target\n").unwrap();
+        fs::write(
+            root.join("paper/main.tex"),
+            "\\input{chapters/intro}\n\\includegraphics{figs/fig1}\n\\cite{ref1}\n",
+        )
+        .unwrap();
+        fs::write(root.join("paper/chapters/intro.tex"), "Intro\n").unwrap();
+        fs::write(root.join("paper/figs/fig1.png"), b"\x89PNG").unwrap();
+        fs::write(root.join("data.csv"), "a,b\n1,2\n").unwrap();
+
+        // Build a minimal 2-page PDF via lopdf.
+        {
+            use lopdf::{dictionary, Document, Object};
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            });
+            let p2 = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            });
+            let pages = dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![p1.into(), p2.into()],
+                "Count" => 2,
+            };
+            doc.objects.insert(pages_id, Object::Dictionary(pages));
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            doc.save(root.join("two_pages.pdf")).unwrap();
+        }
+
+        // Build a minimal 3-slide PPTX zip.
+        let pptx_bytes = make_zip(&[
+            ("ppt/slides/slide1.xml", "<p:sld/>"),
+            ("ppt/slides/slide2.xml", "<p:sld/>"),
+            ("ppt/slides/slide3.xml", "<p:sld/>"),
+            ("ppt/slides/slideLayout1.xml", "<p:sldLayout/>"),
+        ]);
+        fs::write(root.join("deck.pptx"), &pptx_bytes).unwrap();
+
+        let conn = db::open(&root).unwrap();
+        // Pre-seed a manual tag on notes/index.md to prove reindexing doesn't clobber it.
+        db::set_tags(&conn, "notes/index.md", &["manual-keep".into()]).unwrap();
+        let db_arc = std::sync::Arc::new(std::sync::Mutex::new(conn));
+
+        index_root(&root, &db_arc);
+
+        let conn = db_arc.lock().unwrap();
+        // Manual tag preserved alongside inline tag.
+        assert_eq!(
+            db::get_tags(&conn, "notes/index.md").unwrap(),
+            vec!["inline-tag", "manual-keep"]
+        );
+        // Frontmatter prop stored.
+        let props = db::get_note_props(&conn, "notes/index.md").unwrap();
+        assert_eq!(props[0].key, "status");
+        assert_eq!(props[0].value, "draft");
+        // Wikilink resolved.
+        let out_md = db::get_outgoing_links(&conn, "notes/index.md").unwrap();
+        assert_eq!(out_md.len(), 2);
+        assert_eq!(out_md[0].dst_path.as_deref(), Some("notes/target.md"));
+        assert_eq!(out_md[1].dst_path.as_deref(), Some("notes/index.md"));
+        assert_eq!(db::get_backlinks(&conn, "notes/target.md").unwrap().len(), 1);
+        // LaTeX links resolved.
+        let out_tex = db::get_outgoing_links(&conn, "paper/main.tex").unwrap();
+        assert_eq!(out_tex[0].dst_path.as_deref(), Some("paper/chapters/intro.tex"));
+        assert_eq!(out_tex[1].dst_path.as_deref(), Some("paper/figs/fig1.png"));
+        assert_eq!(out_tex[2].kind, "tex_cite");
+        assert_eq!(out_tex[2].dst_path, None);
+        // File meta populated.
+        assert_eq!(db::get_file_meta(&conn, "two_pages.pdf").unwrap().unwrap().page_count, Some(2));
+        assert_eq!(db::get_file_meta(&conn, "deck.pptx").unwrap().unwrap().slide_count, Some(3));
+        assert_eq!(
+            db::get_file_meta(&conn, "data.csv").unwrap().unwrap().sheet_names.as_deref(),
+            Some("[\"data\"]")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -7,6 +7,7 @@ use leptos::prelude::*;
 use notedeck_types::Node;
 use serde_json::json;
 
+use crate::folder_views::{FolderDbView, FolderMode, FolderModeBar};
 use crate::sidebar::{count_files, drag_pointerdown, row_target};
 use crate::state::{key, use_store, Current, SortCol, Store};
 use notedeck_types::Entry;
@@ -74,7 +75,12 @@ fn sort_entries(mut v: Vec<FlEntry>, col: SortCol, asc: bool) -> Vec<FlEntry> {
 }
 
 #[component]
-pub fn FileList(entries: Signal<Vec<FlEntry>>, title: String, #[prop(optional)] subtitle: String) -> impl IntoView {
+pub fn FileList(
+    entries: Signal<Vec<FlEntry>>,
+    title: String,
+    #[prop(optional)] subtitle: String,
+    #[prop(optional)] mode: Option<RwSignal<FolderMode>>,
+) -> impl IntoView {
     let store = use_store();
     let rows = move || {
         let q = store.folder_filter.get().trim().to_lowercase();
@@ -151,8 +157,9 @@ pub fn FileList(entries: Signal<Vec<FlEntry>>, title: String, #[prop(optional)] 
     view! {
         <div class="folder-view">
             <div class="folder-header">
-                <div>
+                <div class="fdb-title-row">
                     <h1>{title}</h1>
+                    {mode.map(|m| view! { <FolderModeBar mode=m/> })}
                     {(!subtitle.is_empty()).then(|| view! { <p class="folder-sub">{subtitle.clone()}</p> })}
                 </div>
                 <div class="folder-filter">
@@ -202,9 +209,16 @@ pub fn FolderView() -> impl IntoView {
             store.set_folder_status(root, &path);
         }
     });
+    let mode = RwSignal::new(FolderMode::from_storage());
     move || match node.get() {
         None => view! { <div class="empty-state"></div> }.into_any(),
         Some((root, n)) => {
+            if mode.get() != FolderMode::Files {
+                return view! {
+                    <FolderDbView root=root folder_path=n.path.clone() folder_name=n.name.clone() mode=mode/>
+                }
+                .into_any();
+            }
             let kids = n.children.clone().unwrap_or_default();
             let (path, p2) = (n.path.clone(), n.path.clone());
             if kids.is_empty() {
@@ -224,7 +238,7 @@ pub fn FolderView() -> impl IntoView {
             } else {
                 let _ = p2;
                 let entries: Vec<FlEntry> = kids.iter().map(|k| FlEntry::from_node(root, k, false)).collect();
-                view! { <FileList entries=Signal::derive(move || entries.clone()) title=n.name.clone()/> }.into_any()
+                view! { <FileList entries=Signal::derive(move || entries.clone()) title=n.name.clone() mode=mode/> }.into_any()
             }
         }
     }

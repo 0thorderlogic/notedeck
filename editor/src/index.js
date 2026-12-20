@@ -1,0 +1,567 @@
+/**
+ * NoteDeckEditor — CodeMirror 6 live-preview editor bundle.
+ * Exposes `window.NoteDeckEditor`.
+ */
+
+import {
+  Annotation,
+  Compartment,
+  EditorSelection,
+  EditorState,
+  StateEffect,
+  StateField,
+} from '@codemirror/state';
+import {
+  Decoration,
+  EditorView,
+  drawSelection,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers as cmLineNumbers,
+} from '@codemirror/view';
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+} from '@codemirror/commands';
+import {
+  HighlightStyle,
+  StreamLanguage,
+  bracketMatching,
+  syntaxHighlighting,
+} from '@codemirror/language';
+import { markdown } from '@codemirror/lang-markdown';
+import { GFM } from '@lezer/markdown';
+import {
+  autocompletion,
+  closeBrackets,
+  completionKeymap,
+} from '@codemirror/autocomplete';
+import {
+  highlightSelectionMatches,
+  openSearchPanel,
+  searchKeymap,
+} from '@codemirror/search';
+import { setDiagnostics as cmSetDiagnostics } from '@codemirror/lint';
+import { tags as t } from '@lezer/highlight';
+
+import { stex } from '@codemirror/legacy-modes/mode/stex';
+import { javascript } from '@codemirror/legacy-modes/mode/javascript';
+import { python } from '@codemirror/legacy-modes/mode/python';
+import { rust } from '@codemirror/legacy-modes/mode/rust';
+import { c, cpp, java } from '@codemirror/legacy-modes/mode/clike';
+import { go } from '@codemirror/legacy-modes/mode/go';
+import { shell } from '@codemirror/legacy-modes/mode/shell';
+import { yaml } from '@codemirror/legacy-modes/mode/yaml';
+import { toml } from '@codemirror/legacy-modes/mode/toml';
+import { sql } from '@codemirror/legacy-modes/mode/sql';
+import { css } from '@codemirror/legacy-modes/mode/css';
+import { xml } from '@codemirror/legacy-modes/mode/xml';
+
+import {
+  createLivePreviewExtension,
+  setLivePreviewModeEffect,
+} from './live-preview.js';
+import { slashCommandSource } from './slash-menu.js';
+import {
+  createWikilinkClickExtension,
+  createWikilinkSource,
+} from './wikilinks.js';
+
+export const version = '1.0.0';
+
+const externalChangeAnnotation = Annotation.define();
+const setRevealLineEffect = StateEffect.define();
+
+const darkHighlight = HighlightStyle.define([
+  { tag: t.heading, fontWeight: '700', color: '#e6edf7' },
+  { tag: [t.keyword, t.controlKeyword, t.modifier], color: '#c792ea' },
+  { tag: [t.name, t.deleted, t.character, t.macroName], color: '#ffcb6b' },
+  { tag: [t.function(t.variableName), t.labelName], color: '#82aaff' },
+  { tag: [t.color, t.constant(t.name), t.standard(t.name)], color: '#f78c6c' },
+  { tag: [t.definition(t.name), t.separator], color: '#e6e8ef' },
+  { tag: [t.typeName, t.className, t.number, t.changed, t.annotation, t.namespace], color: '#f78c6c' },
+  { tag: [t.operator, t.operatorKeyword, t.url, t.escape, t.regexp], color: '#89ddff' },
+  { tag: [t.meta, t.comment], color: '#7f8c9f', fontStyle: 'italic' },
+  { tag: [t.string, t.inserted], color: '#c3e88d' },
+  { tag: t.link, color: '#5b9cf6', textDecoration: 'underline' },
+  { tag: t.strong, fontWeight: '700' },
+  { tag: t.emphasis, fontStyle: 'italic' },
+  { tag: t.strikethrough, textDecoration: 'line-through' },
+  { tag: t.invalid, color: '#ff5370' },
+]);
+
+const lightHighlight = HighlightStyle.define([
+  { tag: t.heading, fontWeight: '700', color: '#111827' },
+  { tag: [t.keyword, t.controlKeyword, t.modifier], color: '#7c3aed' },
+  { tag: [t.name, t.deleted, t.character, t.macroName], color: '#b45309' },
+  { tag: [t.function(t.variableName), t.labelName], color: '#2563eb' },
+  { tag: [t.color, t.constant(t.name), t.standard(t.name)], color: '#c2410c' },
+  { tag: [t.definition(t.name), t.separator], color: '#1e232c' },
+  { tag: [t.typeName, t.className, t.number, t.changed, t.annotation, t.namespace], color: '#c2410c' },
+  { tag: [t.operator, t.operatorKeyword, t.url, t.escape, t.regexp], color: '#0369a1' },
+  { tag: [t.meta, t.comment], color: '#6b7280', fontStyle: 'italic' },
+  { tag: [t.string, t.inserted], color: '#15803d' },
+  { tag: t.link, color: '#2563eb', textDecoration: 'underline' },
+  { tag: t.strong, fontWeight: '700' },
+  { tag: t.emphasis, fontStyle: 'italic' },
+  { tag: t.strikethrough, textDecoration: 'line-through' },
+  { tag: t.invalid, color: '#dc2626' },
+]);
+
+const revealLineField = StateField.define({
+  create: () => Decoration.none,
+  update(value, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setRevealLineEffect)) {
+        if (e.value == null) return Decoration.none;
+        const lineNum = Math.max(1, Math.min(tr.state.doc.lines, e.value));
+        const line = tr.state.doc.line(lineNum);
+        return Decoration.set([
+          Decoration.line({ class: 'nd-reveal-line' }).range(line.from),
+        ]);
+      }
+    }
+    return value.map(tr.changes);
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+function resolveLanguageExtension(mode, lang) {
+  if (mode === 'live' || mode === 'raw') {
+    return markdown({ extensions: [GFM] });
+  }
+  if (mode === 'latex') {
+    return StreamLanguage.define(stex);
+  }
+
+  const key = String(lang || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^.*\./, '');
+
+  switch (key) {
+    case 'tex':
+    case 'latex':
+    case 'sty':
+    case 'cls':
+    case 'bib':
+      return StreamLanguage.define(stex);
+    case 'js':
+    case 'mjs':
+    case 'cjs':
+    case 'jsx':
+    case 'ts':
+    case 'tsx':
+    case 'json':
+    case 'jsonc':
+      return StreamLanguage.define(javascript);
+    case 'py':
+    case 'python':
+      return StreamLanguage.define(python);
+    case 'rs':
+    case 'rust':
+      return StreamLanguage.define(rust);
+    case 'c':
+    case 'h':
+      return StreamLanguage.define(c);
+    case 'cpp':
+    case 'cc':
+    case 'cxx':
+    case 'hpp':
+      return StreamLanguage.define(cpp);
+    case 'java':
+      return StreamLanguage.define(java);
+    case 'go':
+      return StreamLanguage.define(go);
+    case 'sh':
+    case 'bash':
+    case 'zsh':
+    case 'shell':
+      return StreamLanguage.define(shell);
+    case 'yml':
+    case 'yaml':
+      return StreamLanguage.define(yaml);
+    case 'toml':
+      return StreamLanguage.define(toml);
+    case 'sql':
+      return StreamLanguage.define(sql);
+    case 'css':
+    case 'scss':
+      return StreamLanguage.define(css);
+    case 'html':
+    case 'htm':
+    case 'xml':
+    case 'svg':
+      return StreamLanguage.define(xml);
+    case 'md':
+    case 'markdown':
+      return markdown({ extensions: [GFM] });
+    default:
+      return [];
+  }
+}
+
+function computeStats(state) {
+  const text = state.doc.toString();
+  const trimmed = text.trim();
+  const words = trimmed ? trimmed.split(/\s+/).length : 0;
+  const cursor = state.selection.main.head;
+  const line = state.doc.lineAt(cursor);
+  return {
+    chars: state.doc.length,
+    words,
+    lines: state.doc.lines,
+    cursorLine: line.number,
+    cursorCol: cursor - line.from + 1,
+  };
+}
+
+/**
+ * Create a NoteDeckEditor instance inside `container`.
+ */
+export function create(container, options = {}) {
+  if (!container) {
+    throw new Error('NoteDeckEditor.create requires a DOM container element');
+  }
+
+  let currentMode = options.mode || 'live';
+  let currentLang = options.lang || '';
+  let currentTheme = options.theme === 'light' ? 'light' : 'dark';
+  let currentWrap = options.wrap !== undefined ? Boolean(options.wrap) : true;
+  let currentLineNumbers =
+    options.lineNumbers !== undefined
+      ? Boolean(options.lineNumbers)
+      : currentMode === 'latex' || currentMode === 'code';
+
+  const callbacks = {
+    onChange: options.onChange || null,
+    onSave: options.onSave || null,
+    onFind: options.onFind || null,
+    onToggleMode: options.onToggleMode || null,
+    onOpenLink: options.onOpenLink || null,
+    onQueryLinks: options.onQueryLinks || null,
+    onLineClick: options.onLineClick || null,
+    onStats: options.onStats || null,
+    onStageHtml: options.onStageHtml || null,
+    onReleaseHtml: options.onReleaseHtml || null,
+  };
+
+  const hostEl = document.createElement('div');
+  hostEl.className = 'nd-editor-host';
+  hostEl.setAttribute('data-theme', currentTheme);
+  hostEl.setAttribute('data-mode', currentMode);
+  container.innerHTML = '';
+  container.appendChild(hostEl);
+
+  const langCompartment = new Compartment();
+  const themeCompartment = new Compartment();
+  const wrapCompartment = new Compartment();
+  const gutterCompartment = new Compartment();
+  const autocompleteCompartment = new Compartment();
+
+  const wikilinkSource = createWikilinkSource(() => callbacks.onQueryLinks);
+
+  function buildAutocompleteExtension(mode) {
+    if (mode === 'live' || mode === 'raw') {
+      return autocompletion({
+        override: [wikilinkSource, slashCommandSource],
+        activateOnTyping: true,
+        closeOnBlur: true,
+      });
+    }
+    return autocompletion({ activateOnTyping: false });
+  }
+
+  function buildGutterExtension(enabled) {
+    return enabled ? [cmLineNumbers(), highlightActiveLineGutter()] : [];
+  }
+
+  function buildThemeExtension(theme) {
+    return [
+      EditorView.theme(
+        {
+          '&': { height: '100%' },
+          '.cm-scroller': { overflow: 'auto' },
+        },
+        { dark: theme === 'dark' }
+      ),
+      syntaxHighlighting(theme === 'light' ? lightHighlight : darkHighlight),
+    ];
+  }
+
+  const customKeymap = keymap.of([
+    {
+      key: 'Mod-s',
+      run: () => {
+        if (typeof callbacks.onSave === 'function') {
+          callbacks.onSave();
+          return true;
+        }
+        return false;
+      },
+    },
+    {
+      key: 'Mod-f',
+      run: (view) => {
+        if (typeof callbacks.onFind === 'function') {
+          callbacks.onFind();
+          return true;
+        }
+        return openSearchPanel(view);
+      },
+    },
+    {
+      key: 'Mod-e',
+      run: () => {
+        if (typeof callbacks.onToggleMode === 'function') {
+          callbacks.onToggleMode();
+          return true;
+        }
+        if (currentMode === 'live' || currentMode === 'raw') {
+          handle.setMode(currentMode === 'live' ? 'raw' : 'live');
+          return true;
+        }
+        return false;
+      },
+    },
+  ]);
+
+  let statsTimer = null;
+  let revealTimer = null;
+
+  const updateListener = EditorView.updateListener.of((update) => {
+    if (update.docChanged) {
+      const isExternal = update.transactions.some((tr) =>
+        tr.annotation(externalChangeAnnotation)
+      );
+      if (!isExternal && typeof callbacks.onChange === 'function') {
+        callbacks.onChange(update.state.doc.toString());
+      }
+    }
+    if ((update.docChanged || update.selectionSet) && typeof callbacks.onStats === 'function') {
+      if (statsTimer) clearTimeout(statsTimer);
+      statsTimer = setTimeout(() => {
+        statsTimer = null;
+        if (typeof callbacks.onStats === 'function') {
+          callbacks.onStats(computeStats(update.view.state));
+        }
+      }, 120);
+    }
+  });
+
+  const domEvents = EditorView.domEventHandlers({
+    // Disable HTML5 drag-and-drop inside the editor content.
+    dragstart(e) {
+      e.preventDefault();
+      return true;
+    },
+    dblclick(e, view) {
+      if (typeof callbacks.onLineClick !== 'function') return false;
+      const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
+      if (pos != null) {
+        const line = view.state.doc.lineAt(pos).number;
+        callbacks.onLineClick(line);
+        return true;
+      }
+      return false;
+    },
+    click(e, view) {
+      if (currentMode !== 'latex' || typeof callbacks.onLineClick !== 'function') {
+        return false;
+      }
+      if (e.altKey || e.ctrlKey || e.metaKey) {
+        const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
+        if (pos != null) {
+          const line = view.state.doc.lineAt(pos).number;
+          callbacks.onLineClick(line);
+          return true;
+        }
+      }
+      return false;
+    },
+  });
+
+  const state = EditorState.create({
+    doc: typeof options.value === 'string' ? options.value : '',
+    extensions: [
+      customKeymap,
+      history(),
+      drawSelection(),
+      highlightActiveLine(),
+      bracketMatching(),
+      closeBrackets(),
+      highlightSelectionMatches(),
+      gutterCompartment.of(buildGutterExtension(currentLineNumbers)),
+      wrapCompartment.of(currentWrap ? EditorView.lineWrapping : []),
+      themeCompartment.of(buildThemeExtension(currentTheme)),
+      langCompartment.of(resolveLanguageExtension(currentMode, currentLang)),
+      autocompleteCompartment.of(buildAutocompleteExtension(currentMode)),
+      createLivePreviewExtension(currentMode === 'live', () => ({
+        onStageHtml: callbacks.onStageHtml,
+        onReleaseHtml: callbacks.onReleaseHtml,
+      })),
+      createWikilinkClickExtension(() => callbacks.onOpenLink, () => currentMode),
+      revealLineField,
+      EditorState.readOnly.of(Boolean(options.readOnly)),
+      EditorView.editable.of(!options.readOnly),
+      updateListener,
+      domEvents,
+      keymap.of([
+        ...defaultKeymap,
+        ...historyKeymap,
+        ...searchKeymap,
+        ...completionKeymap,
+        indentWithTab,
+      ]),
+    ],
+  });
+
+  const view = new EditorView({ state, parent: hostEl });
+
+  const handle = {
+    getValue() {
+      return view.state.doc.toString();
+    },
+
+    setValue(value, preserveCursor = false) {
+      const next = typeof value === 'string' ? value : '';
+      const current = view.state.doc.toString();
+      if (next === current) return;
+
+      const curSel = view.state.selection.main;
+      const clampedAnchor = Math.min(curSel.anchor, next.length);
+      const clampedHead = Math.min(curSel.head, next.length);
+
+      view.dispatch({
+        changes: { from: 0, to: current.length, insert: next },
+        selection: preserveCursor
+          ? EditorSelection.single(clampedAnchor, clampedHead)
+          : EditorSelection.single(0),
+        annotations: externalChangeAnnotation.of(true),
+      });
+    },
+
+    setMode(mode) {
+      if (!mode || mode === currentMode) return;
+      currentMode = mode;
+      hostEl.setAttribute('data-mode', currentMode);
+
+      const defaultLines =
+        options.lineNumbers !== undefined
+          ? Boolean(options.lineNumbers)
+          : currentMode === 'latex' || currentMode === 'code';
+      currentLineNumbers = defaultLines;
+
+      view.dispatch({
+        effects: [
+          langCompartment.reconfigure(resolveLanguageExtension(currentMode, currentLang)),
+          gutterCompartment.reconfigure(buildGutterExtension(currentLineNumbers)),
+          autocompleteCompartment.reconfigure(buildAutocompleteExtension(currentMode)),
+          setLivePreviewModeEffect.of(currentMode === 'live'),
+        ],
+      });
+    },
+
+    setWrap(wrap) {
+      currentWrap = Boolean(wrap);
+      view.dispatch({
+        effects: wrapCompartment.reconfigure(currentWrap ? EditorView.lineWrapping : []),
+      });
+    },
+
+    setTheme(theme) {
+      currentTheme = theme === 'light' ? 'light' : 'dark';
+      hostEl.setAttribute('data-theme', currentTheme);
+      view.dispatch({
+        effects: themeCompartment.reconfigure(buildThemeExtension(currentTheme)),
+      });
+    },
+
+    focus() {
+      view.focus();
+    },
+
+    destroy() {
+      if (statsTimer) clearTimeout(statsTimer);
+      if (revealTimer) clearTimeout(revealTimer);
+      view.destroy();
+      if (hostEl.parentNode) {
+        hostEl.parentNode.removeChild(hostEl);
+      }
+    },
+
+    revealLine(line) {
+      const target = Math.max(1, Math.min(view.state.doc.lines, Number(line) || 1));
+      const lineObj = view.state.doc.line(target);
+      view.dispatch({
+        selection: { anchor: lineObj.from },
+        effects: [
+          EditorView.scrollIntoView(lineObj.from, { y: 'center' }),
+          setRevealLineEffect.of(target),
+        ],
+      });
+      if (revealTimer) clearTimeout(revealTimer);
+      revealTimer = setTimeout(() => {
+        revealTimer = null;
+        view.dispatch({ effects: setRevealLineEffect.of(null) });
+      }, 1250);
+    },
+
+    getCursorLine() {
+      return view.state.doc.lineAt(view.state.selection.main.head).number;
+    },
+
+    getSelection() {
+      const sel = view.state.selection.main;
+      return {
+        from: sel.from,
+        to: sel.to,
+        text: view.state.sliceDoc(sel.from, sel.to),
+      };
+    },
+
+    replaceSelection(text) {
+      const insert = typeof text === 'string' ? text : '';
+      const sel = view.state.selection.main;
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert },
+        selection: { anchor: sel.from + insert.length },
+        scrollIntoView: true,
+      });
+    },
+
+    openSearch() {
+      openSearchPanel(view);
+    },
+
+    setDiagnostics(items) {
+      const list = Array.isArray(items) ? items : [];
+      const doc = view.state.doc;
+      const mapped = list.map((d) => {
+        let from = typeof d.from === 'number' ? d.from : 0;
+        let to = typeof d.to === 'number' ? d.to : from;
+        if (typeof d.line === 'number' && d.line >= 1) {
+          const ln = doc.line(Math.min(doc.lines, Math.max(1, d.line)));
+          from = ln.from;
+          to = ln.to;
+        }
+        from = Math.max(0, Math.min(doc.length, from));
+        to = Math.max(from, Math.min(doc.length, to));
+        const severity =
+          d.severity === 'warning' || d.severity === 'info' ? d.severity : 'error';
+        return {
+          from,
+          to,
+          severity,
+          message: String(d.message || ''),
+        };
+      });
+      view.dispatch(cmSetDiagnostics(view.state, mapped));
+    },
+  };
+
+  return handle;
+}

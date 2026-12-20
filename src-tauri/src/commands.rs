@@ -12,10 +12,12 @@ use tauri_plugin_opener::OpenerExt;
 use crate::library::{self, check_name, move_path, unique_path};
 use crate::state::{to_rel, AppState};
 use notedeck_types::{
-    BookInfo, CompileResult, Config, CustomTheme, DocxPreview, EngineInfo, Entry, ExportResult, Meta, Node, Overview, PdfLoc,
-    PptxPreview, Rendered, Root, SearchResult, SheetCell, SheetEdit, SourceLoc, TabRef, WordStats,
+    Backlink, BookInfo, CompileResult, Config, CustomTheme, DocxPreview, EmbedContent, EngineInfo, Entry,
+    ExportResult, FolderViewResult, GraphData, LatexTableRefreshResult, LinkTarget, Meta, Node, Overview,
+    PdfAnnotation, PdfLoc, PptxPreview, RenameResult, Rendered, ResolvedLink, Root, SearchResult, SheetCell,
+    SheetEdit, SourceLoc, TabRef, WordStats,
 };
-use crate::{convert, db, docx, indexer, latex, markdown, pptx, protocol, sheets, synctex, theme, watcher};
+use crate::{convert, db, docx, embeds, indexer, latex, links, markdown, meta_sync, pptx, protocol, sheets, synctex, theme, views, watcher};
 
 type R<T> = Result<T, String>;
 
@@ -87,6 +89,7 @@ pub fn set_settings(
     default_editor_mode: Option<String>,
     open_tabs: Option<Vec<TabRef>>,
     latex_engine: Option<String>,
+    adjacent_sidecars: Option<bool>,
 ) -> R<()> {
     {
         let mut c = lock(&state.config);
@@ -118,6 +121,9 @@ pub fn set_settings(
             if latex::ENGINES.contains(&engine.as_str()) {
                 c.latex_engine = engine;
             }
+        }
+        if let Some(adj) = adjacent_sidecars {
+            c.adjacent_sidecars = adj;
         }
     }
     state.save_config()
@@ -331,26 +337,34 @@ pub fn create_note(state: State<AppState>, root: u32, parent: String, name: Stri
 }
 
 #[tauri::command]
-pub fn rename_entry(state: State<AppState>, root: u32, path: String, new_name: String) -> R<String> {
+pub fn rename_entry(state: State<AppState>, root: u32, path: String, new_name: String) -> R<RenameResult> {
     let name = check_name(&new_name)?;
     let src = state.resolve(root, &path)?;
     let dst = src.parent().ok_or("Cannot rename library root")?.join(&name);
     if dst == src {
-        return Ok(path);
+        return Ok(RenameResult { path, updated_links: 0 });
     }
     if dst.exists() && !dst.to_string_lossy().eq_ignore_ascii_case(&src.to_string_lossy()) {
         return Err(format!("“{name}” already exists"));
     }
+    let is_dir = src.is_dir();
     fs::rename(&src, &dst).map_err(e)?;
-    let new_rel = to_rel(&state.root_path(root)?, &dst).unwrap_or_default();
+    let root_path = state.root_path(root)?;
+    let new_rel = to_rel(&root_path, &dst).unwrap_or_default();
+    let adjacent = state.adjacent_sidecars();
     let db = state.db(root)?;
     let mut conn = lock(&db);
     db::rename_path(&mut conn, &path, &new_rel).map_err(e)?;
-    Ok(new_rel)
+    let updated_links = links::rewrite_links_on_rename(&mut conn, &root_path, &path, &new_rel, is_dir).unwrap_or(0);
+    let _ = meta_sync::sync_after_rename(&root_path, &conn, &path, &new_rel, adjacent);
+    Ok(RenameResult {
+        path: new_rel,
+        updated_links,
+    })
 }
 
 #[tauri::command]
-pub fn move_entry(state: State<AppState>, root: u32, path: String, dest_dir: String) -> R<String> {
+pub fn move_entry(state: State<AppState>, root: u32, path: String, dest_dir: String) -> R<RenameResult> {
     if path.is_empty() {
         return Err("Cannot move library root".into());
     }
@@ -358,18 +372,26 @@ pub fn move_entry(state: State<AppState>, root: u32, path: String, dest_dir: Str
         return Err("Cannot move a folder into itself".into());
     }
     if parent_rel(&path) == dest_dir {
-        return Ok(path);
+        return Ok(RenameResult { path, updated_links: 0 });
     }
     let src = state.resolve(root, &path)?;
     let dir = state.resolve(root, &dest_dir)?;
     let name = src.file_name().ok_or("bad path")?.to_string_lossy().into_owned();
+    let is_dir = src.is_dir();
     let dst = unique_path(&dir, &name);
     move_path(&src, &dst).map_err(e)?;
-    let new_rel = to_rel(&state.root_path(root)?, &dst).unwrap_or_default();
+    let root_path = state.root_path(root)?;
+    let new_rel = to_rel(&root_path, &dst).unwrap_or_default();
+    let adjacent = state.adjacent_sidecars();
     let db = state.db(root)?;
     let mut conn = lock(&db);
     db::rename_path(&mut conn, &path, &new_rel).map_err(e)?;
-    Ok(new_rel)
+    let updated_links = links::rewrite_links_on_rename(&mut conn, &root_path, &path, &new_rel, is_dir).unwrap_or(0);
+    let _ = meta_sync::sync_after_rename(&root_path, &conn, &path, &new_rel, adjacent);
+    Ok(RenameResult {
+        path: new_rel,
+        updated_links,
+    })
 }
 
 #[tauri::command]
@@ -379,10 +401,14 @@ pub fn trash_entry(state: State<AppState>, root: u32, path: String) -> R<()> {
     }
     let abs = state.resolve(root, &path)?;
     trash::delete(&abs).map_err(|err| format!("Could not move to trash: {err}"))?;
+    let root_path = state.root_path(root)?;
+    let adjacent = state.adjacent_sidecars();
     let db = state.db(root)?;
     let conn = lock(&db);
     let _ = db::remove_meta(&conn, &path);
     let _ = db::remove_index(&conn, &path);
+    meta_sync::remove_sidecar(&root_path, &path, adjacent);
+    let _ = meta_sync::sync_meta_json(&root_path, &conn);
     Ok(())
 }
 
@@ -397,6 +423,7 @@ pub async fn import_files(
     let root_path = state.root_path(root)?;
     let dir = state.resolve(root, &dest_dir)?;
     let db = state.db(root)?;
+    let adjacent = state.adjacent_sidecars();
     blocking(move || {
         let canon_root = fs::canonicalize(&root_path).unwrap_or_else(|_| root_path.clone());
         let mut out = Vec::new();
@@ -426,6 +453,7 @@ pub async fn import_files(
                 if let Some(new_rel) = to_rel(&canon_root, &dst) {
                     let mut conn = lock(&db);
                     db::rename_path(&mut conn, &old_rel, &new_rel).map_err(e)?;
+                    let _ = meta_sync::sync_after_rename(&root_path, &conn, &old_rel, &new_rel, adjacent);
                     out.push(new_rel);
                 }
                 continue;
@@ -748,12 +776,24 @@ fn merge_search(names: Vec<(u32, library::NameMatch)>, mut hits: Vec<db::Hit>) -
                 .iter()
                 .find(|h| h.source == "file" && h.root == root && h.path == m.path)
                 .map(|h| h.snippet.clone());
-            SearchResult { root, path: m.path, name: m.name, kind: m.kind.to_string(), is_dir: m.is_dir, snippet, source: "name".to_string() }
+            SearchResult {
+                root,
+                path: m.path,
+                name: m.name,
+                kind: m.kind.to_string(),
+                is_dir: m.is_dir,
+                snippet,
+                source: "name".to_string(),
+                match_kind: "file".to_string(),
+                page: None,
+                sheet: None,
+                line: None,
+            }
         })
         .collect();
     let content: Vec<SearchResult> = hits
         .into_iter()
-        .filter(|h| h.source == "note" || !out.iter().any(|n| n.root == h.root && n.path == h.path))
+        .filter(|h| h.source == "note" || h.match_kind == "annotation" || !out.iter().any(|n| n.root == h.root && n.path == h.path))
         .take(CONTENT_LIMIT)
         .map(|h| SearchResult {
             kind: library::kind_of(std::path::Path::new(&h.path)).to_string(),
@@ -763,13 +803,18 @@ fn merge_search(names: Vec<(u32, library::NameMatch)>, mut hits: Vec<db::Hit>) -
             is_dir: false,
             snippet: Some(h.snippet),
             source: h.source.to_string(),
+            match_kind: h.match_kind.to_string(),
+            page: h.page,
+            sheet: h.sheet,
+            line: h.line,
         })
         .collect();
     out.extend(content);
     out
 }
 
-/// Search every library: file and folder names, indexed contents and companion notes.
+/// Search every library: file and folder names, indexed contents, companion notes, and PDF annotations.
+/// Supports facets: `ext:`, `tag:`, `folder:`, `in:note`, and `prop:key=value`.
 #[tauri::command]
 pub async fn search(state: State<'_, AppState>, query: String) -> R<Vec<SearchResult>> {
     let targets: Vec<(u32, PathBuf, Option<crate::state::Db>)> = state
@@ -778,14 +823,21 @@ pub async fn search(state: State<'_, AppState>, query: String) -> R<Vec<SearchRe
         .map(|r| (r.id, PathBuf::from(&r.path), state.db(r.id).ok()))
         .collect();
     blocking(move || {
-        let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        if terms.is_empty() {
+        let parsed = db::parse_search_query(&query);
+        if parsed.terms.is_empty() && !parsed.has_facets() {
             return Ok(vec![]);
         }
         let mut names = Vec::new();
         let mut hits = Vec::new();
+        let name_terms: Vec<String> = parsed.terms.iter().map(|t| t.to_lowercase()).collect();
         for (root_id, root_path, db) in targets {
-            names.extend(library::name_matches(&root_path, &terms, NAME_LIMIT).into_iter().map(|m| (root_id, m)));
+            if !parsed.has_facets() && !name_terms.is_empty() {
+                names.extend(
+                    library::name_matches(&root_path, &name_terms, NAME_LIMIT)
+                        .into_iter()
+                        .map(|m| (root_id, m)),
+                );
+            }
             if let Some(db) = db {
                 let conn = lock(&db);
                 hits.extend(db::search(&conn, root_id, &query, 60).unwrap_or_default());
@@ -824,27 +876,36 @@ pub async fn save_file_note(
     path: String,
     body: String,
 ) -> R<bool> {
+    let root_path = state.root_path(root)?;
+    let adjacent = state.adjacent_sidecars();
     let db = state.db(root)?;
     blocking(move || {
         let mut conn = lock(&db);
-        db::save_file_note(&mut conn, &path, &body).map_err(e)
+        let stored = db::save_file_note(&mut conn, &path, &body).map_err(e)?;
+        let _ = meta_sync::sync_file_sidecar(&root_path, &conn, &path, adjacent);
+        Ok(stored)
     })
     .await
 }
 
 #[tauri::command]
 pub fn set_tags(state: State<AppState>, root: u32, path: String, tags: Vec<String>) -> R<Vec<String>> {
+    let root_path = state.root_path(root)?;
     let db = state.db(root)?;
     let conn = lock(&db);
     db::set_tags(&conn, &path, &tags).map_err(e)?;
+    let _ = meta_sync::sync_meta_json(&root_path, &conn);
     db::get_tags(&conn, &path).map_err(e)
 }
 
 #[tauri::command]
 pub fn toggle_favorite(state: State<AppState>, root: u32, path: String) -> R<bool> {
+    let root_path = state.root_path(root)?;
     let db = state.db(root)?;
     let conn = lock(&db);
-    db::toggle_favorite(&conn, &path).map_err(e)
+    let fav = db::toggle_favorite(&conn, &path).map_err(e)?;
+    let _ = meta_sync::sync_meta_json(&root_path, &conn);
+    Ok(fav)
 }
 
 #[tauri::command]
@@ -915,11 +976,218 @@ pub fn files_with_tag(state: State<AppState>, tag: String) -> Vec<Entry> {
     out
 }
 
+const LINK_TARGET_LIMIT: usize = 50;
+
+#[tauri::command]
+pub fn list_link_targets(state: State<AppState>, root: u32, query: String) -> R<Vec<LinkTarget>> {
+    let db = state.db(root)?;
+    let conn = lock(&db);
+    db::list_link_targets(&conn, &query, LINK_TARGET_LIMIT).map_err(e)
+}
+
+#[tauri::command]
+pub fn get_backlinks(state: State<AppState>, root: u32, path: String) -> R<Vec<Backlink>> {
+    let root_path = state.root_path(root)?;
+    let db = state.db(root)?;
+    let conn = lock(&db);
+    links::get_backlinks(&conn, &root_path, &path)
+}
+
+#[tauri::command]
+pub fn resolve_link(
+    state: State<AppState>,
+    root: u32,
+    from_path: String,
+    raw_target: String,
+) -> R<Option<ResolvedLink>> {
+    let db = state.db(root)?;
+    let conn = lock(&db);
+    Ok(links::resolve_link(&conn, &from_path, &raw_target))
+}
+
+#[tauri::command]
+pub fn get_graph_data(state: State<AppState>, root: u32) -> R<GraphData> {
+    let db = state.db(root)?;
+    let conn = lock(&db);
+    links::get_graph_data(&conn)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn query_folder_view(
+    state: State<AppState>,
+    root: u32,
+    folder_path: String,
+    include_subfolders: Option<bool>,
+    filter_ext: Option<String>,
+    filter_tag: Option<String>,
+    sort_by: Option<String>,
+    sort_dir: Option<String>,
+) -> R<FolderViewResult> {
+    let db = state.db(root)?;
+    let conn = lock(&db);
+    views::query_folder_view(
+        &conn,
+        &folder_path,
+        include_subfolders.unwrap_or(false),
+        filter_ext.as_deref(),
+        filter_tag.as_deref(),
+        sort_by.as_deref(),
+        sort_dir.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn update_note_property(
+    state: State<AppState>,
+    root: u32,
+    path: String,
+    key: String,
+    value: String,
+) -> R<()> {
+    let root_path = state.root_path(root)?;
+    let adjacent = state.adjacent_sidecars();
+    let db = state.db(root)?;
+    let conn = lock(&db);
+    views::update_note_property(&conn, &root_path, &path, &key, &value, adjacent)
+}
+
+#[tauri::command]
+pub fn resolve_embed(
+    state: State<AppState>,
+    root: u32,
+    target: String,
+    fragment: Option<String>,
+) -> R<EmbedContent> {
+    let root_path = state.root_path(root)?;
+    let db = state.db(root)?;
+    let conn = lock(&db);
+    embeds::resolve_embed(&conn, &root_path, &target, fragment.as_deref())
+}
+
+#[tauri::command]
+pub fn list_pdf_annotations(
+    state: State<AppState>,
+    root: u32,
+    path: String,
+) -> R<Vec<PdfAnnotation>> {
+    let db = state.db(root)?;
+    let conn = lock(&db);
+    db::get_pdf_annotations(&conn, &path).map_err(e)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn add_pdf_annotation(
+    state: State<AppState>,
+    root: u32,
+    path: String,
+    page: i64,
+    rect_json: String,
+    quote: String,
+    comment: String,
+    color: String,
+) -> R<PdfAnnotation> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let _ = state.resolve(root, &path)?;
+    if page < 1 {
+        return Err("Page must be >= 1".into());
+    }
+    let root_path = state.root_path(root)?;
+    let adjacent = state.adjacent_sidecars();
+    let now = db::now();
+    let ann = PdfAnnotation {
+        id: format!("ann-{now}-{}", SEQ.fetch_add(1, Ordering::Relaxed)),
+        path: path.clone(),
+        page,
+        rect_json,
+        quote,
+        comment,
+        color: embeds::sanitize_annot_color(&color),
+        updated: now,
+    };
+    let db = state.db(root)?;
+    let conn = lock(&db);
+    db::upsert_pdf_annotation(&conn, &ann).map_err(e)?;
+    let _ = meta_sync::sync_file_sidecar(&root_path, &conn, &path, adjacent);
+    Ok(ann)
+}
+
+#[tauri::command]
+pub fn update_pdf_annotation(
+    state: State<AppState>,
+    root: u32,
+    id: String,
+    comment: String,
+    color: String,
+) -> R<PdfAnnotation> {
+    let root_path = state.root_path(root)?;
+    let adjacent = state.adjacent_sidecars();
+    let db = state.db(root)?;
+    let conn = lock(&db);
+    let mut ann = db::get_pdf_annotation_by_id(&conn, &id)
+        .map_err(e)?
+        .ok_or_else(|| "Annotation not found".to_string())?;
+    ann.comment = comment;
+    ann.color = embeds::sanitize_annot_color(&color);
+    ann.updated = db::now();
+    db::upsert_pdf_annotation(&conn, &ann).map_err(e)?;
+    let _ = meta_sync::sync_file_sidecar(&root_path, &conn, &ann.path, adjacent);
+    Ok(ann)
+}
+
+#[tauri::command]
+pub fn delete_pdf_annotation(state: State<AppState>, root: u32, id: String) -> R<()> {
+    let root_path = state.root_path(root)?;
+    let adjacent = state.adjacent_sidecars();
+    let db = state.db(root)?;
+    let conn = lock(&db);
+    let path = db::get_pdf_annotation_by_id(&conn, &id)
+        .map_err(e)?
+        .map(|a| a.path);
+    db::delete_pdf_annotation(&conn, &id).map_err(e)?;
+    if let Some(p) = path {
+        let _ = meta_sync::sync_file_sidecar(&root_path, &conn, &p, adjacent);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn sheet_range_to_latex(
+    state: State<AppState>,
+    root: u32,
+    path: String,
+    sheet: String,
+    range: String,
+) -> R<String> {
+    let abs = state.resolve(root, &path)?;
+    sheets::sheet_range_to_latex(&abs, &sheet, &range)
+}
+
+#[tauri::command]
+pub fn refresh_latex_tables(
+    state: State<AppState>,
+    root: u32,
+    path: String,
+) -> R<LatexTableRefreshResult> {
+    let root_path = state.root_path(root)?;
+    let _ = state.resolve(root, &path)?;
+    sheets::refresh_latex_tables(&root_path, &path)
+}
+
 #[tauri::command]
 pub fn reindex(app: AppHandle, state: State<AppState>, root: u32) -> R<()> {
     let path = state.root_path(root)?;
+    let adjacent = state.adjacent_sidecars();
     let db = state.db(root)?;
     std::thread::spawn(move || {
+        {
+            let mut conn = lock(&db);
+            if db::is_meta_empty(&conn) {
+                let _ = meta_sync::restore_from_sidecars(&path, &mut conn, adjacent);
+            }
+        }
         indexer::index_root(&path, &db);
         let _ = app.emit("index-done", root);
     });
@@ -938,6 +1206,10 @@ mod tests {
             snippet: format!("<mark>{path}</mark>"),
             score,
             source,
+            match_kind: source,
+            page: None,
+            sheet: None,
+            line: None,
         }
     }
 

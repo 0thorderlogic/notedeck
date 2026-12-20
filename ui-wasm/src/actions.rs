@@ -375,8 +375,9 @@ impl Store {
             Some(Current::Entry { root: r, path: p, kind, .. }) if r == root && p == path => Some(kind),
             _ => None,
         };
-        match invoke::<_, String>("rename_entry", &json!({"root": root, "path": path, "newName": name})).await {
-            Ok(np) => {
+        match invoke::<_, notedeck_types::RenameResult>("rename_entry", &json!({"root": root, "path": path, "newName": name})).await {
+            Ok(res) => {
+                let np = res.path;
                 self.remap_expanded(root, path, &np);
                 let moved = self.remap_paths(root, path, root, &np);
                 self.load_tree(root).await;
@@ -409,6 +410,10 @@ impl Store {
                 }
                 self.update_title();
                 self.load_overview().await;
+                if res.updated_links > 0 {
+                    let s = if res.updated_links == 1 { "" } else { "s" };
+                    toast(format!("Updated links in {} file{s}", res.updated_links), "info");
+                }
             }
             Err(e) => toast_err(e),
         }
@@ -416,8 +421,9 @@ impl Store {
 
     pub async fn move_entry(self, root: u32, path: &str, dest_dir: &str) {
         self.flush_notes_save().await;
-        match invoke::<_, String>("move_entry", &json!({"root": root, "path": path, "destDir": dest_dir})).await {
-            Ok(np) => {
+        match invoke::<_, notedeck_types::RenameResult>("move_entry", &json!({"root": root, "path": path, "destDir": dest_dir})).await {
+            Ok(res) => {
+                let np = res.path;
                 self.remap_expanded(root, path, &np);
                 self.remap_paths(root, path, root, &np);
                 self.expanded.update(|e| {
@@ -427,7 +433,12 @@ impl Store {
                 self.load_tree(root).await;
                 self.load_overview().await;
                 let into = if dest_dir.is_empty() { self.root_name(root) } else { dest_dir.to_string() };
-                toast(format!("Moved to {into}"), "info");
+                if res.updated_links > 0 {
+                    let s = if res.updated_links == 1 { "" } else { "s" };
+                    toast(format!("Moved to {into} · Updated links in {} file{s}", res.updated_links), "info");
+                } else {
+                    toast(format!("Moved to {into}"), "info");
+                }
             }
             Err(e) => toast_err(e),
         }

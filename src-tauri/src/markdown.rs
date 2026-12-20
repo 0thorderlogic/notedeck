@@ -251,24 +251,55 @@ pub fn render_full(text: &str) -> Rendered {
     let mut outline = Vec::new();
     let mut fm_lines = 0;
     for node in root.descendants() {
-        let data = node.data.borrow();
-        match &data.value {
-            NodeValue::FrontMatter(fm) => fm_lines = fm.lines().count(),
-            NodeValue::Heading(h) => {
-                let mut raw = String::new();
-                collect_text(node, &mut raw);
-                let slug = anchorizer.anchorize(raw.clone());
-                if h.level <= 4 {
-                    outline.push(HeadingItem {
-                        level: h.level,
-                        text: raw.trim().to_string(),
-                        slug,
-                        line: data.sourcepos.start.line.saturating_sub(1),
-                        index: outline.len(),
-                    });
+        let mut live_html: Option<String> = None;
+        {
+            let data = node.data.borrow();
+            match &data.value {
+                NodeValue::FrontMatter(fm) => fm_lines = fm.lines().count(),
+                NodeValue::CodeBlock(cb)
+                    if cb
+                        .info
+                        .split_whitespace()
+                        .next()
+                        .map(|lang| lang.eq_ignore_ascii_case("html-live"))
+                        .unwrap_or(false) =>
+                {
+                    let mut escaped = String::with_capacity(cb.literal.len());
+                    for ch in cb.literal.chars() {
+                        match ch {
+                            '<' => escaped.push_str("&lt;"),
+                            '>' => escaped.push_str("&gt;"),
+                            '&' => escaped.push_str("&amp;"),
+                            '"' => escaped.push_str("&quot;"),
+                            _ => escaped.push(ch),
+                        }
+                    }
+                    live_html = Some(format!(
+                        "<div class=\"nd-html-live\" data-nd-html-live=\"{escaped}\"><pre class=\"nd-html-live-src\"><code>{escaped}</code></pre></div>\n"
+                    ));
                 }
+                NodeValue::Heading(h) => {
+                    let mut raw = String::new();
+                    collect_text(node, &mut raw);
+                    let slug = anchorizer.anchorize(raw.clone());
+                    if h.level <= 4 {
+                        outline.push(HeadingItem {
+                            level: h.level,
+                            text: raw.trim().to_string(),
+                            slug,
+                            line: data.sourcepos.start.line.saturating_sub(1),
+                            index: outline.len(),
+                        });
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        if let Some(literal) = live_html {
+            node.data.borrow_mut().value = NodeValue::HtmlBlock(comrak::nodes::NodeHtmlBlock {
+                block_type: 6,
+                literal,
+            });
         }
     }
     // Front matter is cut before parsing, so source lines are relative to the body.
@@ -566,6 +597,16 @@ mod tests {
         let css = page_css();
         assert!(css.contains("pre.nd-hl"));
         assert!(css.contains("html[data-theme=dark] pre.nd-hl"));
+    }
+
+    #[test]
+    fn html_live_code_block_renders_escaped_placeholder() {
+        let md = "```html-live\n<div id=\"app\">hi</div><script>alert(\"x\")</script>\n```\n";
+        let html = render(md);
+        assert!(html.contains("class=\"nd-html-live\""), "missing placeholder: {html}");
+        assert!(html.contains("data-nd-html-live=\""), "missing data attr: {html}");
+        assert!(!html.contains("<script>"), "raw script tag must not be emitted: {html}");
+        assert!(html.contains("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"));
     }
 
     #[test]

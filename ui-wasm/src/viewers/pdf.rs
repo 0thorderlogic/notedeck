@@ -60,6 +60,10 @@ extern "C" {
     fn inverse_at(this: &PdfCore, x: f64, y: f64, target: &web_sys::Element) -> JsValue;
     #[wasm_bindgen(method, js_name = showLocation)]
     fn show_location(this: &PdfCore, page: u32, x: f64, y: f64, w: f64, h: f64) -> bool;
+    #[wasm_bindgen(method, js_name = setHighlights)]
+    fn set_highlights(this: &PdfCore, annots: &JsValue);
+    #[wasm_bindgen(method, js_name = selectionRect)]
+    fn selection_rect(this: &PdfCore) -> JsValue;
     #[wasm_bindgen(method)]
     fn destroy(this: &PdfCore);
 }
@@ -223,6 +227,35 @@ impl PdfHandle {
             }
             Err(_) => FindCount::default(),
         }
+    }
+
+    /// Jump directly to a 1-based PDF page number.
+    pub fn set_page(&self, page: u32) {
+        if let Some(core) = self.0.core.borrow().as_ref() {
+            core.set_page(page.max(1));
+        }
+    }
+
+    /// Set PDF highlight overlays and repaint.
+    pub fn set_highlights(&self, annots: &[notedeck_types::PdfAnnotation]) {
+        if let Some(core) = self.0.core.borrow().as_ref() {
+            let ser = serde_wasm_bindgen::Serializer::json_compatible();
+            if let Ok(v) = serde::Serialize::serialize(annots, &ser) {
+                core.set_highlights(&v);
+            }
+        }
+    }
+
+    /// Return `(page, rect_json, quote)` for the active PDF text selection, if any.
+    pub fn selection_rect(&self) -> Option<(i64, String, String)> {
+        let v = self.0.core.borrow().as_ref()?.selection_rect();
+        if v.is_null() || v.is_undefined() {
+            return None;
+        }
+        let page = js_sys::Reflect::get(&v, &JsValue::from_str("page")).ok()?.as_f64()? as i64;
+        let rect_json = js_sys::Reflect::get(&v, &JsValue::from_str("rect_json")).ok()?.as_string()?;
+        let quote = js_sys::Reflect::get(&v, &JsValue::from_str("quote")).ok()?.as_string()?;
+        Some((page, rect_json, quote))
     }
 
     pub fn clear_find(&self) {
@@ -539,24 +572,46 @@ pub(super) fn pdf_api(handle: &PdfHandle) -> ViewerApi {
             h.find(&q, again, !forward).await
         })
     });
-    let h = handle.clone();
-    let clear: Rc<dyn Fn()> = Rc::new(move || h.clear_find());
-    ViewerApi { can_edit: false, find: Some(find), clear_find: Some(clear), set_path: Some(Rc::new(|_| {})), ..Default::default() }
+    let h_clear = handle.clone();
+    let clear: Rc<dyn Fn()> = Rc::new(move || h_clear.clear_find());
+    let h_goto = handle.clone();
+    let goto_line: Rc<dyn Fn(u32)> = Rc::new(move |page| h_goto.set_page(page));
+    ViewerApi {
+        can_edit: false,
+        find: Some(find),
+        clear_find: Some(clear),
+        set_path: Some(Rc::new(|_| {})),
+        goto_line: Some(goto_line),
+        ..Default::default()
+    }
 }
 
 fn pages_status(n: u32) -> String {
     format!("{n} page{}", if n == 1 { "" } else { "s" })
 }
 
-/// A library .pdf file.
+/// A library .pdf file with non-destructive highlight overlays & selection toolbar.
 #[component]
 pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
     let handle = PdfHandle::new();
     handle.set_on_find(ctx.on_find_count.clone());
     (ctx.register)(pdf_api(&handle));
     handle.set_placeholder("Loading…");
+
+    let sel_pending: RwSignal<Option<(i64, String, String)>> = RwSignal::new(None);
+    let note_draft = RwSignal::new(String::new());
+    let (h_load, ctx_load) = (handle.clone(), ctx.clone());
+    let refresh_hl = Rc::new(move || {
+        let (h, c) = (h_load.clone(), ctx_load.clone());
+        spawn_local(async move {
+            if let Ok(list) = crate::tauri::list_pdf_annotations(c.root, &c.path).await {
+                h.set_highlights(&list);
+            }
+        });
+    });
+
     {
-        let (handle, ctx) = (handle.clone(), ctx.clone());
+        let (handle, ctx, refresh_hl) = (handle.clone(), ctx.clone(), refresh_hl.clone());
         spawn_local(async move {
             let bytes = match read_bytes(ctx.root, &ctx.path).await {
                 Ok(b) => b,
@@ -566,13 +621,74 @@ pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
                 }
             };
             match handle.reload(&bytes).await {
-                Ok(Some(n)) => (ctx.set_status)(pages_status(n)),
+                Ok(Some(n)) => {
+                    (ctx.set_status)(pages_status(n));
+                    refresh_hl();
+                }
                 Ok(None) => {}
                 Err(e) => handle.set_placeholder(&format!("Cannot open this PDF: {e}")),
             }
         });
     }
-    view! { <PdfSurface handle=handle/> }
+
+    let h_sel = handle.clone();
+    let on_mouseup = move |ev: web_sys::MouseEvent| {
+        if ev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .is_some_and(|el| el.closest(".nd-pdf-hl-bar").ok().flatten().is_some())
+        {
+            return;
+        }
+        if let Some(sel) = h_sel.selection_rect() {
+            sel_pending.set(Some(sel));
+        } else {
+            sel_pending.set(None);
+        }
+    };
+
+    let save_hl: StoredValue<Rc<dyn Fn(&'static str)>, LocalStorage> = StoredValue::new_local({
+        let (root, path, refresh_hl, set_status) = (ctx.root, ctx.path.clone(), refresh_hl.clone(), ctx.set_status.clone());
+        Rc::new(move |color: &'static str| {
+            let Some((page, rect_json, quote)) = sel_pending.get_untracked() else { return };
+            let comment = note_draft.get_untracked();
+            let (p, rf, st) = (path.clone(), refresh_hl.clone(), set_status.clone());
+            sel_pending.set(None);
+            note_draft.set(String::new());
+            if let Some(sel) = web_sys::window().and_then(|w| w.get_selection().ok().flatten()) {
+                let _ = sel.remove_all_ranges();
+            }
+            spawn_local(async move {
+                match crate::tauri::add_pdf_annotation(root, &p, page, &rect_json, &quote, &comment, color).await {
+                    Ok(_) => {
+                        rf();
+                        st(format!("Saved {color} highlight on page {page}"));
+                    }
+                    Err(e) => st(format!("Could not save highlight: {e}")),
+                }
+            });
+        })
+    });
+
+    view! {
+        <div class="nd-pdf-wrap" on:mouseup=on_mouseup>
+            <PdfSurface handle=handle/>
+            {move || sel_pending.get().map(|(page, _, _)| view! {
+                <div class="nd-pdf-hl-bar" role="toolbar" aria-label="Highlight selection"
+                    on:mouseup=move |e: web_sys::MouseEvent| e.stop_propagation()>
+                    <span class="nd-pdf-hl-lbl">{format!("p.{page}")}</span>
+                    <button class="nd-hl-swatch yellow" title="Highlight yellow" on:click=move |_| save_hl.with_value(|f| f("yellow"))></button>
+                    <button class="nd-hl-swatch green" title="Highlight green" on:click=move |_| save_hl.with_value(|f| f("green"))></button>
+                    <button class="nd-hl-swatch blue" title="Highlight blue" on:click=move |_| save_hl.with_value(|f| f("blue"))></button>
+                    <button class="nd-hl-swatch pink" title="Highlight pink" on:click=move |_| save_hl.with_value(|f| f("pink"))></button>
+                    <input class="nd-pdf-hl-note" placeholder="Optional note…"
+                        prop:value=move || note_draft.get()
+                        on:input=move |ev| note_draft.set(event_target_value(&ev))/>
+                    <button class="notes-annot-del" title="Dismiss" on:click=move |_| sel_pending.set(None)>"×"</button>
+                </div>
+            })}
+        </div>
+    }
 }
 
 /// PDF from bytes with the full toolbar; `note` is the badge text.

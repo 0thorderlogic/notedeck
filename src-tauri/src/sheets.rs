@@ -658,4 +658,307 @@ mod tests {
         assert_eq!(parse_strict_number("00123"), None);
         assert_eq!(parse_strict_number("NaN"), None);
     }
+
+    #[test]
+    fn sheet_range_to_latex_and_refresh_tables() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("notedeck-latex-tbl-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let csv_path = dir.join("metrics.csv");
+        fs::write(&csv_path, "Metric,Value,Note\nAlpha,12.5,50% & $x_1$\nBeta,3,a~b^c {k}#1\n").unwrap();
+
+        let tex_table = sheet_range_to_latex(&csv_path, "", "A1:C3").unwrap();
+        assert!(tex_table.contains(r"\begin{tabular}{lrl}"), "expected numeric col r: {tex_table}");
+        assert!(tex_table.contains(r"\toprule"));
+        assert!(tex_table.contains(r"\midrule"));
+        assert!(tex_table.contains(r"\bottomrule"));
+        assert!(tex_table.contains(r"50\% \& \$x\_1\$"));
+        assert!(tex_table.contains(r"a\textasciitilde{}b\textasciicircum{}c \{k\}\#1"));
+
+        let tex_path = dir.join("paper.tex");
+        let tex_src = concat!(
+            "Intro.\n",
+            "% notedeck:table metrics.csv#A1:C3\n",
+            "old stale table\n",
+            "% notedeck:end\n",
+            "Outro.\n",
+        );
+        fs::write(&tex_path, tex_src).unwrap();
+
+        let refreshed = refresh_latex_tables(&dir, "paper.tex").unwrap();
+        assert_eq!(refreshed.updated_count, 1);
+        assert!(refreshed.content.contains("Intro.\n"));
+        assert!(refreshed.content.contains("Outro.\n"));
+        assert!(refreshed.content.contains(r"\toprule"));
+        assert!(!refreshed.content.contains("old stale table"));
+
+        // Running again with no changes reports 0 updates.
+        let again = refresh_latex_tables(&dir, "paper.tex").unwrap();
+        assert_eq!(again.updated_count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+// ------------------------------------------------------------------ Range extraction & LaTeX booktabs bridge
+
+fn parse_cell_ref(s: &str) -> Result<(usize, usize), String> {
+    let s = s.trim().replace('$', "");
+    let split = s.find(|c: char| c.is_ascii_digit()).ok_or_else(|| format!("Invalid cell reference: {s}"))?;
+    let col_str = &s[..split];
+    let row_str = &s[split..];
+    if col_str.is_empty() || !col_str.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(format!("Invalid column in cell reference: {s}"));
+    }
+    let mut col: usize = 0;
+    for b in col_str.bytes() {
+        col = col
+            .checked_mul(26)
+            .and_then(|v| v.checked_add((b.to_ascii_uppercase() - b'A' + 1) as usize))
+            .ok_or("Column out of range")?;
+    }
+    let row: usize = row_str.parse().map_err(|_| format!("Invalid row in cell reference: {s}"))?;
+    if row == 0 || col == 0 {
+        return Err(format!("Cell reference must be 1-based: {s}"));
+    }
+    Ok((row - 1, col - 1))
+}
+
+/// Parse an A1-style range (`B2:D6`, `A1`, or optional `Sheet1!B2:D6`) into
+/// `(optional_sheet_name, (r0, c0), (r1, c1))` with 0-based inclusive bounds.
+pub fn parse_sheet_range_spec(spec: &str) -> Result<(Option<String>, (usize, usize), (usize, usize)), String> {
+    let trimmed = spec.trim();
+    let (sheet_opt, range_part) = match trimmed.rsplit_once('!') {
+        Some((sh, r)) => {
+            let clean = sh.trim().trim_matches('\'');
+            ((!clean.is_empty()).then(|| clean.to_string()), r.trim())
+        }
+        None => (None, trimmed),
+    };
+    if range_part.is_empty() {
+        return Ok((sheet_opt, (0, 0), (49, 25)));
+    }
+    let (a, b) = match range_part.split_once(':') {
+        Some((x, y)) => (parse_cell_ref(x)?, parse_cell_ref(y)?),
+        None => {
+            let c = parse_cell_ref(range_part)?;
+            (c, c)
+        }
+    };
+    let r0 = a.0.min(b.0);
+    let r1 = a.0.max(b.0);
+    let c0 = a.1.min(b.1);
+    let c1 = a.1.max(b.1);
+    if (r1 - r0 + 1) > MAX_WINDOW_ROWS || (c1 - c0 + 1) > MAX_WINDOW_COLS {
+        return Err("Selected range is too large".into());
+    }
+    Ok((sheet_opt, (r0, c0), (r1, c1)))
+}
+
+/// Read a rectangular range from a spreadsheet (XLSX/XLSM/XLS/ODS/CSV/TSV) as dense display strings.
+pub fn read_range_matrix(
+    path: &Path,
+    sheet_hint: &str,
+    range_spec: &str,
+) -> Result<(String, Vec<Vec<String>>), String> {
+    let (spec_sheet, (r0, c0), (r1, c1)) = parse_sheet_range_spec(range_spec)?;
+    let book = load_book(path)?;
+    let wanted = if !sheet_hint.trim().is_empty() {
+        Some(sheet_hint.trim())
+    } else {
+        spec_sheet.as_deref()
+    };
+    let sheet = match wanted {
+        Some(name) => book
+            .sheets
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("Sheet “{name}” not found"))?,
+        None => book.sheets.first().ok_or("Workbook has no sheets")?,
+    };
+
+    // Clamp overly generous default ranges to actual sheet bounds.
+    let eff_r1 = if range_spec.trim().is_empty() {
+        r1.min(sheet.rows.saturating_sub(1))
+    } else {
+        r1
+    };
+    let eff_c1 = if range_spec.trim().is_empty() {
+        c1.min(sheet.cols.saturating_sub(1))
+    } else {
+        c1
+    };
+    if sheet.rows == 0 || sheet.cols == 0 || r0 > eff_r1 || c0 > eff_c1 {
+        return Ok((sheet.name.clone(), Vec::new()));
+    }
+
+    let n_rows = eff_r1 - r0 + 1;
+    let n_cols = eff_c1 - c0 + 1;
+    let mut matrix = vec![vec![String::new(); n_cols]; n_rows];
+    for cell in sheet.window(r0..eff_r1 + 1, c0..eff_c1 + 1) {
+        matrix[cell.r - r0][cell.c - c0] = shown(&cell).into_owned();
+    }
+    Ok((sheet.name.clone(), matrix))
+}
+
+fn is_numeric_cell(s: &str) -> bool {
+    let t = s.trim().replace(',', "");
+    !t.is_empty() && t.parse::<f64>().is_ok()
+}
+
+/// Convert a spreadsheet range into a LaTeX `booktabs` `tabular` environment.
+pub fn sheet_range_to_latex(path: &Path, sheet: &str, range: &str) -> Result<String, String> {
+    let (_, matrix) = read_range_matrix(path, sheet, range)?;
+    if matrix.is_empty() {
+        return Err("Range is empty".into());
+    }
+    let cols = matrix[0].len();
+    let mut align = String::with_capacity(cols);
+    for c in 0..cols {
+        let body_cells: Vec<&str> = matrix
+            .iter()
+            .skip(1)
+            .map(|r| r[c].trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let numeric = !body_cells.is_empty() && body_cells.iter().all(|s| is_numeric_cell(s));
+        align.push(if numeric { 'r' } else { 'l' });
+    }
+
+    let format_row = |row: &[String]| -> String {
+        row.iter()
+            .map(|cell| {
+                let single_line = cell.replace(['\r', '\n'], " ");
+                crate::library::escape_latex(&single_line)
+            })
+            .collect::<Vec<_>>()
+            .join(" & ")
+    };
+
+    let mut out = String::new();
+    out.push_str(&format!("\\begin{{tabular}}{{{align}}}\n"));
+    out.push_str("\\toprule\n");
+    out.push_str(&format!("{} \\\\\n", format_row(&matrix[0])));
+    if matrix.len() > 1 {
+        out.push_str("\\midrule\n");
+        for row in &matrix[1..] {
+            out.push_str(&format!("{} \\\\\n", format_row(row)));
+        }
+    }
+    out.push_str("\\bottomrule\n");
+    out.push_str("\\end{tabular}");
+    Ok(out)
+}
+
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let parent = target.parent().ok_or("Invalid target path")?;
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "table".into());
+    let tmp = parent.join(format!(".{name}.tmp-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        let _ = f.sync_all();
+    }
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+/// Regenerate all `% notedeck:table <path>#<Sheet>!<Range>` ... `% notedeck:end` blocks
+/// inside a `.tex` file atomically.
+pub fn refresh_latex_tables(
+    root_path: &Path,
+    tex_rel: &str,
+) -> Result<notedeck_types::LatexTableRefreshResult, String> {
+    let tex_abs = crate::state::safe_join(root_path, tex_rel)?;
+    let bytes = fs::read(&tex_abs).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&bytes);
+    let tex_dir = tex_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+
+    let mut out = String::with_capacity(text.len());
+    let mut updated_count = 0usize;
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let chunk = lines[i];
+        let (line, eol) = if let Some(s) = chunk.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = chunk.strip_suffix('\n') {
+            (s, "\n")
+        } else {
+            (chunk, "")
+        };
+        let trimmed = line.trim();
+        if let Some(spec) = trimmed.strip_prefix("% notedeck:table ") {
+            let spec = spec.trim();
+            // Locate matching `% notedeck:end`.
+            let mut end_idx = None;
+            for (j, next_chunk) in lines.iter().enumerate().skip(i + 1) {
+                if next_chunk.trim() == "% notedeck:end" {
+                    end_idx = Some(j);
+                    break;
+                }
+            }
+            if let Some(end_j) = end_idx {
+                let (file_spec, frag_spec) = match spec.split_once('#') {
+                    Some((f, r)) => (f.trim(), r.trim()),
+                    None => (spec, ""),
+                };
+                // Resolve sheet path relative to the `.tex` folder first, then root-relative.
+                let rel_candidate = if tex_dir.is_empty() {
+                    file_spec.to_string()
+                } else {
+                    format!("{tex_dir}/{file_spec}")
+                };
+                let sheet_abs = crate::state::safe_join(root_path, &rel_candidate)
+                    .ok()
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        crate::state::safe_join(root_path, file_spec)
+                            .ok()
+                            .filter(|p| p.is_file())
+                    });
+
+                let existing_body: String = lines[i + 1..end_j].concat();
+                if let Some(abs) = sheet_abs {
+                    let regenerated = sheet_range_to_latex(&abs, "", frag_spec)?;
+                    let normalized = if eol == "\r\n" {
+                        format!("{}\r\n", regenerated.replace('\n', "\r\n"))
+                    } else {
+                        format!("{regenerated}\n")
+                    };
+                    out.push_str(chunk);
+                    out.push_str(&normalized);
+                    out.push_str(lines[end_j]);
+                    if normalized != existing_body {
+                        updated_count += 1;
+                    }
+                    i = end_j + 1;
+                    continue;
+                }
+            }
+        }
+        out.push_str(chunk);
+        i += 1;
+    }
+
+    if updated_count > 0 {
+        atomic_write_file(&tex_abs, out.as_bytes())?;
+    }
+    Ok(notedeck_types::LatexTableRefreshResult {
+        updated_count,
+        content: out,
+    })
 }

@@ -65,6 +65,8 @@ pub struct Config {
     pub latex_engine: String,
     /// Themes imported from JSON files; `theme` selects one as `custom:<id>`.
     pub custom_themes: Vec<CustomTheme>,
+    /// Store companion `.notes.md` sidecars next to their source file instead of inside `.notedeck/sidecars/`.
+    pub adjacent_sidecars: bool,
 }
 
 impl Default for Config {
@@ -80,6 +82,7 @@ impl Default for Config {
             open_tabs: Vec::new(),
             latex_engine: "auto".into(),
             custom_themes: Vec::new(),
+            adjacent_sidecars: false,
         }
     }
 }
@@ -116,6 +119,18 @@ pub struct SearchResult {
     /// "name" (file/folder path matched), "file" (indexed contents) or "note" (companion note).
     #[serde(default)]
     pub source: String,
+    /// "file" | "note" | "annotation"
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub match_kind: String,
+    /// PDF page number for annotation hits (or direct page jump).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<i64>,
+    /// Matching sheet name when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
+    /// 1-based line number when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<i64>,
 }
 
 /// `get_meta`: tags, favorite flag and companion-note flag of one file.
@@ -144,6 +159,149 @@ pub struct Overview {
     pub recent: Vec<Entry>,
     /// (tag, number of files)
     pub tags: Vec<(String, i64)>,
+}
+
+/// One autocomplete suggestion from `list_link_targets` (for `[[wikilink]]` completion).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct LinkTarget {
+    pub path: String,
+    pub name: String,
+    pub title: String,
+    pub ext: String,
+    /// `library::kind_of`
+    pub kind: String,
+}
+
+/// One incoming link returned by `get_backlinks`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Backlink {
+    pub src_path: String,
+    pub title: String,
+    pub snippet: String,
+    pub fragment: Option<String>,
+    /// 'wikilink' | 'embed' | 'tex_cite' | 'tex_input'
+    pub kind: String,
+}
+
+/// Canonical resolution returned by `resolve_link`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ResolvedLink {
+    pub path: String,
+    pub fragment: Option<String>,
+}
+
+/// One node of `get_graph_data`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct GraphNode {
+    pub id: String,
+    pub path: String,
+    pub label: String,
+    pub ext: String,
+    pub tag_count: usize,
+    pub degree: usize,
+}
+
+/// One directed edge of `get_graph_data`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct GraphEdge {
+    pub source: String,
+    pub target: String,
+    pub kind: String,
+}
+
+/// Graph payload returned by `get_graph_data`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct GraphData {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+}
+
+/// Return value of `rename_entry` and `move_entry`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct RenameResult {
+    pub path: String,
+    pub updated_links: usize,
+}
+
+/// One file row returned by `query_folder_view` (Table, Kanban, Gallery views).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct FolderViewRow {
+    pub path: String,
+    pub name: String,
+    pub title: String,
+    pub ext: String,
+    /// `library::kind_of`
+    pub kind: String,
+    pub modified: i64,
+    pub size: i64,
+    pub favorite: bool,
+    pub has_note: bool,
+    pub tags: Vec<String>,
+    /// Property key -> stringified value.
+    pub props: BTreeMap<String, String>,
+    /// Property key -> detected type (`string`, `number`, `bool`, `list`, `date`, `null`, `object`).
+    pub prop_types: BTreeMap<String, String>,
+    pub page_count: Option<i64>,
+    pub sheet_names: Option<Vec<String>>,
+    pub slide_count: Option<i64>,
+}
+
+/// Response payload returned by `query_folder_view`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct FolderViewResult {
+    pub folder: String,
+    pub rows: Vec<FolderViewRow>,
+    pub prop_keys: Vec<String>,
+    pub all_tags: Vec<String>,
+    pub all_exts: Vec<String>,
+}
+
+/// Non-destructive highlight/comment attached to a PDF page (mirrored to `.notes.md` sidecar).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PdfAnnotation {
+    pub id: String,
+    pub path: String,
+    pub page: i64,
+    pub rect_json: String,
+    pub quote: String,
+    pub comment: String,
+    pub color: String,
+    pub updated: i64,
+}
+
+/// Cross-format live embed payload returned by `resolve_embed`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct EmbedContent {
+    /// `"sheet"` | `"latex"` | `"pdf"` | `"html"` | `"missing"`
+    pub kind: String,
+    pub target: String,
+    pub fragment: Option<String>,
+    pub html: Option<String>,
+    pub latex: Option<String>,
+    pub page: Option<i64>,
+    pub annot_quote: Option<String>,
+    pub annot_comment: Option<String>,
+    pub iframe_path: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Return value of `refresh_latex_tables`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct LatexTableRefreshResult {
+    pub updated_count: usize,
+    pub content: String,
 }
 
 // ------------------------------------------------------------------ rendered documents
@@ -356,11 +514,12 @@ mod tests {
         let old: Config = serde_json::from_str(r#"{"roots":[],"next_id":2,"theme":"dark","font_size":16,"sidebar_width":300}"#).unwrap();
         assert!(old.autosave && old.open_tabs.is_empty() && old.custom_themes.is_empty());
         assert_eq!((old.next_id, old.theme.as_str(), old.latex_engine.as_str()), (2, "dark", "auto"));
+        assert!(!old.adjacent_sidecars);
     }
 
     #[test]
     fn config_round_trips_with_custom_themes() {
-        let json = r##"{"roots":[{"id":3,"path":"/home/u/notes","name":"notes"}],"next_id":4,"theme":"custom:sepia","font_size":15,"sidebar_width":290,"autosave":false,"default_editor_mode":"split","open_tabs":[{"root":3,"path":"a/b.md"}],"latex_engine":"xelatex","custom_themes":[{"id":"sepia","name":"Sepia","base":"light","colors":{"--bg":"#f6f1e7"},"font_ui":"\"IBM Plex Sans\"","font_mono":null,"radius":8}]}"##;
+        let json = r##"{"roots":[{"id":3,"path":"/home/u/notes","name":"notes"}],"next_id":4,"theme":"custom:sepia","font_size":15,"sidebar_width":290,"autosave":false,"default_editor_mode":"split","open_tabs":[{"root":3,"path":"a/b.md"}],"latex_engine":"xelatex","custom_themes":[{"id":"sepia","name":"Sepia","base":"light","colors":{"--bg":"#f6f1e7"},"font_ui":"\"IBM Plex Sans\"","font_mono":null,"radius":8}],"adjacent_sidecars":false}"##;
         let c: Config = serde_json::from_str(json).unwrap();
         assert_eq!(c.custom_themes[0].colors["--bg"], "#f6f1e7");
         assert_eq!(c.custom_themes[0].radius, Some(8));
@@ -435,5 +594,75 @@ mod tests {
         assert_eq!(d.token, "t");
         let p: PptxPreview = serde_json::from_str(r#"{"slide_count":1,"width":9144000,"height":5143500,"slides":["<div/>"],"token":"t"}"#).unwrap();
         assert_eq!(p.slides.len(), 1);
+    }
+
+    #[test]
+    fn link_target_round_trips() {
+        let json = r#"{"path":"notes/alpha.md","name":"alpha.md","title":"Alpha Notes","ext":"md","kind":"markdown"}"#;
+        let t: LinkTarget = serde_json::from_str(json).unwrap();
+        assert_eq!(t.title, "Alpha Notes");
+        assert_eq!(serde_json::to_string(&t).unwrap(), json);
+    }
+
+    #[test]
+    fn phase3_link_and_graph_types_round_trip() {
+        let bl: Backlink = serde_json::from_str(
+            r#"{"src_path":"a.md","title":"A","snippet":"see [[b]]","fragment":"sec","kind":"wikilink"}"#,
+        )
+        .unwrap();
+        assert_eq!(bl.fragment.as_deref(), Some("sec"));
+
+        let rl: ResolvedLink = serde_json::from_str(r#"{"path":"notes/b.md","fragment":"intro"}"#).unwrap();
+        assert_eq!(rl.path, "notes/b.md");
+
+        let gd: GraphData = serde_json::from_str(
+            r#"{"nodes":[{"id":"a.md","path":"a.md","label":"A","ext":"md","tag_count":2,"degree":1}],"edges":[{"source":"a.md","target":"b.md","kind":"wikilink"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(gd.nodes[0].degree, 1);
+        assert_eq!(gd.edges[0].kind, "wikilink");
+
+        let rr: RenameResult = serde_json::from_str(r#"{"path":"notes/new.md","updated_links":3}"#).unwrap();
+        assert_eq!(rr.updated_links, 3);
+    }
+
+    #[test]
+    fn phase4_folder_view_types_round_trip() {
+        let json = r#"{"folder":"papers","rows":[{"path":"papers/a.pdf","name":"a.pdf","title":"Paper A","ext":"pdf","kind":"pdf","modified":10,"size":20,"favorite":true,"has_note":false,"tags":["ml"],"props":{"status":"read"},"prop_types":{"status":"string"},"page_count":12,"sheet_names":null,"slide_count":null}],"prop_keys":["status"],"all_tags":["ml"],"all_exts":["pdf"]}"#;
+        let res: FolderViewResult = serde_json::from_str(json).unwrap();
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0].page_count, Some(12));
+        assert_eq!(res.rows[0].props.get("status").map(String::as_str), Some("read"));
+        assert_eq!(serde_json::to_string(&res).unwrap(), json);
+    }
+
+    #[test]
+    fn phase5_types_round_trip() {
+        let ann: PdfAnnotation = serde_json::from_str(
+            r#"{"id":"a1","path":"p.pdf","page":2,"rect_json":"[]","quote":"q","comment":"c","color":"yellow","updated":1}"#,
+        )
+        .unwrap();
+        assert_eq!(ann.page, 2);
+
+        let emb: EmbedContent = serde_json::from_str(
+            r#"{"kind":"sheet","target":"d.xlsx","fragment":"S!A1:B2","html":"<table/>"}"#,
+        )
+        .unwrap();
+        assert_eq!(emb.kind, "sheet");
+
+        let ref_res: LatexTableRefreshResult =
+            serde_json::from_str(r#"{"updated_count":2,"content":"ok"}"#).unwrap();
+        assert_eq!(ref_res.updated_count, 2);
+    }
+
+    #[test]
+    fn phase6_search_result_faceted_fields_round_trip() {
+        let json = r#"{"root":1,"path":"paper.pdf","name":"paper.pdf","kind":"pdf","is_dir":false,"snippet":"<mark>euler</mark>","source":"note","match_kind":"annotation","page":4}"#;
+        let r: SearchResult = serde_json::from_str(json).unwrap();
+        assert_eq!(r.match_kind, "annotation");
+        assert_eq!(r.page, Some(4));
+        assert_eq!(r.sheet, None);
+        assert_eq!(r.line, None);
+        assert_eq!(serde_json::to_string(&r).unwrap(), json);
     }
 }

@@ -11,28 +11,26 @@
 //! They are declared in `viewers/mod.rs`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
 use leptos::html;
-use leptos::leptos_dom::helpers::{set_timeout_with_handle, window_event_listener_untyped, TimeoutHandle};
+use leptos::leptos_dom::helpers::{set_timeout_with_handle, TimeoutHandle};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use notedeck_types::{CompileResult, ExportResult, PdfLoc, SourceLoc};
 use serde_json::json;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{HtmlElement, HtmlTextAreaElement};
+use web_sys::HtmlElement;
 
-use super::common::TextareaFinder;
+use super::editor_bridge::{EditorCallbacks, EditorConfig, EditorDiag, EditorHandle};
+use super::latex_keys::LATEX_TOOLS;
+use super::latex_ui::{confirm_box, diag_error, toast, Chip, Diag, Problems, ProblemsPanel};
 use super::pdf::{pdf_api, PdfHandle, PdfSurface};
 use super::{FindCount, LocalFuture, ViewerApi, ViewerCtx};
-use crate::tauri::{invoke, invoke_bytes, invoke_unit, NoArgs};
+use crate::tauri::{invoke, invoke_bytes, invoke_unit, refresh_latex_tables, NoArgs};
 use crate::util::{base_name, icon, storage_get, storage_set};
-use super::latex_hl::Highlighter;
-use super::latex_keys::{apply_tool, handle_edit_key, line_of, line_start_offset, Caret, Edit, KeyAction, LATEX_TOOLS};
-use super::latex_ui::{confirm_box, diag_error, toast, Chip, Diag, Problems, ProblemsPanel};
 
 /// ms after the last keystroke before a quick compile.
 const QUICK_DELAY: u64 = 900;
@@ -337,7 +335,6 @@ struct EdState {
     last: Option<Last>,
     seq: u32,
     has_pdf: bool,
-    geom_key: String,
 }
 
 struct Ed {
@@ -346,15 +343,10 @@ struct Ed {
     job: Rc<RefCell<JobState>>,
     st: RefCell<EdState>,
     wrap_ref: NodeRef<html::Div>,
-    area_ref: NodeRef<html::Div>,
-    hl_ref: NodeRef<html::Div>,
-    hl_lines_ref: NodeRef<html::Div>,
-    ta_ref: NodeRef<html::Textarea>,
-    probe_ref: NodeRef<html::Textarea>,
+    editor_host_ref: NodeRef<html::Div>,
     preview_ref: NodeRef<html::Div>,
-    hlr: RefCell<Option<Highlighter>>,
+    editor: RefCell<Option<EditorHandle>>,
     timer: RefCell<Option<TimeoutHandle>>,
-    hl_queued: Cell<bool>,
     destroyed: Cell<bool>,
     inited: Cell<bool>,
     cleanup: RefCell<Vec<Box<dyn FnOnce()>>>,
@@ -364,192 +356,39 @@ struct Ed {
     wrap_on: RwSignal<bool>,
 }
 
-fn px(s: &str) -> f64 {
-    s.trim_end_matches("px").parse::<f64>().unwrap_or(0.0)
-}
-
 impl Ed {
-    fn ta(&self) -> Option<HtmlTextAreaElement> {
-        self.ta_ref.get_untracked()
-    }
-
     fn is_wrapping(&self) -> bool {
         self.wrap_on.get_untracked()
     }
 
-    fn value16(ta: &HtmlTextAreaElement) -> Vec<u16> {
-        ta.value().encode_utf16().collect()
-    }
-
-    fn selection(ta: &HtmlTextAreaElement) -> (usize, usize) {
-        let s = ta.selection_start().ok().flatten().unwrap_or(0) as usize;
-        let e = ta.selection_end().ok().flatten().unwrap_or(0) as usize;
-        (s, e)
-    }
-
-    // --- highlighting overlay
-
-    /// Stretch the overlay's lines by the tiny factor that makes their total height equal the
-    /// textarea's (both have a uniform pitch, so every line then lines up).
-    fn fit_height(&self) {
-        let (Some(ta), Some(lines)) = (self.ta(), self.hl_lines_ref.get_untracked()) else { return };
-        let Some(cs) = web_sys::window().and_then(|w| w.get_computed_style(&ta).ok().flatten()) else { return };
-        let pad = |name: &str| px(&cs.get_property_value(name).unwrap_or_default());
-        let ta_content = ta.scroll_height() as f64 - pad("padding-top") - pad("padding-bottom");
-        let last_h = lines.last_element_child().and_then(|e| e.dyn_into::<HtmlElement>().ok()).map_or(0, |e| e.offset_height());
-        let hl_content = (lines.unchecked_ref::<HtmlElement>().offset_height() - last_h) as f64;
-        let k = if hl_content > 0.0 { ta_content / hl_content } else { 1.0 };
-        let style = lines.unchecked_ref::<HtmlElement>().style();
-        if (k - 1.0).abs() < 0.02 {
-            let _ = style.set_property("transform", &format!("scaleY({k})"));
-        } else {
-            let _ = style.set_property("transform", "");
-        }
-    }
-
-    fn sync_scroll(&self) {
-        if let (Some(ta), Some(hl)) = (self.ta(), self.hl_ref.get_untracked()) {
-            hl.set_scroll_top(ta.scroll_top());
-            hl.set_scroll_left(ta.scroll_left());
-        }
-    }
-
-    fn paint(&self) {
-        self.hl_queued.set(false);
-        let Some(ta) = self.ta() else { return };
-        if let Some(h) = self.hlr.borrow_mut().as_mut() {
-            h.update(&ta.value());
-        }
-        self.fit_height();
-        self.sync_scroll();
-    }
-
-    fn queue_paint(self: &Rc<Self>) {
-        if self.hl_queued.get() || self.is_wrapping() {
-            return;
-        }
-        self.hl_queued.set(true);
-        let me = self.clone();
-        request_frame(move || me.paint());
-    }
-
-    /// Measure the textarea's real line pitch with a hidden probe textarea.
-    fn calibrate(&self) {
-        let (Some(probe), Some(hl)) = (self.probe_ref.get_untracked(), self.hl_ref.get_untracked()) else { return };
-        probe.set_value(&format!("{}a", "a\n".repeat(99)));
-        let h100 = probe.scroll_height() as f64;
-        probe.set_value(&format!("{}a", "a\n".repeat(999)));
-        let pitch = (probe.scroll_height() as f64 - h100) / 900.0;
-        probe.set_value("");
-        if pitch <= 0.0 || pitch.is_nan() {
-            return;
-        }
-        let style = hl.unchecked_ref::<HtmlElement>().style();
-        let _ = style.set_property("line-height", &format!("{pitch}px"));
-        let _ = style.set_property("--tex-lh", &format!("{pitch}px"));
-    }
-
-    fn sync_geometry(&self) {
-        let (Some(ta), Some(hl)) = (self.ta(), self.hl_ref.get_untracked()) else { return };
-        if !ta.is_connected() {
-            return;
-        }
-        let Some(cs) = web_sys::window().and_then(|w| w.get_computed_style(&ta).ok().flatten()) else { return };
-        let dpr = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio());
-        let key = format!(
-            "{dpr}|{}|{}|{}",
-            cs.get_property_value("font-size").unwrap_or_default(),
-            cs.get_property_value("line-height").unwrap_or_default(),
-            cs.get_property_value("font-family").unwrap_or_default()
-        );
-        let changed = {
-            let mut st = self.st.borrow_mut();
-            let c = st.geom_key != key;
-            if c {
-                st.geom_key = key;
-            }
-            c
-        };
-        if changed {
-            self.calibrate();
-        }
-        // Same viewport as the textarea's client area, so both scroll the same distance.
-        let style = hl.unchecked_ref::<HtmlElement>().style();
-        let _ = style.set_property("right", &format!("{}px", ta.offset_width() - ta.client_width()));
-        let _ = style.set_property("bottom", &format!("{}px", ta.offset_height() - ta.client_height()));
-        self.fit_height();
-        self.sync_scroll();
-    }
-
-    fn set_wrap(self: &Rc<Self>, on: bool) {
+    fn set_wrap(&self, on: bool) {
         self.wrap_on.set(on);
         storage_set("ndTexWrap", if on { "1" } else { "0" });
-        if !on {
-            let me = self.clone();
-            request_frame(move || {
-                me.paint();
-                me.sync_geometry();
-            });
+        if let Some(ed) = self.editor.borrow().as_ref() {
+            ed.set_wrap(on);
         }
     }
 
     fn goto_line(&self, line: u32) {
-        let Some(ta) = self.ta() else { return };
-        let v = Self::value16(&ta);
-        let off = line_start_offset(&v, line);
-        let end = v[off.min(v.len())..].iter().position(|u| *u == b'\n' as u16).map_or(v.len(), |p| off + p);
-        let fo = web_sys::FocusOptions::new();
-        fo.set_prevent_scroll(true);
-        let _ = ta.focus_with_options(&fo);
-        let _ = ta.set_selection_range(off as u32, end as u32);
-        let lh = web_sys::window()
-            .and_then(|w| w.get_computed_style(&ta).ok().flatten())
-            .and_then(|cs| cs.get_property_value("line-height").ok())
-            .map(|s| px(&s))
-            .filter(|p| *p > 0.0)
-            .unwrap_or(22.0);
-        // Measure the real offset of the line through the overlay.
-        let top = if self.is_wrapping() {
-            (line as f64 - 1.0) * lh
-        } else {
-            self.hlr
-                .borrow()
-                .as_ref()
-                .and_then(|h| h.line_el(line))
-                .and_then(|e| e.dyn_into::<HtmlElement>().ok())
-                .map_or((line as f64 - 1.0) * lh, |e| e.offset_top() as f64)
-        };
-        ta.set_scroll_top((top - ta.client_height() as f64 * 0.35).max(0.0) as i32);
+        if let Some(ed) = self.editor.borrow().as_ref() {
+            ed.reveal_line(line.max(1));
+        }
     }
 
     // --- editing
 
-    fn apply_edit(&self, ta: &HtmlTextAreaElement, e: &Edit) {
-        let mode = match e.caret {
-            Caret::End => "end",
-            Caret::Start => "start",
-        };
-        let _ = ta.set_range_text_with_start_and_end_and_mode(&e.text, e.start as u32, e.end as u32, mode);
-        if let Some((a, b)) = e.select {
-            let _ = ta.set_selection_range(a as u32, b as u32);
-        }
-    }
-
-    fn apply_tool_idx(self: &Rc<Self>, idx: usize) {
-        let Some(ta) = self.ta() else { return };
+    fn apply_tool_idx(&self, idx: usize) {
+        let Some(ed) = self.editor.borrow().clone() else { return };
         let Some(t) = LATEX_TOOLS.get(idx) else { return };
-        let v = Self::value16(&ta);
-        let (s, e) = Self::selection(&ta);
-        let edit = apply_tool(&v, s, e, t);
-        self.apply_edit(&ta, &edit);
-        let _ = ta.focus();
-        self.on_input();
+        let sel = ed.get_selection_text();
+        let body = if sel.is_empty() { t.ph } else { sel.as_str() };
+        let lead = if t.block { "\n" } else { "" };
+        ed.replace_selection(&format!("{lead}{}{body}{}", t.before, t.after));
+        ed.focus();
     }
 
-    fn on_input(self: &Rc<Self>) {
-        let Some(ta) = self.ta() else { return };
-        (self.ctx.on_dirty)(ta.value() != self.st.borrow().original);
-        self.queue_paint();
+    fn on_change(self: &Rc<Self>, value: &str) {
+        (self.ctx.on_dirty)(value != self.st.borrow().original);
         self.clear_timer();
         // A chapter compiled through its root only changes the PDF once saved.
         if !self.job.borrow().redirected {
@@ -571,58 +410,40 @@ impl Ed {
         }
     }
 
-    fn on_keydown(self: &Rc<Self>, e: web_sys::KeyboardEvent) {
-        let Some(ta) = self.ta() else { return };
-        let modk = e.ctrl_key() || e.meta_key();
-        let key = e.key();
-        if modk && key == "Enter" {
-            e.prevent_default();
-            e.stop_propagation();
-            let me = self.clone();
-            spawn_local(async move { me.compile(true).await });
-            return;
-        }
-        if modk && !e.shift_key() && key.to_lowercase() == "j" {
-            e.prevent_default();
-            self.sync_to_pdf();
-            return;
-        }
-        if modk && !e.shift_key() && !e.alt_key() {
-            let lower = key.to_lowercase();
-            let mut it = lower.chars();
-            if let (Some(c), None) = (it.next(), it.next()) {
-                if let Some(idx) = LATEX_TOOLS.iter().position(|t| t.key == Some(c)) {
-                    e.prevent_default();
-                    e.stop_propagation();
-                    self.apply_tool_idx(idx);
+    fn refresh_tables(self: &Rc<Self>) {
+        let me = self.clone();
+        spawn_local(async move {
+            let path = me.st.borrow().path.clone();
+            match refresh_latex_tables(me.ctx.root, &path).await {
+                Ok(res) => {
+                    if res.updated_count > 0 {
+                        if let Some(ed) = me.editor.borrow().as_ref() {
+                            ed.set_value(&res.content, true);
+                        }
+                        me.st.borrow_mut().original = res.content;
+                        (me.ctx.on_dirty)(false);
+                        let s = if res.updated_count == 1 { "" } else { "s" };
+                        toast(&format!("Refreshed {} linked table{s}", res.updated_count), "info");
+                        me.compile(true).await;
+                    } else {
+                        toast("No linked % notedeck:table blocks found", "info");
+                    }
                 }
+                Err(e) => toast(&format!("Refresh tables failed: {e}"), "error"),
             }
-            return;
-        }
-        let v = Self::value16(&ta);
-        let (s, en) = Self::selection(&ta);
-        match handle_edit_key(&key, modk || e.alt_key(), &v, s, en) {
-            KeyAction::None => {}
-            KeyAction::Move(p) => {
-                e.prevent_default();
-                let _ = ta.set_selection_range(p as u32, p as u32);
-            }
-            KeyAction::Edit(edit) => {
-                e.prevent_default();
-                self.apply_edit(&ta, &edit);
-                self.on_input();
-            }
-        }
+        });
     }
 
-    fn sync_to_pdf(self: &Rc<Self>) {
+    fn sync_line_to_pdf(&self, line: u32) {
         let Some(job) = self.job.borrow().job.clone() else { return };
-        let Some(ta) = self.ta() else { return };
-        let (s, _) = Self::selection(&ta);
-        let line = line_of(&Self::value16(&ta), s);
         let path = self.st.borrow().path.clone();
         let (root, pdf) = (self.ctx.root, self.pdf.clone());
         spawn_local(async move { forward_search(root, &pdf, &job, &path, line).await });
+    }
+
+    fn sync_to_pdf(&self) {
+        let line = self.editor.borrow().as_ref().map(|e| e.get_cursor_line()).unwrap_or(1);
+        self.sync_line_to_pdf(line);
     }
 
     // --- compile
@@ -634,8 +455,8 @@ impl Ed {
             st.seq += 1;
             st.seq
         };
-        let Some(ta) = self.ta() else { return };
-        let content = ta.value();
+        let Some(ed) = self.editor.borrow().clone() else { return };
+        let content = ed.get_value();
         let first = first_run_pending().await;
         self.chip.set("busy", if first { FIRST_RUN_TEXT } else if full { "Compiling…" } else { "Updating…" });
         let path = self.st.borrow().path.clone();
@@ -669,14 +490,20 @@ impl Ed {
         }
         self.problems.show(r.diagnostics.clone(), &r.log);
         let cur = self.st.borrow().path.clone();
-        let error_lines: HashSet<u32> = r
+        let cm_diags: Vec<EditorDiag> = r
             .diagnostics
             .iter()
-            .filter(|d| d.severity == "error" && d.path.as_ref().is_none_or(|p| *p == cur))
-            .filter_map(|d| d.line)
+            .filter(|d| d.path.as_ref().is_none_or(|p| *p == cur))
+            .filter_map(|d| {
+                Some(EditorDiag {
+                    line: Some(d.line?),
+                    severity: d.severity.clone(),
+                    message: d.message.clone(),
+                })
+            })
             .collect();
-        if let Some(h) = self.hlr.borrow_mut().as_mut() {
-            h.set_errors(error_lines);
+        if let Some(ed) = self.editor.borrow().as_ref() {
+            ed.set_diagnostics(&cm_diags);
         }
         let has_pdf = self.st.borrow().has_pdf;
         if r.has_pdf && (r.ok || !has_pdf) {
@@ -708,12 +535,12 @@ impl Ed {
     }
 
     async fn save(self: Rc<Self>) -> Result<bool, String> {
-        let ta = self.ta().ok_or("editor is closed")?;
-        let content = ta.value();
+        let ed = self.editor.borrow().clone().ok_or("editor is closed")?;
+        let content = ed.get_value();
         let path = self.st.borrow().path.clone();
         invoke_unit("write_text", &json!({ "root": self.ctx.root, "path": path, "content": content })).await?;
         self.st.borrow_mut().original = content.clone();
-        (self.ctx.on_dirty)(ta.value() != content);
+        (self.ctx.on_dirty)(ed.get_value() != content);
         // Skip the full compile when the quick one already settled this exact text.
         let skip = {
             let st = self.st.borrow();
@@ -728,59 +555,58 @@ impl Ed {
 
     // --- lifecycle
 
-    /// Runs once after the editor is in the document (needs layout for the geometry probes).
     fn init(self: &Rc<Self>, tries: u32) {
         if self.destroyed.get() || self.inited.get() {
             return;
         }
-        let (Some(ta), Some(lines), Some(preview)) = (self.ta(), self.hl_lines_ref.get_untracked(), self.preview_ref.get_untracked()) else {
+        let (Some(host), Some(preview)) = (self.editor_host_ref.get_untracked(), self.preview_ref.get_untracked()) else {
             if tries < 30 {
                 let me = self.clone();
                 request_frame(move || me.init(tries + 1));
             }
             return;
         };
-        if !ta.is_connected() && tries < 30 {
-            let me = self.clone();
-            request_frame(move || me.init(tries + 1));
-            return;
-        }
         self.inited.set(true);
-        *self.hlr.borrow_mut() = Some(Highlighter::new(lines.unchecked_into()));
 
-        // The coloured overlay must lay lines out exactly like the textarea. WebKit snaps
-        // textarea lines to whole device pixels (at 0.9 zoom a 25.2px line is drawn 24.44px tall)
-        // and wraps them by its own rules, which an ordinary element can't reproduce. So: no soft
-        // wrap while highlighting (lines scroll sideways; character advances match exactly), the
-        // line pitch is measured with a hidden probe textarea (`calibrate`), and `fit_height`
-        // removes sub-pixel drift. "Wrap" switches to the plain, wrapping textarea without colours.
-        {
-            let me = Rc::downgrade(self);
-            let cb = Closure::<dyn FnMut(js_sys::Array, web_sys::ResizeObserver)>::new(move |_, _| {
-                if let Some(me) = me.upgrade() {
-                    me.sync_geometry();
-                }
-            });
-            if let Ok(ro) = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()) {
-                ro.observe(&ta);
-                self.cleanup.borrow_mut().push(Box::new(move || {
-                    ro.disconnect();
-                    drop(cb);
-                }));
+        let initial_wrap = storage_get("ndTexWrap").as_deref() == Some("1");
+        self.wrap_on.set(initial_wrap);
+        let initial_text = self.st.borrow().original.clone();
+
+        let cfg = EditorConfig {
+            value: initial_text,
+            mode: "latex".into(),
+            lang: Some("tex".into()),
+            line_numbers: true,
+            wrap: initial_wrap,
+            read_only: false,
+            theme: self.ctx.theme.get_untracked(),
+        };
+
+        let me_chg = self.clone();
+        let me_save = self.clone();
+        let me_line = self.clone();
+        let cbs = EditorCallbacks {
+            on_change: Some(Rc::new(move |val: String| me_chg.on_change(&val))),
+            on_save: Some(Rc::new(move || {
+                let me = me_save.clone();
+                spawn_local(async move {
+                    let _ = me.save().await;
+                });
+            })),
+            on_line_click: Some(Rc::new(move |line: u32| me_line.sync_line_to_pdf(line))),
+            ..Default::default()
+        };
+
+        let ed = match EditorHandle::mount(host.unchecked_ref(), cfg, cbs) {
+            Ok(ed) => ed,
+            Err(e) => {
+                (self.ctx.set_status)(format!("Editor failed to load: {e}"));
+                return;
             }
-        }
-        for ev in ["resize", "nd-theme"] {
-            // A custom theme can change the mono font, and with it the line pitch.
-            let me = Rc::downgrade(self);
-            let h = window_event_listener_untyped(ev, move |_| {
-                if let Some(me) = me.upgrade() {
-                    me.sync_geometry();
-                }
-            });
-            self.cleanup.borrow_mut().push(Box::new(move || h.remove()));
-        }
+        };
+        *self.editor.borrow_mut() = Some(ed.clone());
 
-        // SyncTeX inverse search
+        // SyncTeX inverse search (Ctrl+click in the PDF)
         {
             let (me, me2) = (self.clone(), self.clone());
             let off = wire_inverse_search(
@@ -799,30 +625,21 @@ impl Ed {
             self.cleanup.borrow_mut().push(off);
         }
 
-        self.paint();
-        self.set_wrap(storage_get("ndTexWrap").as_deref() == Some("1"));
-        self.sync_geometry();
         {
             let me = self.clone();
             spawn_local(async move { me.compile(true).await });
         }
-        let _ = ta.focus();
-        self.register(&ta);
+        ed.focus();
+        self.register(&ed);
     }
 
-    fn register(self: &Rc<Self>, ta: &HtmlTextAreaElement) {
-        let finder = TextareaFinder::new(ta.clone());
-        let f = finder.clone();
-        let cbk = self.ctx.on_find_count.clone();
-        let find: Rc<dyn Fn(String, bool, bool) -> LocalFuture<FindCount>> = Rc::new(move |q, fwd, again| {
-            let c = f.find(&q, fwd, again);
-            cbk(c);
-            Box::pin(async move { c })
+    fn register(self: &Rc<Self>, ed: &EditorHandle) {
+        let ed_find = ed.clone();
+        let find: Rc<dyn Fn(String, bool, bool) -> LocalFuture<FindCount>> = Rc::new(move |_q, _fwd, _again| {
+            ed_find.open_search();
+            Box::pin(async move { FindCount::default() })
         });
-        let cbk = self.ctx.on_find_count.clone();
-        let clear: Rc<dyn Fn()> = Rc::new(move || {
-            cbk(finder.clear());
-        });
+        let clear: Rc<dyn Fn()> = Rc::new(|| {});
         let me = self.clone();
         let save: Rc<dyn Fn() -> LocalFuture<Result<bool, String>>> = Rc::new(move || {
             let me = me.clone();
@@ -848,6 +665,9 @@ impl Ed {
         self.clear_timer();
         for f in self.cleanup.borrow_mut().drain(..) {
             f();
+        }
+        if let Some(ed) = self.editor.borrow_mut().take() {
+            ed.destroy();
         }
         cancel_job(self.job.borrow().job.clone());
         self.pdf.destroy();
@@ -913,18 +733,13 @@ fn LatexEditorBody(ctx: ViewerCtx, text: String) -> impl IntoView {
     let ed = Rc::new(Ed {
         pdf: pdf.clone(),
         job: Rc::new(RefCell::new(JobState { main: ctx.path.clone(), ..Default::default() })),
-        st: RefCell::new(EdState { path: ctx.path.clone(), original: text.clone(), last: None, seq: 0, has_pdf: false, geom_key: String::new() }),
+        st: RefCell::new(EdState { path: ctx.path.clone(), original: text, last: None, seq: 0, has_pdf: false }),
         ctx: ctx.clone(),
         wrap_ref: NodeRef::new(),
-        area_ref: NodeRef::new(),
-        hl_ref: NodeRef::new(),
-        hl_lines_ref: NodeRef::new(),
-        ta_ref: NodeRef::new(),
-        probe_ref: NodeRef::new(),
+        editor_host_ref: NodeRef::new(),
         preview_ref: NodeRef::new(),
-        hlr: RefCell::new(None),
+        editor: RefCell::new(None),
         timer: RefCell::new(None),
-        hl_queued: Cell::new(false),
         destroyed: Cell::new(false),
         inited: Cell::new(false),
         cleanup: RefCell::new(Vec::new()),
@@ -934,14 +749,16 @@ fn LatexEditorBody(ctx: ViewerCtx, text: String) -> impl IntoView {
         wrap_on: RwSignal::new(false),
     });
 
-    // Re-measure when the theme changes (custom themes can change the mono font).
+    // React to theme changes.
     {
         let me = Rc::downgrade(&ed);
         let theme = ctx.theme;
         Effect::new(move |_| {
-            let _ = theme.get();
+            let t = theme.get();
             if let Some(me) = me.upgrade() {
-                request_frame(move || me.sync_geometry());
+                if let Some(ed) = me.editor.borrow().as_ref() {
+                    ed.set_theme(&t);
+                }
             }
         });
     }
@@ -987,13 +804,29 @@ fn LatexEditorBody(ctx: ViewerCtx, text: String) -> impl IntoView {
         })
         .collect_view();
 
-    let (e_in, e_key, e_click, e_scroll, e_comp, e_sync, e_wrap, e_drag) =
-        (ed.clone(), ed.clone(), ed.clone(), ed.clone(), ed.clone(), ed.clone(), ed.clone(), ed.clone());
+    let (e_comp, e_sync, e_wrap, e_drag, e_key, e_tbl) =
+        (ed.clone(), ed.clone(), ed.clone(), ed.clone(), ed.clone(), ed.clone());
     let wrap_on = ed.wrap_on;
     let chip_view = ed.chip.view();
 
     view! {
-        <div class="split tex-split" node_ref=ed.wrap_ref>
+        <div
+            class="split tex-split"
+            node_ref=ed.wrap_ref
+            on:keydown:capture=move |e: web_sys::KeyboardEvent| {
+                let modk = e.ctrl_key() || e.meta_key();
+                if modk && e.key() == "Enter" {
+                    e.prevent_default();
+                    e.stop_propagation();
+                    let me = e_key.clone();
+                    spawn_local(async move { me.compile(true).await });
+                } else if modk && !e.shift_key() && e.key().to_lowercase() == "j" {
+                    e.prevent_default();
+                    e.stop_propagation();
+                    e_key.sync_to_pdf();
+                }
+            }
+        >
             <div class="split-edit">
                 <div class="edit-tools">
                     {tools}
@@ -1003,9 +836,9 @@ fn LatexEditorBody(ctx: ViewerCtx, text: String) -> impl IntoView {
                         class:active=move || wrap_on.get()
                         title=move || {
                             if wrap_on.get() {
-                                "Wrapping long lines (no colours). Click for coloured, unwrapped lines."
+                                "Disable line wrapping"
                             } else {
-                                "Wrap long lines (shows plain text)"
+                                "Wrap long lines"
                             }
                         }
                         on:click=move |_| {
@@ -1014,6 +847,11 @@ fn LatexEditorBody(ctx: ViewerCtx, text: String) -> impl IntoView {
                         }
                     >"Wrap"</button>
                     {chip_view}
+                    <button
+                        class="icon-btn tex-btn"
+                        title="Refresh linked % notedeck:table blocks from Excel/CSV"
+                        on:click=move |_| e_tbl.refresh_tables()
+                    >"Tables"</button>
                     <button class="icon-btn" title="Show this line in the PDF (Ctrl+J)" inner_html=icon("arrowRight", "") on:click=move |_| e_sync.sync_to_pdf()></button>
                     <button
                         class="btn small primary"
@@ -1024,28 +862,7 @@ fn LatexEditorBody(ctx: ViewerCtx, text: String) -> impl IntoView {
                         }
                     >"Compile"</button>
                 </div>
-                <div class="tex-edit-area" class:wrap=move || wrap_on.get() node_ref=ed.area_ref>
-                    <div class="tex-hl" aria-hidden="true" node_ref=ed.hl_ref>
-                        <div class="tex-hl-lines" node_ref=ed.hl_lines_ref></div>
-                    </div>
-                    <textarea
-                        class="editor tex-input"
-                        spellcheck="false"
-                        autocomplete="off"
-                        autocapitalize="off"
-                        node_ref=ed.ta_ref
-                        prop:value=text
-                        on:input=move |_| e_in.on_input()
-                        on:keydown:capture=move |e| e_key.on_keydown(e)
-                        on:click:capture=move |e: web_sys::MouseEvent| {
-                            if e.ctrl_key() || e.meta_key() {
-                                e_click.sync_to_pdf()
-                            }
-                        }
-                        on:scroll=move |_| e_scroll.sync_scroll()
-                    ></textarea>
-                    <textarea class="editor tex-input tex-probe" tabindex="-1" aria-hidden="true" node_ref=ed.probe_ref></textarea>
-                </div>
+                <div class="tex-edit-area editor nd-cm-host" node_ref=ed.editor_host_ref></div>
                 <ProblemsPanel state=ed.problems on_pick=on_pick/>
             </div>
             <div

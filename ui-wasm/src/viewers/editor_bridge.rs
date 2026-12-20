@@ -1,0 +1,272 @@
+//! CodeMirror 6 editor bridge (`window.NoteDeckEditor` via `editor_glue.js`).
+//!
+//! Mirrors the `pdf_glue.js` / `pdf.rs` pattern so closures passed to JS stay owned by
+//! `EditorHandle` and are dropped cleanly when `destroy()` runs in `on_cleanup`.
+
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use notedeck_types::LinkTarget;
+use serde::Serialize;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::future_to_promise;
+
+use super::LocalFuture;
+
+#[wasm_bindgen(module = "/src/viewers/editor_glue.js")]
+extern "C" {
+    type EditorCore;
+
+    #[wasm_bindgen(constructor, catch)]
+    fn new(container: &web_sys::Element, opts: &JsValue) -> Result<EditorCore, JsValue>;
+    #[wasm_bindgen(method, js_name = getValue)]
+    fn get_value(this: &EditorCore) -> String;
+    #[wasm_bindgen(method, js_name = setValue)]
+    fn set_value(this: &EditorCore, v: &str, preserve_cursor: bool);
+    #[wasm_bindgen(method, js_name = setMode)]
+    fn set_mode(this: &EditorCore, mode: &str);
+    #[wasm_bindgen(method, js_name = setWrap)]
+    fn set_wrap(this: &EditorCore, wrap: bool);
+    #[wasm_bindgen(method, js_name = setTheme)]
+    fn set_theme(this: &EditorCore, theme: &str);
+    #[wasm_bindgen(method)]
+    fn focus(this: &EditorCore);
+    #[wasm_bindgen(method, js_name = revealLine)]
+    fn reveal_line(this: &EditorCore, line: u32);
+    #[wasm_bindgen(method, js_name = getCursorLine)]
+    fn get_cursor_line(this: &EditorCore) -> u32;
+    #[wasm_bindgen(method, js_name = getSelectionText)]
+    fn get_selection_text(this: &EditorCore) -> String;
+    #[wasm_bindgen(method, js_name = replaceSelection)]
+    fn replace_selection(this: &EditorCore, text: &str);
+    #[wasm_bindgen(method, js_name = openSearch)]
+    fn open_search(this: &EditorCore);
+    #[wasm_bindgen(method, js_name = setDiagnostics)]
+    fn set_diagnostics(this: &EditorCore, items: &JsValue);
+    #[wasm_bindgen(method)]
+    fn destroy(this: &EditorCore);
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct EditorDiag {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Default)]
+pub struct EditorCallbacks {
+    pub on_change: Option<Rc<dyn Fn(String)>>,
+    pub on_save: Option<Rc<dyn Fn()>>,
+    pub on_find: Option<Rc<dyn Fn()>>,
+    pub on_toggle_mode: Option<Rc<dyn Fn()>>,
+    pub on_open_link: Option<Rc<dyn Fn(String)>>,
+    pub on_query_links: Option<Rc<dyn Fn(String) -> LocalFuture<Vec<LinkTarget>>>>,
+    pub on_line_click: Option<Rc<dyn Fn(u32)>>,
+    pub on_stage_html: Option<Rc<dyn Fn(String) -> LocalFuture<String>>>,
+    pub on_release_html: Option<Rc<dyn Fn(String)>>,
+}
+
+pub struct EditorConfig {
+    pub value: String,
+    pub mode: String,
+    pub lang: Option<String>,
+    pub line_numbers: bool,
+    pub wrap: bool,
+    pub read_only: bool,
+    pub theme: String,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            value: String::new(),
+            mode: "live".into(),
+            lang: None,
+            line_numbers: false,
+            wrap: true,
+            read_only: false,
+            theme: "dark".into(),
+        }
+    }
+}
+
+struct Inner {
+    core: RefCell<Option<EditorCore>>,
+    keep: RefCell<Vec<Box<dyn Any>>>,
+    destroyed: Cell<bool>,
+}
+
+/// Cheaply cloneable handle to one mounted `NoteDeckEditor` instance.
+#[derive(Clone)]
+pub struct EditorHandle(Rc<Inner>);
+
+impl EditorHandle {
+    pub fn mount(
+        container: &web_sys::Element,
+        cfg: EditorConfig,
+        cbs: EditorCallbacks,
+    ) -> Result<Self, String> {
+        let opts = js_sys::Object::new();
+        let set = |k: &str, v: JsValue| {
+            let _ = js_sys::Reflect::set(&opts, &JsValue::from_str(k), &v);
+        };
+        set("value", JsValue::from_str(&cfg.value));
+        set("mode", JsValue::from_str(&cfg.mode));
+        if let Some(lang) = cfg.lang {
+            set("lang", JsValue::from_str(&lang));
+        }
+        set("lineNumbers", JsValue::from_bool(cfg.line_numbers));
+        set("wrap", JsValue::from_bool(cfg.wrap));
+        set("readOnly", JsValue::from_bool(cfg.read_only));
+        set("theme", JsValue::from_str(&cfg.theme));
+
+        let mut keep: Vec<Box<dyn Any>> = Vec::new();
+
+        if let Some(f) = cbs.on_change {
+            let cb = Closure::<dyn FnMut(String)>::new(move |v: String| f(v));
+            set("onChange", cb.as_ref().clone());
+            keep.push(Box::new(cb));
+        }
+        if let Some(f) = cbs.on_save {
+            let cb = Closure::<dyn FnMut()>::new(move || f());
+            set("onSave", cb.as_ref().clone());
+            keep.push(Box::new(cb));
+        }
+        if let Some(f) = cbs.on_find {
+            let cb = Closure::<dyn FnMut()>::new(move || f());
+            set("onFind", cb.as_ref().clone());
+            keep.push(Box::new(cb));
+        }
+        if let Some(f) = cbs.on_toggle_mode {
+            let cb = Closure::<dyn FnMut()>::new(move || f());
+            set("onToggleMode", cb.as_ref().clone());
+            keep.push(Box::new(cb));
+        }
+        if let Some(f) = cbs.on_open_link {
+            let cb = Closure::<dyn FnMut(String)>::new(move |target: String| f(target));
+            set("onOpenLink", cb.as_ref().clone());
+            keep.push(Box::new(cb));
+        }
+        if let Some(f) = cbs.on_query_links {
+            let cb = Closure::<dyn FnMut(String) -> js_sys::Promise>::new(move |query: String| {
+                let fut = f(query);
+                future_to_promise(async move {
+                    let items = fut.await;
+                    let ser = serde_wasm_bindgen::Serializer::json_compatible();
+                    items.serialize(&ser).map_err(|e| JsValue::from_str(&e.to_string()))
+                })
+            });
+            set("onQueryLinks", cb.as_ref().clone());
+            keep.push(Box::new(cb));
+        }
+        if let Some(f) = cbs.on_line_click {
+            let cb = Closure::<dyn FnMut(u32)>::new(move |line: u32| f(line));
+            set("onLineClick", cb.as_ref().clone());
+            keep.push(Box::new(cb));
+        }
+        if let Some(f) = cbs.on_stage_html {
+            let cb = Closure::<dyn FnMut(String) -> js_sys::Promise>::new(move |html: String| {
+                let fut = f(html);
+                future_to_promise(async move { Ok(JsValue::from_str(&fut.await)) })
+            });
+            set("onStageHtml", cb.as_ref().clone());
+            keep.push(Box::new(cb));
+        }
+        if let Some(f) = cbs.on_release_html {
+            let cb = Closure::<dyn FnMut(String)>::new(move |url: String| f(url));
+            set("onReleaseHtml", cb.as_ref().clone());
+            keep.push(Box::new(cb));
+        }
+
+        let core = EditorCore::new(container, &opts.into())
+            .map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))?;
+
+        Ok(Self(Rc::new(Inner {
+            core: RefCell::new(Some(core)),
+            keep: RefCell::new(keep),
+            destroyed: Cell::new(false),
+        })))
+    }
+
+    pub fn get_value(&self) -> String {
+        self.0.core.borrow().as_ref().map(|c| c.get_value()).unwrap_or_default()
+    }
+
+    pub fn set_value(&self, v: &str, preserve_cursor: bool) {
+        if let Some(c) = self.0.core.borrow().as_ref() {
+            c.set_value(v, preserve_cursor);
+        }
+    }
+
+    pub fn set_mode(&self, mode: &str) {
+        if let Some(c) = self.0.core.borrow().as_ref() {
+            c.set_mode(mode);
+        }
+    }
+
+    pub fn set_wrap(&self, wrap: bool) {
+        if let Some(c) = self.0.core.borrow().as_ref() {
+            c.set_wrap(wrap);
+        }
+    }
+
+    pub fn set_theme(&self, theme: &str) {
+        if let Some(c) = self.0.core.borrow().as_ref() {
+            c.set_theme(theme);
+        }
+    }
+
+    pub fn focus(&self) {
+        if let Some(c) = self.0.core.borrow().as_ref() {
+            c.focus();
+        }
+    }
+
+    pub fn reveal_line(&self, line: u32) {
+        if let Some(c) = self.0.core.borrow().as_ref() {
+            c.reveal_line(line);
+        }
+    }
+
+    pub fn get_cursor_line(&self) -> u32 {
+        self.0.core.borrow().as_ref().map(|c| c.get_cursor_line()).unwrap_or(1)
+    }
+
+    pub fn get_selection_text(&self) -> String {
+        self.0.core.borrow().as_ref().map(|c| c.get_selection_text()).unwrap_or_default()
+    }
+
+    pub fn replace_selection(&self, text: &str) {
+        if let Some(c) = self.0.core.borrow().as_ref() {
+            c.replace_selection(text);
+        }
+    }
+
+    pub fn open_search(&self) {
+        if let Some(c) = self.0.core.borrow().as_ref() {
+            c.open_search();
+        }
+    }
+
+    pub fn set_diagnostics(&self, items: &[EditorDiag]) {
+        if let Some(c) = self.0.core.borrow().as_ref() {
+            let ser = serde_wasm_bindgen::Serializer::json_compatible();
+            if let Ok(val) = items.serialize(&ser) {
+                c.set_diagnostics(&val);
+            }
+        }
+    }
+
+    pub fn destroy(&self) {
+        if self.0.destroyed.replace(true) {
+            return;
+        }
+        if let Some(c) = self.0.core.borrow_mut().take() {
+            c.destroy();
+        }
+        self.0.keep.borrow_mut().clear();
+    }
+}
