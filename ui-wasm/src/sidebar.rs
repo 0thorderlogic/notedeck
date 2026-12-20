@@ -47,6 +47,12 @@ pub fn Sidebar() -> impl IntoView {
             <div class="side-head">
                 <div class="brand"><img src="icon.png" alt=""/><span>"NoteDeck"</span></div>
                 <div class="side-head-actions">
+                    <button id="btn-graph-view" class="icon-btn" title="Link Graph" on:click=move |_| {
+                        store.viewer_class.set("viewer kind-graph".into());
+                        store.main.set(crate::state::MainView::Graph);
+                    }>
+                        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" inner_html=r##"<circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.1 16.2 15.9 7.8M8.5 18h7M18 8.5v7"/>"##></svg>
+                    </button>
                     <button id="btn-collapse-sidebar" class="icon-btn" title="Toggle sidebar (Ctrl+\\)" on:click=move |_| store.toggle_sidebar()>
                         {icon_view("panelLeft", "")}
                     </button>

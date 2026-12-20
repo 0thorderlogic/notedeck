@@ -40,7 +40,7 @@ pub fn watch(app: AppHandle, root_id: u32, root: PathBuf, db: Db) -> Option<Watc
         let mut changed = false;
         for ev in events {
             let Some(rel) = to_rel(&root_cb, &ev.path) else { continue };
-            if rel.is_empty() || rel.split('/').any(should_skip_name) {
+            if rel.is_empty() || rel.split('/').any(should_skip_name) || crate::meta_sync::is_adjacent_sidecar(&ev.path) {
                 continue;
             }
             changed = true;

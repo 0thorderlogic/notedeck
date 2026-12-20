@@ -40,6 +40,9 @@ fn on_key(store: Store, e: web_sys::KeyboardEvent) {
         }
         return;
     }
+    if e.default_prevented() {
+        return;
+    }
     let ctrl = e.ctrl_key() || e.meta_key();
     let k = e.key().to_lowercase();
     let in_editor = {

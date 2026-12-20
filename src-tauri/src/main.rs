@@ -4,10 +4,13 @@
 mod commands;
 mod convert;
 mod db;
+mod embeds;
 mod indexer;
 mod latex;
 mod library;
+mod links;
 mod markdown;
+mod meta_sync;
 mod protocol;
 mod docx;
 mod pptx;
@@ -15,6 +18,7 @@ mod sheets;
 mod synctex;
 mod theme;
 mod state;
+mod views;
 mod watcher;
 
 use tauri::Manager;
@@ -101,6 +105,19 @@ fn main() {
         commands::touch_recent,
         commands::overview,
         commands::files_with_tag,
+        commands::list_link_targets,
+        commands::get_backlinks,
+        commands::resolve_link,
+        commands::get_graph_data,
+        commands::query_folder_view,
+        commands::update_note_property,
+        commands::resolve_embed,
+        commands::list_pdf_annotations,
+        commands::add_pdf_annotation,
+        commands::update_pdf_annotation,
+        commands::delete_pdf_annotation,
+        commands::sheet_range_to_latex,
+        commands::refresh_latex_tables,
         commands::reindex,
         debug_log,
     ]);
@@ -161,6 +178,19 @@ fn main() {
         commands::touch_recent,
         commands::overview,
         commands::files_with_tag,
+        commands::list_link_targets,
+        commands::get_backlinks,
+        commands::resolve_link,
+        commands::get_graph_data,
+        commands::query_folder_view,
+        commands::update_note_property,
+        commands::resolve_embed,
+        commands::list_pdf_annotations,
+        commands::add_pdf_annotation,
+        commands::update_pdf_annotation,
+        commands::delete_pdf_annotation,
+        commands::sheet_range_to_latex,
+        commands::refresh_latex_tables,
         commands::reindex,
     ]);
 

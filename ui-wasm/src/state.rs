@@ -41,6 +41,7 @@ pub enum MainView {
     Home,
     Folder,
     Tag(String),
+    Graph,
     File(u64),
     Missing(String),
 }
@@ -71,6 +72,10 @@ pub struct SearchRow {
     pub snippet: Option<String>,
     pub source: String,
     pub section: &'static str,
+    pub match_kind: String,
+    pub page: Option<i64>,
+    pub sheet: Option<String>,
+    pub line: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

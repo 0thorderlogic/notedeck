@@ -8,10 +8,11 @@ use serde_json::json;
 use wasm_bindgen::JsCast;
 
 use crate::state::{use_store, Current, Store};
-use crate::tauri::invoke;
+use crate::tauri::{delete_pdf_annotation, get_backlinks, invoke, list_pdf_annotations, update_pdf_annotation};
 use crate::util::{
-    add_listener, base_name, body_class, icon_view, query, set_root_var, spawn, storage_set, time_hm, timeout, toast,
+    add_listener, base_name, body_class, icon_view, query, set_root_var, spawn, storage_set, time_hm, timeout, toast, toast_err,
 };
+use notedeck_types::{Backlink, PdfAnnotation};
 
 impl Store {
     /// The drawer is shown for an open file while notes are switched on.
@@ -108,6 +109,50 @@ impl Store {
 #[component]
 pub fn NotesDrawer() -> impl IntoView {
     let store = use_store();
+    let backlinks: RwSignal<Vec<Backlink>> = RwSignal::new(Vec::new());
+    let backlinks_loading: RwSignal<bool> = RwSignal::new(false);
+    let pdf_annots: RwSignal<Vec<PdfAnnotation>> = RwSignal::new(Vec::new());
+    let annot_reload: RwSignal<u64> = RwSignal::new(0);
+
+    let is_pdf_target = move || {
+        store.notes_target.with(|t| {
+            t.as_ref().is_some_and(|(_, p)| p.to_ascii_lowercase().ends_with(".pdf"))
+        })
+    };
+
+    // Refresh backlinks whenever the open file changes or the drawer is opened.
+    Effect::new(move |_| {
+        let open = store.notes_open.get();
+        let target = store.notes_target.get();
+        let _tick = annot_reload.get();
+        if !open {
+            return;
+        }
+        let Some((root, path)) = target else {
+            backlinks.set(Vec::new());
+            pdf_annots.set(Vec::new());
+            return;
+        };
+        backlinks_loading.set(true);
+        let expected = (root, path.clone());
+        let is_pdf = path.to_ascii_lowercase().ends_with(".pdf");
+        spawn(async move {
+            let res = get_backlinks(root, &path).await.unwrap_or_default();
+            if store.notes_target.get_untracked().as_ref() == Some(&expected) {
+                backlinks.set(res);
+                backlinks_loading.set(false);
+            }
+            if is_pdf {
+                let annots = list_pdf_annotations(root, &path).await.unwrap_or_default();
+                if store.notes_target.get_untracked().as_ref() == Some(&expected) {
+                    pdf_annots.set(annots);
+                }
+            } else {
+                pdf_annots.set(Vec::new());
+            }
+        });
+    });
+
     let set_preview = move |on: bool| {
         store.notes_preview.set(on);
         if on {
@@ -169,6 +214,136 @@ pub fn NotesDrawer() -> impl IntoView {
                     hidden=move || store.notes_preview.get()
                     prop:value=move || store.notes_body.get() on:input=on_input></textarea>
                 <div id="notes-preview" class="notes-preview" hidden=move || !store.notes_preview.get() inner_html=move || store.notes_html.get()></div>
+            </div>
+            {move || is_pdf_target().then(|| view! {
+                <div class="notes-annots">
+                    <div class="notes-backlinks-head">
+                        <strong>"PDF Highlights"</strong>
+                        <span class="notes-bl-count">{move || pdf_annots.with(|a| a.len())}</span>
+                    </div>
+                    <div class="notes-backlinks-list">
+                        {move || {
+                            let items = pdf_annots.get();
+                            if items.is_empty() {
+                                return view! { <div class="notes-bl-empty">"No highlights yet."</div> }.into_any();
+                            }
+                            items.into_iter().map(|a| {
+                                let id_del = a.id.clone();
+                                let id_upd = a.id.clone();
+                                let id_col = a.id.clone();
+                                let color = a.color.clone();
+                                let color_u = a.color.clone();
+                                let color_sel = a.color.clone();
+                                let comment_col = a.comment.clone();
+                                let orig_c = a.comment.clone();
+                                let page_num = a.page.max(1) as u32;
+                                let page_lbl = format!("p. {}", a.page);
+                                view! {
+                                    <div class="notes-annot-item">
+                                        <div class="notes-bl-row">
+                                            <span class="notes-annot-dot" style=format!("background: {color};")></span>
+                                            <button class="notes-annot-jump" title="Jump to page" on:click=move |_| {
+                                                if let Some(go) = store.viewer.get_value().and_then(|v| v.goto_line) {
+                                                    go(page_num);
+                                                }
+                                            }>{page_lbl}</button>
+                                            <select class="notes-annot-color" aria-label="Highlight color"
+                                                prop:value=color_sel
+                                                on:change=move |ev| {
+                                                    let next_col = event_target_value(&ev);
+                                                    let Some((root, _)) = store.notes_target.get_untracked() else { return };
+                                                    let id = id_col.clone();
+                                                    let cm = comment_col.clone();
+                                                    spawn(async move {
+                                                        if let Err(e) = update_pdf_annotation(root, &id, &cm, &next_col).await {
+                                                            toast_err(e);
+                                                        } else {
+                                                            annot_reload.update(|t| *t += 1);
+                                                        }
+                                                    });
+                                                }>
+                                                <option value="yellow">"Yellow"</option>
+                                                <option value="green">"Green"</option>
+                                                <option value="blue">"Blue"</option>
+                                                <option value="pink">"Pink"</option>
+                                            </select>
+                                            <button class="notes-annot-del" title="Delete highlight" on:click=move |_| {
+                                                let Some((root, _)) = store.notes_target.get_untracked() else { return };
+                                                let id = id_del.clone();
+                                                spawn(async move {
+                                                    if let Err(e) = delete_pdf_annotation(root, &id).await {
+                                                        toast_err(e);
+                                                    } else {
+                                                        annot_reload.update(|t| *t += 1);
+                                                    }
+                                                });
+                                            }>"\u{00d7}"</button>
+                                        </div>
+                                        {(!a.quote.is_empty()).then(|| view! { <div class="notes-annot-quote">{a.quote}</div> })}
+                                        <input class="fdb-cell-input notes-annot-comment" placeholder="Add comment\u{2026}"
+                                            value=a.comment
+                                            on:blur=move |ev| {
+                                                let next = event_target_value(&ev);
+                                                if next == orig_c {
+                                                    return;
+                                                }
+                                                let Some((root, _)) = store.notes_target.get_untracked() else { return };
+                                                let id = id_upd.clone();
+                                                let c = color_u.clone();
+                                                spawn(async move {
+                                                    if let Err(e) = update_pdf_annotation(root, &id, &next, &c).await {
+                                                        toast_err(e);
+                                                    } else {
+                                                        annot_reload.update(|t| *t += 1);
+                                                    }
+                                                });
+                                            }/>
+                                    </div>
+                                }
+                            }).collect_view().into_any()
+                        }}
+                    </div>
+                </div>
+            })}
+            <div class="notes-backlinks">
+                <div class="notes-backlinks-head">
+                    <strong>"Backlinks"</strong>
+                    <span class="notes-bl-count">{move || backlinks.with(|b| b.len())}</span>
+                </div>
+                <div class="notes-backlinks-list">
+                    {move || {
+                        if backlinks_loading.get() {
+                            return view! { <div class="notes-bl-empty">"Loading\u{2026}"</div> }.into_any();
+                        }
+                        let items = backlinks.get();
+                        if items.is_empty() {
+                            return view! { <div class="notes-bl-empty">"No linked mentions yet."</div> }.into_any();
+                        }
+                        items.into_iter().map(|b| {
+                            let src = b.src_path.clone();
+                            let title = if b.title.is_empty() { base_name(&b.src_path).to_string() } else { b.title };
+                            let kind = if b.kind.is_empty() { "link".to_string() } else { b.kind };
+                            let snippet = b.snippet;
+                            let on_click = move |_| {
+                                if let Some((root, _)) = store.notes_target.get_untracked() {
+                                    let p = src.clone();
+                                    spawn(async move { store.open_entry(root, &p, None).await });
+                                }
+                            };
+                            view! {
+                                <button class="notes-bl-item" title=b.src_path.clone() on:click=on_click>
+                                    <div class="notes-bl-row">
+                                        <span class="notes-bl-title">{title}</span>
+                                        <span class="notes-bl-badge">{kind}</span>
+                                    </div>
+                                    {(!snippet.is_empty()).then(|| view! {
+                                        <div class="notes-bl-snippet">{snippet}</div>
+                                    })}
+                                </button>
+                            }
+                        }).collect_view().into_any()
+                    }}
+                </div>
             </div>
             <div class="notes-foot"><span id="notes-status">{move || store.notes_status.get()}</span><span>"Markdown"</span></div>
         </aside>
