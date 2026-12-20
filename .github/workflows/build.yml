@@ -57,6 +57,16 @@ jobs:
         working-directory: src-tauri
         run: cargo tauri build --bundles msi,nsis
 
+      # The release job needs this job, so a failing test on either platform stops the release.
+      # One command per step: a Windows step only reports its last command's exit code.
+      - name: Test
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Test shared types
+        working-directory: crates/notedeck-types
+        run: cargo test
+
       - uses: actions/upload-artifact@v4
         with:
           name: notedeck-${{ runner.os }}
@@ -66,8 +76,8 @@ jobs:
             src-tauri/target/release/bundle/msi/*.msi
             src-tauri/target/release/bundle/nsis/*.exe
 
-  # A pushed v* tag publishes a GitHub Release with every installer attached.
-  # Manual runs (workflow_dispatch) only upload the artifacts above.
+  # Pushing a v* tag is all a release takes: build, test, then this job publishes a GitHub
+  # Release with every installer attached. Manual runs (workflow_dispatch) stop before it.
   release:
     needs: build
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

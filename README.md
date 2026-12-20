@@ -249,9 +249,10 @@ and `cargo tauri build` inside `src-tauri`. The `.msi` and `.exe` installers are
 
 ### Releases
 
-`.github/workflows/build.yml` builds the Linux and Windows installers on GitHub Actions. Pushing a
-`v*` tag (for example `git tag v0.3.0 && git push origin v0.3.0`) also publishes a GitHub Release with
-all four installers attached; a manual run from the *Actions* tab only builds them.
+`.github/workflows/build.yml` builds the Linux and Windows installers on GitHub Actions and runs the
+tests on both. Pushing a `v*` tag (for example `git tag v0.4.0 && git push origin v0.4.0`) is all a
+release takes: if the build and tests pass, the same run publishes a GitHub Release with all four
+installers attached. A manual run from the *Actions* tab only builds and tests.
 
 LibreOffice is optional. It's only used for the old/OpenDocument formats and the
 high-fidelity PowerPoint preview.
