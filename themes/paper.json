@@ -13,7 +13,7 @@
     "borderStrong": "#d3c9ba",
     "accent": "#8a4b2a",
     "accentText": "#ffffff",
-    "accentSoft": "rgba(138, 75, 42, 0.1)"
+    "accentSoft": "rgba(138, 75, 42, 0.12)"
   },
   "fonts": { "ui": "IBM Plex Sans, Inter, sans-serif", "mono": "IBM Plex Mono, JetBrains Mono, monospace" },
   "radius": 6

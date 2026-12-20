@@ -110,6 +110,8 @@ pub struct Store {
     pub has_libreoffice: RwSignal<bool>,
     /// Resolved "light" | "dark" (feeds `ViewerCtx.theme`).
     pub theme: RwSignal<String>,
+    /// Whether rendered document pages (PDF/LaTeX/Word/PPTX) use the Night Paper dim filter in dark mode.
+    pub paper_dim: RwSignal<bool>,
     pub preview_vars: RwSignal<Option<serde_json::Value>>,
     pub theme_props: StoredValue<Vec<String>>,
     pub overview: RwSignal<Overview>,
@@ -194,6 +196,7 @@ impl Store {
             epoch: StoredValue::new(0),
             has_libreoffice: RwSignal::new(false),
             theme: RwSignal::new("light".into()),
+            paper_dim: RwSignal::new(ls_flag("paperDim")),
             preview_vars: RwSignal::new(None),
             theme_props: StoredValue::new(Vec::new()),
             overview: RwSignal::new(Overview::default()),
@@ -242,6 +245,17 @@ impl Store {
         let cr: Vec<u32> = self.collapsed_roots.get_untracked().into_iter().collect();
         storage_set("expanded", &serde_json::to_string(&ex).unwrap_or_default());
         storage_set("collapsedRoots", &serde_json::to_string(&cr).unwrap_or_default());
+    }
+
+    pub fn set_paper_dim(&self, on: bool) {
+        self.paper_dim.set(on);
+        storage_set("paperDim", if on { "1" } else { "0" });
+    }
+
+    pub fn toggle_paper_dim(&self) -> bool {
+        let on = !self.paper_dim.get_untracked();
+        self.set_paper_dim(on);
+        on
     }
 
     pub fn root_name(&self, id: u32) -> String {

@@ -62,6 +62,7 @@ import { xml } from '@codemirror/legacy-modes/mode/xml';
 
 import {
   createLivePreviewExtension,
+  createSelectionBubbleExtension,
   setLivePreviewModeEffect,
 } from './live-preview.js';
 import { slashCommandSource } from './slash-menu.js';
@@ -403,6 +404,7 @@ export function create(container, options = {}) {
         onStageHtml: callbacks.onStageHtml,
         onReleaseHtml: callbacks.onReleaseHtml,
       })),
+      createSelectionBubbleExtension(() => currentMode),
       createWikilinkClickExtension(() => callbacks.onOpenLink, () => currentMode),
       revealLineField,
       EditorState.readOnly.of(Boolean(options.readOnly)),
@@ -465,6 +467,13 @@ export function create(container, options = {}) {
       });
     },
 
+    setLineNumbers(enabled) {
+      currentLineNumbers = Boolean(enabled);
+      view.dispatch({
+        effects: gutterCompartment.reconfigure(buildGutterExtension(currentLineNumbers)),
+      });
+    },
+
     setWrap(wrap) {
       currentWrap = Boolean(wrap);
       view.dispatch({
@@ -498,16 +507,32 @@ export function create(container, options = {}) {
       const lineObj = view.state.doc.line(target);
       view.dispatch({
         selection: { anchor: lineObj.from },
-        effects: [
-          EditorView.scrollIntoView(lineObj.from, { y: 'center' }),
-          setRevealLineEffect.of(target),
-        ],
+        effects: [setRevealLineEffect.of(target)],
       });
+      try {
+        const block = view.lineBlockAt(lineObj.from);
+        const scroller = view.scrollDOM;
+        const viewHeight = scroller.clientHeight || 0;
+        const targetTop = Math.max(0, block.top + block.height / 2 - viewHeight / 2);
+        if (typeof scroller.scrollTo === 'function') {
+          scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
+        } else {
+          scroller.scrollTop = targetTop;
+        }
+      } catch (_err) {
+        view.dispatch({
+          effects: [EditorView.scrollIntoView(lineObj.from, { y: 'center' })],
+        });
+      }
       if (revealTimer) clearTimeout(revealTimer);
       revealTimer = setTimeout(() => {
         revealTimer = null;
         view.dispatch({ effects: setRevealLineEffect.of(null) });
       }, 1250);
+    },
+
+    jumpToLine(line) {
+      this.revealLine(line);
     },
 
     getCursorLine() {

@@ -31,6 +31,7 @@ struct PathArgs<'a> {
 
 #[component]
 pub fn PptxView(ctx: ViewerCtx) -> impl IntoView {
+    let store = crate::state::use_store();
     let no_lo = !ctx.has_libreoffice;
     let list_ref = NodeRef::<html::Div>::new();
     let info = RwSignal::new_local("Loading slides…".to_string());
@@ -160,11 +161,12 @@ pub fn PptxView(ctx: ViewerCtx) -> impl IntoView {
                         <span class="note-badge">"Preview"</span>
                         <span class="muted slide-info">{move || info.get()}</span>
                         <span class="grow"></span>
+                        {super::pdf::night_paper_button(store)}
                         <button class="btn small" data-a="hifi" disabled=no_lo title=title on:click=move |_| on_hifi()>
                             "High-fidelity preview"
                         </button>
                     </div>
-                    <div class="slides-scroll" node_ref=list_ref on:click=move |ev: web_sys::MouseEvent| {
+                    <div class="slides-scroll" class:paper-dim=move || super::pdf::paper_dim_active(store) node_ref=list_ref on:click=move |ev: web_sys::MouseEvent| {
                         intercept_link(ev, None, false, set_status.clone());
                     }></div>
                 </div>

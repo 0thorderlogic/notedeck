@@ -22,7 +22,7 @@ use notedeck_types::{BookInfo, SheetCell, SheetEdit};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{Document, Element, Event, EventTarget, HtmlElement, KeyboardEvent, ResizeObserver, Window};
+use web_sys::{Document, Element, Event, EventTarget, HtmlElement, HtmlInputElement, KeyboardEvent, MouseEvent, ResizeObserver, Window};
 
 use super::{FindCount, LocalFuture, ViewerApi, ViewerCtx};
 use crate::tauri::{invoke, invoke_unit, sheet_range_to_latex};
@@ -37,7 +37,15 @@ const MAX_TILES: usize = 300;
 const OVERSCAN_R: usize = 20;
 const OVERSCAN_C: usize = 4;
 
-const SKELETON: &str = r#"<div class="sub-toolbar"></div><div class="sheet-scroll"><table class="grid virtual"><colgroup></colgroup><thead></thead><tbody></tbody></table></div><div class="sheet-tabs"></div>"#;
+const SKELETON: &str = r#"<div class="sub-toolbar"></div><div class="sheet-formula-bar"><span class="sheet-cell-ref">A1</span><span class="sheet-fx">fx</span><input class="sheet-formula-input" type="text" spellcheck="false" autocomplete="off" placeholder="Select a cell"/></div><div class="sheet-scroll"><table class="grid virtual"><colgroup></colgroup><thead></thead><tbody></tbody></table></div><div class="sheet-tabs"></div>"#;
+
+fn cell_ref_label(r: usize, c: usize) -> String {
+    format!("{}{}", col_label(c), r + 1)
+}
+
+fn norm_range(a: (usize, usize), b: (usize, usize)) -> (usize, usize, usize, usize) {
+    (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
+}
 
 fn col_label(c: usize) -> String {
     let mut s = String::new();
@@ -155,6 +163,9 @@ struct Sh {
     thead: HtmlElement,
     tbody: HtmlElement,
     tabs: HtmlElement,
+    cell_ref_el: HtmlElement,
+    formula_input: HtmlInputElement,
+    latex_btn: Option<HtmlElement>,
 
     path: RefCell<String>,
     sheets: RefCell<Vec<SheetMeta>>,
@@ -163,6 +174,8 @@ struct Sh {
     tiles: RefCell<Tiles>,
     destroyed: Cell<bool>,
     active: Cell<usize>,
+    active_cell: Cell<Option<(usize, usize)>>,
+    sel_range: Cell<Option<((usize, usize), (usize, usize))>>,
     extra_rows: Cell<usize>,
     row_h: Cell<f64>,
     win: Cell<Option<Win>>,
@@ -249,6 +262,7 @@ impl Sh {
                     }
                     if si == this.active.get() {
                         this.fill_tile(tr, tc);
+                        this.update_formula_bar();
                     }
                 }
                 Err(err) => {
@@ -316,6 +330,76 @@ impl Sh {
         }
     }
 
+    fn sel_cls(&self, k: (usize, usize)) -> &'static str {
+        let is_active = self.active_cell.get() == Some(k);
+        let in_range = self.sel_range.get().is_some_and(|(a, b)| {
+            let (r0, c0, r1, c1) = norm_range(a, b);
+            k.0 >= r0 && k.0 <= r1 && k.1 >= c0 && k.1 <= c1 && (r0 != r1 || c0 != c1)
+        });
+        match (is_active, in_range) {
+            (true, true) => " active in-range",
+            (true, false) => " active",
+            (false, true) => " in-range",
+            (false, false) => "",
+        }
+    }
+
+    fn has_multi_range(&self) -> bool {
+        self.sel_range.get().is_some_and(|(a, b)| a != b)
+    }
+
+    fn update_formula_bar(&self) {
+        let si = self.active.get();
+        if let Some((r, c)) = self.active_cell.get() {
+            let label = cell_ref_label(r, c);
+            self.cell_ref_el.set_text_content(Some(&label));
+            let d = self.cell_display(si, r, c);
+            if self.doc.active_element().as_deref() != Some(self.formula_input.unchecked_ref::<Element>()) {
+                self.formula_input.set_value(&d.raw_edit);
+            }
+        } else {
+            self.cell_ref_el.set_text_content(Some("—"));
+            self.formula_input.set_value("");
+        }
+        if let Some(btn) = self.latex_btn.as_ref() {
+            let multi = self.has_multi_range();
+            let _ = btn.class_list().toggle_with_force("accent", multi);
+            if let Some((a, b)) = self.sel_range.get().filter(|(a, b)| a != b) {
+                let (r0, c0, r1, c1) = norm_range(a, b);
+                let rng = format!("{}:{}", cell_ref_label(r0, c0), cell_ref_label(r1, c1));
+                let _ = btn.set_attribute("title", &format!("Copy selected range {rng} as a LaTeX booktabs table"));
+            } else {
+                let _ = btn.set_attribute("title", "Copy active sheet range (up to 50 rows) as a LaTeX booktabs table");
+            }
+        }
+    }
+
+    fn repaint_selection(&self) {
+        for (k, td) in self.td_index.borrow().iter() {
+            let cl = td.class_list();
+            let is_active = self.active_cell.get() == Some(*k);
+            let in_range = self.sel_range.get().is_some_and(|(a, b)| {
+                let (r0, c0, r1, c1) = norm_range(a, b);
+                k.0 >= r0 && k.0 <= r1 && k.1 >= c0 && k.1 <= c1 && (r0 != r1 || c0 != c1)
+            });
+            let _ = cl.toggle_with_force("active", is_active);
+            let _ = cl.toggle_with_force("in-range", in_range);
+        }
+    }
+
+    fn select_cell(&self, r: usize, c: usize, extend: bool) {
+        let prev_anchor = self.sel_range.get().map(|(a, _)| a);
+        self.active_cell.set(Some((r, c)));
+        if extend {
+            let anchor = prev_anchor.unwrap_or((r, c));
+            self.sel_range.set(Some((anchor, (r, c))));
+        } else {
+            self.sel_range.set(Some(((r, c), (r, c))));
+        }
+        self.repaint_selection();
+        self.update_formula_bar();
+    }
+
     fn set_td(&self, td: &HtmlElement, r: usize, c: usize) {
         let d = self.cell_display(self.active.get(), r, c);
         td.set_text_content(Some(&d.txt));
@@ -323,7 +407,8 @@ impl Sh {
             let f = self.find.borrow();
             self.hit_cls(&f, (r, c))
         };
-        td.set_class_name(&format!("{}{}", d.cls, hit));
+        let sel = self.sel_cls((r, c));
+        td.set_class_name(&format!("{}{}{}", d.cls, hit, sel));
         if d.title.is_empty() {
             let _ = td.remove_attribute("title");
         } else {
@@ -495,7 +580,7 @@ impl Sh {
                 }
                 for c in c0..c1 {
                     let d = self.cell_display(active, r, c);
-                    let _ = write!(body, r#"<td class="{}{}" data-r="{r}" data-c="{c}""#, d.cls, self.hit_cls(&f, (r, c)));
+                    let _ = write!(body, r#"<td class="{}{}{}" data-r="{r}" data-c="{c}""#, d.cls, self.hit_cls(&f, (r, c)), self.sel_cls((r, c)));
                     if !d.title.is_empty() {
                         let _ = write!(body, r#" title="{}""#, esc(&d.title));
                     }
@@ -591,12 +676,15 @@ impl Sh {
             let _ = a.blur();
         }
         self.active.set(i);
+        self.active_cell.set(Some((0, 0)));
+        self.sel_range.set(Some(((0, 0), (0, 0))));
         self.extra_rows.set(0);
         self.clear_cell_find();
         self.scroll.set_scroll_top(0);
         self.scroll.set_scroll_left(0);
         self.render(true);
         self.draw_tabs();
+        self.update_formula_bar();
     }
 
     fn on_scroll(self: &Rc<Self>) {
@@ -638,6 +726,7 @@ impl Sh {
         if let Some(td) = td {
             let _ = td.focus();
         }
+        self.select_cell(r, c, false);
     }
 
     fn on_focusin(&self, e: &Event) {
@@ -649,6 +738,12 @@ impl Sh {
                 td.set_text_content(Some(&f));
             }
         }
+        if self.active_cell.get() != Some((r, c)) {
+            self.active_cell.set(Some((r, c)));
+            self.sel_range.set(Some(((r, c), (r, c))));
+            self.repaint_selection();
+        }
+        self.update_formula_bar();
     }
 
     fn on_focusout(&self, e: &Event) {
@@ -667,6 +762,9 @@ impl Sh {
             return;
         }
         self.set_td(&td, r, c);
+        if self.active_cell.get() == Some((r, c)) {
+            self.update_formula_bar();
+        }
     }
 
     fn on_keydown(self: &Rc<Self>, e: &Event) {
@@ -935,6 +1033,20 @@ fn setup(ctx: &ViewerCtx, wrap: &HtmlElement, info: BookInfo, path: String) -> R
     let q = |sel: &str| -> HtmlElement { wrap.query_selector(sel).ok().flatten().expect("sheet skeleton").unchecked_into() };
     let sub_tb = q(".sub-toolbar");
     sub_tb.set_inner_html(&format!("{badge}{trunc}"));
+    let cell_ref_el = q(".sheet-cell-ref");
+    let formula_input: HtmlInputElement = q(".sheet-formula-input").unchecked_into();
+    formula_input.set_read_only(!can_edit_cell);
+    formula_input.set_placeholder(if can_edit_cell { "Enter value or =formula (Enter to commit)" } else { "Read-only cell value / formula" });
+
+    // 5D: "Copy as LaTeX" button using booktabs bridge (`sheet_range_to_latex`).
+    let latex_btn: Option<HtmlElement> = sub_tb.owner_document().and_then(|doc| {
+        let btn = doc.create_element("button").ok()?;
+        btn.set_class_name("btn small sheet-latex-btn");
+        btn.set_text_content(Some("Copy as LaTeX"));
+        let _ = btn.set_attribute("title", "Copy active sheet range (up to 50 rows) as a LaTeX booktabs table");
+        let _ = sub_tb.append_child(&btn);
+        Some(btn.unchecked_into())
+    });
 
     let window = web_sys::window().expect("window");
     let sh = Rc::new(Sh {
@@ -952,12 +1064,17 @@ fn setup(ctx: &ViewerCtx, wrap: &HtmlElement, info: BookInfo, path: String) -> R
         thead: q("thead"),
         tbody: q("tbody"),
         tabs: q(".sheet-tabs"),
+        cell_ref_el,
+        formula_input,
+        latex_btn: latex_btn.clone(),
         path: RefCell::new(path),
         sheets: RefCell::new(sheets),
         edits: RefCell::new(HashMap::new()),
         tiles: RefCell::new(Tiles::default()),
         destroyed: Cell::new(false),
         active: Cell::new(0),
+        active_cell: Cell::new(Some((0, 0))),
+        sel_range: Cell::new(Some(((0, 0), (0, 0)))),
         extra_rows: Cell::new(0),
         row_h: Cell::new(ROW_H),
         win: Cell::new(None),
@@ -975,12 +1092,8 @@ fn setup(ctx: &ViewerCtx, wrap: &HtmlElement, info: BookInfo, path: String) -> R
     let weak: Weak<Sh> = Rc::downgrade(&sh);
     let w = |weak: &Weak<Sh>| weak.clone();
 
-    // 5D: "Copy as LaTeX" button using booktabs bridge (`sheet_range_to_latex`).
-    if let Ok(btn) = sh.doc.create_element("button") {
-        btn.set_class_name("btn small sheet-latex-btn");
-        btn.set_text_content(Some("Copy as LaTeX"));
-        let _ = btn.set_attribute("title", "Copy active sheet range (up to 50 rows) as a LaTeX booktabs table");
-        let _ = sub_tb.append_child(&btn);
+    // 5D: "Copy as LaTeX" button click handler (uses selected range when multi-cell, else sheet preview).
+    if let Some(btn) = latex_btn.as_ref() {
         let wk = w(&weak);
         sh.listen(btn.unchecked_ref(), "click", false, move |_| {
             let Some(s) = wk.upgrade() else { return };
@@ -989,9 +1102,18 @@ fn setup(ctx: &ViewerCtx, wrap: &HtmlElement, info: BookInfo, path: String) -> R
                 let sheets = s.sheets.borrow();
                 let meta = sheets.get(si);
                 let name = meta.map(|m| m.name.clone()).unwrap_or_else(|| "Sheet1".into());
-                let rows = meta.map(|m| m.rows).unwrap_or(1).clamp(1, 50);
-                let cols = meta.map(|m| m.cols).unwrap_or(1).clamp(1, 26);
-                (s.root, s.path.borrow().clone(), name, format!("A1:{}{rows}", col_label(cols - 1)))
+                let rng = match s.sel_range.get() {
+                    Some((a, b)) if a != b => {
+                        let (r0, c0, r1, c1) = norm_range(a, b);
+                        format!("{}:{}", cell_ref_label(r0, c0), cell_ref_label(r1, c1))
+                    }
+                    _ => {
+                        let rows = meta.map(|m| m.rows).unwrap_or(1).clamp(1, 50);
+                        let cols = meta.map(|m| m.cols).unwrap_or(1).clamp(1, 26);
+                        format!("A1:{}{rows}", col_label(cols - 1))
+                    }
+                };
+                (s.root, s.path.borrow().clone(), name, rng)
             };
             spawn_local(async move {
                 match sheet_range_to_latex(root, &path, &sheet_name, &range).await {
@@ -1069,12 +1191,60 @@ fn setup(ctx: &ViewerCtx, wrap: &HtmlElement, info: BookInfo, path: String) -> R
             }
         });
     }
+    // Cell selection click (supports Shift+Click for range selection in both read-only & edit modes).
+    {
+        let wk = w(&weak);
+        sh.listen(sh.scroll.unchecked_ref(), "click", false, move |e| {
+            let Some(s) = wk.upgrade() else { return };
+            let Some((_, r, c)) = cell_of(&e) else { return };
+            let extend = e.dyn_ref::<MouseEvent>().is_some_and(|me| me.shift_key());
+            s.select_cell(r, c, extend);
+        });
+    }
+    // Formula bar input: Enter commits, Escape cancels.
+    if can_edit_cell {
+        let wk = w(&weak);
+        sh.listen(sh.formula_input.unchecked_ref(), "keydown", false, move |e| {
+            let Some(s) = wk.upgrade() else { return };
+            let Some(k) = e.dyn_ref::<KeyboardEvent>() else { return };
+            let Some((r, c)) = s.active_cell.get() else { return };
+            match k.key().as_str() {
+                "Enter" => {
+                    e.prevent_default();
+                    let val = s.formula_input.value();
+                    if s.commit_cell(r, c, &val) {
+                        if let Some(td) = s.td_index.borrow().get(&(r, c)).cloned() {
+                            s.set_td(&td, r, c);
+                        }
+                    }
+                    let _ = s.formula_input.blur();
+                    s.focus_cell(r as isize + if k.shift_key() { -1 } else { 1 }, c as isize);
+                }
+                "Escape" => {
+                    e.prevent_default();
+                    let d = s.cell_display(s.active.get(), r, c);
+                    s.formula_input.set_value(&d.raw_edit);
+                    let _ = s.formula_input.blur();
+                }
+                _ => {}
+            }
+        });
+    }
     // Cell editing.
     if can_edit_cell {
         let wk = w(&weak);
         sh.listen(sh.scroll.unchecked_ref(), "focusin", false, move |e| {
             if let Some(s) = wk.upgrade() {
                 s.on_focusin(&e);
+            }
+        });
+        let wk = w(&weak);
+        sh.listen(sh.scroll.unchecked_ref(), "input", false, move |e| {
+            let Some(s) = wk.upgrade() else { return };
+            if let Some((td, r, c)) = cell_of(&e) {
+                if s.active_cell.get() == Some((r, c)) {
+                    s.formula_input.set_value(&td.text_content().unwrap_or_default());
+                }
             }
         });
         let wk = w(&weak);
@@ -1094,6 +1264,7 @@ fn setup(ctx: &ViewerCtx, wrap: &HtmlElement, info: BookInfo, path: String) -> R
     sh.render(true);
     sh.calibrate();
     sh.draw_tabs();
+    sh.update_formula_bar();
 
     let find_sh = sh.clone();
     let clear_sh = sh.clone();

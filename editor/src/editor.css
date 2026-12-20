@@ -13,8 +13,10 @@
   --nd-border: var(--border, rgba(255, 255, 255, 0.12));
   --nd-accent: var(--accent, #5b9cf6);
   --nd-accent-soft: rgba(91, 156, 246, 0.14);
+  --nd-accent-soft: color-mix(in srgb, var(--nd-accent) 14%, transparent);
   --nd-code-bg: rgba(127, 127, 127, 0.14);
   --nd-selection: rgba(91, 156, 246, 0.28);
+  --nd-selection: color-mix(in srgb, var(--nd-accent) 28%, transparent);
   --nd-font-sans: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
   --nd-font-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
 }
@@ -27,8 +29,10 @@
   --nd-border: var(--border, rgba(0, 0, 0, 0.12));
   --nd-accent: var(--accent, #2563eb);
   --nd-accent-soft: rgba(37, 99, 235, 0.1);
+  --nd-accent-soft: color-mix(in srgb, var(--nd-accent) 12%, transparent);
   --nd-code-bg: rgba(15, 23, 42, 0.06);
   --nd-selection: rgba(37, 99, 235, 0.2);
+  --nd-selection: color-mix(in srgb, var(--nd-accent) 20%, transparent);
 }
 
 .nd-editor-host .cm-editor {
@@ -62,6 +66,14 @@
   padding: 16px 24px 64px;
   caret-color: var(--nd-accent);
   min-height: 100%;
+}
+
+.nd-editor-host[data-mode="live"] .cm-content {
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 32px 40px 96px;
+  line-height: 1.7;
+  font-size: 15px;
 }
 
 .nd-editor-host[data-mode="latex"] .cm-content,
@@ -274,59 +286,102 @@
 /* Sandboxed html-live block widget */
 .nd-editor-host .nd-html-live-widget {
   border: 1px solid var(--nd-border);
-  border-radius: 6px;
-  margin: 8px 0;
+  border-radius: 8px;
+  margin: 12px 0;
   background: var(--nd-surface);
   overflow: hidden;
-  resize: vertical;
-  min-height: 84px;
   display: flex;
   flex-direction: column;
+}
+.nd-editor-host .nd-html-live-widget.is-resizing {
+  user-select: none;
+}
+.nd-editor-host .nd-html-live-widget.is-resizing .nd-html-live-frame {
+  pointer-events: none;
 }
 .nd-editor-host .nd-html-live-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 4px 10px;
+  padding: 5px 10px;
   border-bottom: 1px solid var(--nd-border);
   background: var(--nd-code-bg);
-  font-size: 0.78em;
+  font-size: 0.76em;
   user-select: none;
 }
 .nd-editor-host .nd-html-live-badge {
   font-family: var(--nd-font-mono);
   font-weight: 600;
   color: var(--nd-accent);
-  letter-spacing: 0.02em;
+  letter-spacing: 0.015em;
 }
+.nd-editor-host .nd-html-live-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.nd-editor-host .nd-html-live-btn,
 .nd-editor-host .nd-html-live-edit {
   font-size: 1em;
   font-weight: 500;
-  padding: 1px 8px;
+  padding: 2px 8px;
   border-radius: 4px;
   border: 1px solid var(--nd-border);
   background: transparent;
   color: var(--nd-muted);
   cursor: pointer;
+  transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
 }
+.nd-editor-host .nd-html-live-btn:hover:not(:disabled),
 .nd-editor-host .nd-html-live-edit:hover {
   color: var(--nd-fg);
   border-color: var(--nd-accent);
+  background: var(--nd-accent-soft);
+}
+.nd-editor-host .nd-html-live-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 .nd-editor-host .nd-html-live-body {
   position: relative;
-  flex: 1;
-  min-height: 56px;
+  height: 260px;
+  min-height: 140px;
+  max-height: 900px;
   display: flex;
   flex-direction: column;
 }
 .nd-editor-host .nd-html-live-frame {
   width: 100%;
+  height: 100%;
   flex: 1;
-  min-height: 120px;
   border: none;
   background: #ffffff;
+}
+.nd-editor-host .nd-html-live-resize {
+  height: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  background: var(--nd-code-bg);
+  border-top: 1px solid var(--nd-border);
+  touch-action: none;
+  user-select: none;
+}
+.nd-editor-host .nd-html-live-resize-grip {
+  width: 32px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--nd-muted);
+  opacity: 0.45;
+  transition: opacity 0.12s ease, background 0.12s ease, width 0.12s ease;
+}
+.nd-editor-host .nd-html-live-resize:hover .nd-html-live-resize-grip,
+.nd-editor-host .nd-html-live-widget.is-resizing .nd-html-live-resize-grip {
+  opacity: 0.95;
+  background: var(--nd-accent);
+  width: 44px;
 }
 .nd-editor-host .nd-html-live-loading {
   position: absolute;
@@ -454,4 +509,79 @@
   color: var(--nd-fg);
   border: 1px solid var(--nd-border);
   border-radius: 4px;
+}
+
+/* Floating selection bubble toolbar */
+.nd-editor-host .nd-bubble-toolbar {
+  position: fixed;
+  z-index: 950;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--nd-surface);
+  border: 1px solid var(--nd-border);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.14);
+  user-select: none;
+  pointer-events: auto;
+  opacity: 0;
+  transform: translateY(4px) scale(0.98);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.nd-editor-host[data-theme="light"] .nd-bubble-toolbar {
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14), 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+.nd-editor-host .nd-bubble-toolbar[hidden] {
+  display: none;
+}
+.nd-editor-host .nd-bubble-toolbar.is-visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+.nd-editor-host .nd-bubble-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 26px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--nd-fg);
+  font-family: var(--nd-font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.nd-editor-host .nd-bubble-btn:hover {
+  background: var(--nd-accent-soft);
+  color: var(--nd-accent);
+}
+.nd-editor-host .nd-bubble-btn:focus-visible {
+  outline: 2px solid var(--nd-accent);
+  outline-offset: -1px;
+}
+.nd-editor-host .nd-bubble-bold {
+  font-weight: 700;
+}
+.nd-editor-host .nd-bubble-italic {
+  font-style: italic;
+  font-family: Georgia, serif;
+}
+.nd-editor-host .nd-bubble-code {
+  font-family: var(--nd-font-mono);
+  font-size: 11px;
+}
+.nd-editor-host .nd-bubble-math {
+  font-family: Georgia, serif;
+  font-style: italic;
+  font-size: 13px;
+}
+.nd-editor-host .nd-bubble-heading {
+  font-weight: 700;
+  font-size: 12px;
 }

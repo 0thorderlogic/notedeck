@@ -329,6 +329,38 @@ fn modal_open() -> bool {
         .is_some()
 }
 
+/// True when Night Paper dimming should apply (only in dark mode).
+pub(super) fn paper_dim_active(store: crate::state::Store) -> bool {
+    store.theme.get() == "dark" && store.paper_dim.get()
+}
+
+const MOON_SVG: &str = r#"<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>"#;
+const SUN_SVG: &str = r#"<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>"#;
+
+/// Moon/sun "Night Paper" toggle button for document viewer sub-bars (shown in dark mode).
+pub(super) fn night_paper_button(store: crate::state::Store) -> impl IntoView {
+    view! {
+        <button
+            class="icon-btn"
+            class:active=move || store.paper_dim.get()
+            hidden=move || store.theme.get() != "dark"
+            title=move || {
+                if store.paper_dim.get() {
+                    "Night Paper: on (switch to original paper)"
+                } else {
+                    "Night Paper: off (dim bright pages in dark mode)"
+                }
+            }
+            aria-label="Toggle Night Paper"
+            aria-pressed=move || if store.paper_dim.get() { "true" } else { "false" }
+            inner_html=move || if store.paper_dim.get() { SUN_SVG } else { MOON_SVG }
+            on:click=move |_| {
+                store.toggle_paper_dim();
+            }
+        ></button>
+    }
+}
+
 /// Toolbar and document area (viewers.js `pdfView` markup). `extra` fills the `.pdf-extra` slot
 /// (LaTeX: status chip, recompile, export). `compact` hides the find box.
 #[component]
@@ -338,6 +370,7 @@ pub fn PdfSurface(
     #[prop(optional, into)] note: String,
     #[prop(optional)] extra: Option<Rc<dyn Fn() -> AnyView>>,
 ) -> impl IntoView {
+    let store = crate::state::use_store();
     let i = handle.0.clone();
     let area_ref = NodeRef::<html::Div>::new();
     let zoom_ref = NodeRef::<html::Select>::new();
@@ -521,6 +554,7 @@ pub fn PdfSurface(
                 </select>
                 <button class="icon-btn" title="Zoom in (Ctrl +)" inner_html=icon("zoomIn", "") on:click=on_in></button>
                 <span class="grow"></span>
+                {night_paper_button(store)}
                 {extra_view}
                 <span class="find-box" hidden=compact>
                     <input
@@ -547,7 +581,7 @@ pub fn PdfSurface(
                     <span class="find-count">{move || find_label.get()}</span>
                 </span>
             </div>
-            <div class="pdf-area" node_ref=area_ref>
+            <div class="pdf-area" class:paper-dim=move || paper_dim_active(store) node_ref=area_ref>
                 <div class="pdf-placeholder empty-state" hidden=move || has_doc.get() || placeholder.get().is_empty()>
                     <p class="muted">{move || placeholder.get()}</p>
                 </div>
@@ -598,7 +632,9 @@ pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
     (ctx.register)(pdf_api(&handle));
     handle.set_placeholder("Loading…");
 
+    let wrap_ref = NodeRef::<html::Div>::new();
     let sel_pending: RwSignal<Option<(i64, String, String)>> = RwSignal::new(None);
+    let sel_pos: RwSignal<Option<(f64, f64)>> = RwSignal::new(None);
     let note_draft = RwSignal::new(String::new());
     let (h_load, ctx_load) = (handle.clone(), ctx.clone());
     let refresh_hl = Rc::new(move || {
@@ -641,8 +677,34 @@ pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
             return;
         }
         if let Some(sel) = h_sel.selection_rect() {
+            let pos = (|| {
+                let wrap = wrap_ref.get_untracked()?;
+                let wr = wrap.get_bounding_client_rect();
+                let wsel = web_sys::window()?.get_selection().ok()??;
+                if wsel.range_count() == 0 {
+                    return None;
+                }
+                let rr = wsel.get_range_at(0).ok()?.get_bounding_client_rect();
+                if rr.width() == 0.0 && rr.height() == 0.0 {
+                    return None;
+                }
+                let bar_w = 340.0_f64.min((wr.width() - 24.0).max(180.0));
+                let bar_h = 40.0_f64;
+                let pad = 12.0_f64;
+                let top_min = 48.0_f64;
+                let rel_cx = rr.left() + rr.width() * 0.5 - wr.left();
+                let left = (rel_cx - bar_w * 0.5).clamp(pad, (wr.width() - bar_w - pad).max(pad));
+                let rel_top = rr.top() - wr.top();
+                let rel_bot = rr.bottom() - wr.top();
+                let top_above = rel_top - bar_h - 10.0;
+                let raw_top = if top_above < top_min { rel_bot + 10.0 } else { top_above };
+                let top = raw_top.clamp(top_min, (wr.height() - bar_h - pad).max(top_min));
+                Some((left, top))
+            })();
+            sel_pos.set(pos);
             sel_pending.set(Some(sel));
         } else {
+            sel_pos.set(None);
             sel_pending.set(None);
         }
     };
@@ -654,6 +716,7 @@ pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
             let comment = note_draft.get_untracked();
             let (p, rf, st) = (path.clone(), refresh_hl.clone(), set_status.clone());
             sel_pending.set(None);
+            sel_pos.set(None);
             note_draft.set(String::new());
             if let Some(sel) = web_sys::window().and_then(|w| w.get_selection().ok().flatten()) {
                 let _ = sel.remove_all_ranges();
@@ -671,21 +734,31 @@ pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
     });
 
     view! {
-        <div class="nd-pdf-wrap" on:mouseup=on_mouseup>
+        <div class="nd-pdf-wrap" node_ref=wrap_ref on:mouseup=on_mouseup>
             <PdfSurface handle=handle/>
-            {move || sel_pending.get().map(|(page, _, _)| view! {
-                <div class="nd-pdf-hl-bar" role="toolbar" aria-label="Highlight selection"
-                    on:mouseup=move |e: web_sys::MouseEvent| e.stop_propagation()>
-                    <span class="nd-pdf-hl-lbl">{format!("p.{page}")}</span>
-                    <button class="nd-hl-swatch yellow" title="Highlight yellow" on:click=move |_| save_hl.with_value(|f| f("yellow"))></button>
-                    <button class="nd-hl-swatch green" title="Highlight green" on:click=move |_| save_hl.with_value(|f| f("green"))></button>
-                    <button class="nd-hl-swatch blue" title="Highlight blue" on:click=move |_| save_hl.with_value(|f| f("blue"))></button>
-                    <button class="nd-hl-swatch pink" title="Highlight pink" on:click=move |_| save_hl.with_value(|f| f("pink"))></button>
-                    <input class="nd-pdf-hl-note" placeholder="Optional note…"
-                        prop:value=move || note_draft.get()
-                        on:input=move |ev| note_draft.set(event_target_value(&ev))/>
-                    <button class="notes-annot-del" title="Dismiss" on:click=move |_| sel_pending.set(None)>"×"</button>
-                </div>
+            {move || sel_pending.get().map(|(page, _, _)| {
+                let pos_style = sel_pos
+                    .get()
+                    .map(|(l, t)| format!("left: {l:.1}px; top: {t:.1}px; bottom: auto; transform: none;"))
+                    .unwrap_or_default();
+                view! {
+                    <div class="nd-pdf-hl-bar" role="toolbar" aria-label="Highlight selection"
+                        style=pos_style
+                        on:mouseup=move |e: web_sys::MouseEvent| e.stop_propagation()>
+                        <span class="nd-pdf-hl-lbl">{format!("p.{page}")}</span>
+                        <button class="nd-hl-swatch yellow" title="Highlight yellow" on:click=move |_| save_hl.with_value(|f| f("yellow"))></button>
+                        <button class="nd-hl-swatch green" title="Highlight green" on:click=move |_| save_hl.with_value(|f| f("green"))></button>
+                        <button class="nd-hl-swatch blue" title="Highlight blue" on:click=move |_| save_hl.with_value(|f| f("blue"))></button>
+                        <button class="nd-hl-swatch pink" title="Highlight pink" on:click=move |_| save_hl.with_value(|f| f("pink"))></button>
+                        <input class="nd-pdf-hl-note" placeholder="Add note…"
+                            prop:value=move || note_draft.get()
+                            on:input=move |ev| note_draft.set(event_target_value(&ev))/>
+                        <button class="notes-annot-del" title="Dismiss" on:click=move |_| {
+                            sel_pending.set(None);
+                            sel_pos.set(None);
+                        }>"×"</button>
+                    </div>
+                }
             })}
         </div>
     }

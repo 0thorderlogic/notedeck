@@ -651,6 +651,28 @@ mod tests {
     }
 
     #[test]
+    fn shown_prefers_cached_value_over_raw_formula() {
+        let with_cache = SheetCell {
+            r: 0,
+            c: 0,
+            value: "42".into(),
+            formula: Some("SUM(B2:B4)".into()),
+            kind: "number".into(),
+        };
+        assert_eq!(shown(&with_cache), "42");
+        assert_eq!(with_cache.formula.as_deref(), Some("SUM(B2:B4)"));
+
+        let no_cache = SheetCell {
+            r: 0,
+            c: 1,
+            value: String::new(),
+            formula: Some("SUM(B2:B4)".into()),
+            kind: "empty".into(),
+        };
+        assert_eq!(shown(&no_cache), "=SUM(B2:B4)");
+    }
+
+    #[test]
     fn strict_number_preserves_leading_zeros() {
         assert_eq!(parse_strict_number("42.5"), Some(42.5));
         assert_eq!(parse_strict_number("0"), Some(0.0));

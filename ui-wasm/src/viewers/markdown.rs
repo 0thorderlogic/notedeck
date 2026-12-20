@@ -791,12 +791,14 @@ pub fn MarkdownEditor(ctx: ViewerCtx) -> impl IntoView {
                         <button
                             class="nd-mode-btn"
                             class:active=move || mode_sig.get() == MdMode::Raw
-                            title="Raw Source (Ctrl+E)"
+                            title="Source (Ctrl+E)"
                             on:click=move |_| st_raw.set_mode(MdMode::Raw)
-                        >"Raw"</button>
+                        >"Source"</button>
                     </div>
-                    <span class="sep"></span>
-                    {tool_buttons}
+                    <span class="nd-md-fmt-bar" hidden=move || mode_sig.get() != MdMode::Split>
+                        <span class="sep"></span>
+                        {tool_buttons}
+                    </span>
                     <span class="grow"></span>
                     <button
                         class="icon-btn sync-btn"

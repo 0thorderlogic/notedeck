@@ -106,9 +106,17 @@ impl Store {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotesTab {
+    Note,
+    Highlights,
+    Backlinks,
+}
+
 #[component]
 pub fn NotesDrawer() -> impl IntoView {
     let store = use_store();
+    let active_tab = RwSignal::new(NotesTab::Note);
     let backlinks: RwSignal<Vec<Backlink>> = RwSignal::new(Vec::new());
     let backlinks_loading: RwSignal<bool> = RwSignal::new(false);
     let pdf_annots: RwSignal<Vec<PdfAnnotation>> = RwSignal::new(Vec::new());
@@ -149,6 +157,9 @@ pub fn NotesDrawer() -> impl IntoView {
                 }
             } else {
                 pdf_annots.set(Vec::new());
+                if active_tab.get_untracked() == NotesTab::Highlights {
+                    active_tab.set(NotesTab::Note);
+                }
             }
         });
     });
@@ -209,13 +220,29 @@ pub fn NotesDrawer() -> impl IntoView {
                 </div>
                 <button class="icon-btn small" id="notes-close" title="Close notes (Alt+N)" on:click=move |_| store.toggle_notes(Some(false))>{icon_view("x", "")}</button>
             </div>
-            <div class="notes-body">
+            <div class="notes-tabs" role="tablist" aria-label="Drawer sections">
+                <button class="notes-tab" class:active=move || active_tab.get() == NotesTab::Note
+                    on:click=move |_| active_tab.set(NotesTab::Note)>"Companion Note"</button>
+                {move || is_pdf_target().then(|| view! {
+                    <button class="notes-tab" class:active=move || active_tab.get() == NotesTab::Highlights
+                        on:click=move |_| active_tab.set(NotesTab::Highlights)>
+                        "PDF Highlights"
+                        <span class="notes-tab-count">{move || pdf_annots.with(|a| a.len())}</span>
+                    </button>
+                })}
+                <button class="notes-tab" class:active=move || active_tab.get() == NotesTab::Backlinks
+                    on:click=move |_| active_tab.set(NotesTab::Backlinks)>
+                    "Backlinks"
+                    <span class="notes-tab-count">{move || backlinks.with(|b| b.len())}</span>
+                </button>
+            </div>
+            <div class="notes-body" hidden=move || active_tab.get() != NotesTab::Note>
                 <textarea id="notes-editor" class="notes-editor" placeholder="Notes on this file, in Markdown" spellcheck="true"
                     hidden=move || store.notes_preview.get()
                     prop:value=move || store.notes_body.get() on:input=on_input></textarea>
                 <div id="notes-preview" class="notes-preview" hidden=move || !store.notes_preview.get() inner_html=move || store.notes_html.get()></div>
             </div>
-            {move || is_pdf_target().then(|| view! {
+            {move || (is_pdf_target() && active_tab.get() == NotesTab::Highlights).then(|| view! {
                 <div class="notes-annots">
                     <div class="notes-backlinks-head">
                         <strong>"PDF Highlights"</strong>
@@ -305,7 +332,7 @@ pub fn NotesDrawer() -> impl IntoView {
                     </div>
                 </div>
             })}
-            <div class="notes-backlinks">
+            <div class="notes-backlinks" hidden=move || active_tab.get() != NotesTab::Backlinks>
                 <div class="notes-backlinks-head">
                     <strong>"Backlinks"</strong>
                     <span class="notes-bl-count">{move || backlinks.with(|b| b.len())}</span>

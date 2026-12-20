@@ -48,8 +48,12 @@ struct Tooltip {
 }
 
 struct GraphState {
+    all_nodes: Vec<SimNode>,
+    all_edges: Vec<SimEdge>,
     nodes: Vec<SimNode>,
     edges: Vec<SimEdge>,
+    local_mode: bool,
+    focus_path: Option<String>,
     pan_x: f64,
     pan_y: f64,
     zoom: f64,
@@ -70,8 +74,12 @@ struct GraphState {
 impl Default for GraphState {
     fn default() -> Self {
         Self {
+            all_nodes: Vec::new(),
+            all_edges: Vec::new(),
             nodes: Vec::new(),
             edges: Vec::new(),
+            local_mode: false,
+            focus_path: None,
             pan_x: 0.0,
             pan_y: 0.0,
             zoom: 1.0,
@@ -89,6 +97,60 @@ impl Default for GraphState {
             raf_id: None,
         }
     }
+}
+
+fn rebuild_view(s: &mut GraphState) -> (usize, usize) {
+    if !s.local_mode {
+        s.nodes = s.all_nodes.clone();
+        s.edges = s.all_edges.clone();
+    } else if let Some(fp) = &s.focus_path {
+        if let Some(start) = s.all_nodes.iter().position(|n| &n.path == fp) {
+            let mut keep = HashSet::new();
+            let mut frontier = vec![start];
+            keep.insert(start);
+            for _hop in 0..2 {
+                let mut next = Vec::new();
+                for u in frontier {
+                    for e in &s.all_edges {
+                        if e.a == u && keep.insert(e.b) {
+                            next.push(e.b);
+                        } else if e.b == u && keep.insert(e.a) {
+                            next.push(e.a);
+                        }
+                    }
+                }
+                frontier = next;
+            }
+            let mut remap = HashMap::new();
+            let mut nodes = Vec::new();
+            for (old_i, n) in s.all_nodes.iter().enumerate() {
+                if keep.contains(&old_i) {
+                    let new_i = nodes.len();
+                    remap.insert(old_i, new_i);
+                    nodes.push(n.clone());
+                }
+            }
+            let edges = s
+                .all_edges
+                .iter()
+                .filter_map(|e| Some(SimEdge { a: *remap.get(&e.a)?, b: *remap.get(&e.b)? }))
+                .collect();
+            s.nodes = nodes;
+            s.edges = edges;
+        } else {
+            s.nodes = Vec::new();
+            s.edges = Vec::new();
+        }
+    } else {
+        s.nodes = Vec::new();
+        s.edges = Vec::new();
+    }
+    s.alpha = 1.0;
+    s.pan_x = 0.0;
+    s.pan_y = 0.0;
+    s.zoom = 1.0;
+    s.hovered = None;
+    (s.nodes.len(), s.edges.len())
 }
 
 fn node_color(ext: &str, dark: bool) -> &'static str {
@@ -345,6 +407,7 @@ pub fn GraphView() -> impl IntoView {
     let wrap_ref = NodeRef::<html::Div>::new();
     let st = Rc::new(RefCell::new(GraphState::default()));
     let filter_sig = RwSignal::new(String::new());
+    let local_mode = RwSignal::new(false);
     let tooltip: RwSignal<Option<Tooltip>> = RwSignal::new(None);
     let stats_text = RwSignal::new(String::from("Loading graph\u{2026}"));
     let empty_msg: RwSignal<Option<String>> = RwSignal::new(None);
@@ -378,19 +441,18 @@ pub fn GraphView() -> impl IntoView {
                             return;
                         }
                         let nc = data.nodes.len();
-                        let ec = data.edges.len();
                         let (nodes, edges) = build_sim(data);
-                        {
+                        let (shown_n, shown_e) = {
                             let mut s = st.borrow_mut();
-                            s.nodes = nodes;
-                            s.edges = edges;
-                            s.alpha = 1.0;
-                            s.pan_x = 0.0;
-                            s.pan_y = 0.0;
-                            s.zoom = 1.0;
-                            s.hovered = None;
-                        }
-                        stats_text.set(format!("{nc} nodes \u{b7} {ec} links"));
+                            s.all_nodes = nodes;
+                            s.all_edges = edges;
+                            s.focus_path = store.current.with_untracked(|c| match c {
+                                Some(Current::Entry { path, is_dir: false, .. }) => Some(path.clone()),
+                                _ => None,
+                            });
+                            rebuild_view(&mut s)
+                        };
+                        stats_text.set(format!("{shown_n} nodes \u{b7} {shown_e} links"));
                         empty_msg.set((nc == 0).then(|| "No linked files yet. Add [[wikilinks]] in Markdown notes to build the graph.".into()));
                     }
                     Err(e) => {
@@ -404,7 +466,7 @@ pub fn GraphView() -> impl IntoView {
         })
     };
 
-    // Keep theme & filter synced with the simulation state.
+    // Keep theme, filter, and local/global mode synced with the simulation state.
     {
         let st = st.clone();
         Effect::new(move |_| {
@@ -417,6 +479,26 @@ pub fn GraphView() -> impl IntoView {
         Effect::new(move |_| {
             let f = filter_sig.get().to_ascii_lowercase();
             st.borrow_mut().filter = f;
+        });
+    }
+    {
+        let st = st.clone();
+        Effect::new(move |_| {
+            let lm = local_mode.get();
+            let fp = store.current.with(|c| match c {
+                Some(Current::Entry { path, is_dir: false, .. }) => Some(path.clone()),
+                _ => None,
+            });
+            let (shown_n, shown_e) = {
+                let mut s = st.borrow_mut();
+                s.local_mode = lm;
+                s.focus_path = fp;
+                if s.all_nodes.is_empty() {
+                    return;
+                }
+                rebuild_view(&mut s)
+            };
+            stats_text.set(format!("{shown_n} nodes \u{b7} {shown_e} links"));
         });
     }
 
@@ -521,6 +603,12 @@ pub fn GraphView() -> impl IntoView {
         <div class="graph-view" node_ref=wrap_ref>
             <div class="graph-toolbar">
                 <strong class="graph-title">"Link Graph"</strong>
+                <div class="graph-mode-toggle" role="tablist" aria-label="Graph scope">
+                    <button class="graph-mode-btn" class:active=move || !local_mode.get()
+                        on:click=move |_| local_mode.set(false)>"Global Graph"</button>
+                    <button class="graph-mode-btn" class:active=move || local_mode.get()
+                        on:click=move |_| local_mode.set(true)>"Local Graph"</button>
+                </div>
                 {move || {
                     let rs = roots.get();
                     (rs.len() > 1).then(|| view! {
@@ -639,6 +727,26 @@ pub fn GraphView() -> impl IntoView {
                         <div class="graph-tt-meta">{format!("{} links \u{b7} {} tags", t.degree, t.tag_count)}</div>
                     </div>
                 })}
+                <div class="graph-legend" aria-label="File type legend">
+                    {[
+                        (".md", "#60a5fa", "#2563eb"),
+                        (".pdf", "#f87171", "#dc2626"),
+                        (".tex", "#4ade80", "#16a34a"),
+                        (".xlsx", "#fbbf24", "#d97706"),
+                        (".html", "#fb923c", "#ea580c"),
+                    ]
+                    .into_iter()
+                    .map(|(lbl, dark_c, light_c)| {
+                        let c = move || if store.theme.get() == "dark" { dark_c } else { light_c };
+                        view! {
+                            <span class="graph-legend-item">
+                                <span class="graph-legend-dot" style=move || format!("background: {};", c())></span>
+                                <span>{lbl}</span>
+                            </span>
+                        }
+                    })
+                    .collect_view()}
+                </div>
             </div>
         </div>
     }

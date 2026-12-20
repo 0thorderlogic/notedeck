@@ -12,7 +12,7 @@ use crate::folder::{FolderView, Home, Missing, TagView};
 use crate::graph::GraphView;
 use crate::notes::NotesDrawer;
 use crate::search::SearchOverlay;
-use crate::sidebar::{DropOverlay, Sidebar};
+use crate::sidebar::{ActivityRail, DropOverlay, Sidebar};
 use crate::state::{use_store, Current, MainView, Store};
 use crate::tabs::TabBar;
 use crate::toolbar::Toolbar;
@@ -39,6 +39,7 @@ pub fn App() -> impl IntoView {
     };
     view! {
         <div id="app">
+            <ActivityRail/>
             <Sidebar/>
             <main id="main">
                 <TabBar/>

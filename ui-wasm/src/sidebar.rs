@@ -14,14 +14,136 @@ use notedeck_types::{Entry, Node};
 use serde::Deserialize;
 use wasm_bindgen::JsCast;
 
-use crate::state::{key, Current, Store, Target};
+use crate::state::{key, Current, MainView, Store, Target};
 use crate::tauri::listen;
 use crate::util::{
     add_listener, attr, base_name, body_class, closest, document, icon_view, kind_icon, kind_icon_view,
-    kind_icon_static, parent_path, scroll_nearest, set_root_var, spawn, timeout, toast_err,
+    kind_icon_static, parent_path, scroll_nearest, set_root_var, spawn, storage_get, storage_set, timeout, toast_err,
 };
 
 const SETTINGS_PATHS: &str = r##"<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>"##;
+const GRAPH_PATHS: &str = r##"<circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.1 16.2 15.9 7.8M8.5 18h7M18 8.5v7"/>"##;
+const MOON_PATHS: &str = r##"<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/>"##;
+const SUN_PATHS: &str = r##"<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>"##;
+const TABLE_PATHS: &str = r##"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 9v12M3 15h18"/>"##;
+
+fn current_folder_target(store: Store) -> Option<(u32, String)> {
+    match store.current.get_untracked() {
+        Some(Current::Entry { root, path, is_dir: true, .. }) => Some((root, path)),
+        Some(Current::Entry { root, path, is_dir: false, .. }) => Some((root, parent_path(&path).to_string())),
+        _ => store.config.with_untracked(|c| c.roots.first().map(|r| (r.id, String::new()))),
+    }
+}
+
+/// Slim vertical activity rail pinned to the far left of `#app`.
+#[component]
+pub fn ActivityRail() -> impl IntoView {
+    let store = crate::state::use_store();
+    let is_dark = move || store.theme.get() == "dark";
+    let files_active = move || !store.sidebar_collapsed.get() && !matches!(store.main.get(), MainView::Graph);
+    let search_active = move || store.search_open.get();
+    let db_active = move || matches!(store.main.get(), MainView::Folder);
+    let graph_active = move || matches!(store.main.get(), MainView::Graph);
+
+    view! {
+        <nav id="activity-rail" class="activity-rail" aria-label="Activity">
+            <div class="rail-group">
+                <button
+                    class="rail-btn"
+                    class:active=files_active
+                    id="rail-files"
+                    title="Files (Ctrl+\\)"
+                    aria-label="Files"
+                    on:click=move |_| store.toggle_sidebar()
+                >{icon_view("folder", "")}</button>
+                <button
+                    class="rail-btn"
+                    class:active=search_active
+                    id="rail-search"
+                    title="Search & Commands (Ctrl+K)"
+                    aria-label="Search and commands"
+                    on:click=move |_| store.open_search()
+                >{icon_view("search", "")}</button>
+                <button
+                    class="rail-btn"
+                    id="rail-new-note"
+                    title="New Note (Ctrl+N)"
+                    aria-label="New note"
+                    on:click=move |_| {
+                        if let Some((root, dir)) = current_folder_target(store) {
+                            spawn(async move { store.new_note(root, &dir).await });
+                        } else {
+                            spawn(async move { store.add_root().await });
+                        }
+                    }
+                >{icon_view("plus", "")}</button>
+                <button
+                    class="rail-btn"
+                    class:active=db_active
+                    id="rail-folder-db"
+                    title="Folder Database View"
+                    aria-label="Folder database view"
+                    on:click=move |_| {
+                        let cur_mode = storage_get("ndFolderMode").unwrap_or_default();
+                        if cur_mode.is_empty() || cur_mode == "files" {
+                            storage_set("ndFolderMode", "table");
+                        }
+                        if let Some((root, dir)) = current_folder_target(store) {
+                            store.reveal_in_tree(root, &dir);
+                            spawn(async move { store.open_entry(root, &dir, None).await });
+                        } else {
+                            spawn(async move { store.add_root().await });
+                        }
+                    }
+                >
+                    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" inner_html=TABLE_PATHS></svg>
+                </button>
+                <button
+                    class="rail-btn"
+                    class:active=graph_active
+                    id="rail-graph"
+                    title="Knowledge Graph"
+                    aria-label="Knowledge graph"
+                    on:click=move |_| {
+                        store.viewer_class.set("viewer kind-graph".into());
+                        store.main.set(MainView::Graph);
+                    }
+                >
+                    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" inner_html=GRAPH_PATHS></svg>
+                </button>
+            </div>
+            <div class="rail-spacer"></div>
+            <div class="rail-group">
+                <button
+                    class="rail-btn"
+                    id="rail-theme"
+                    title=move || if is_dark() { "Switch to Light theme" } else { "Switch to Dark theme" }
+                    aria-label="Toggle theme"
+                    on:click=move |_| {
+                        let next = if store.theme.get_untracked() == "dark" { "light" } else { "dark" };
+                        store.config.update(|c| c.theme = next.to_string());
+                        store.apply_theme();
+                        spawn(async move {
+                            let _ = crate::tauri::invoke_unit("set_settings", &serde_json::json!({"theme": next})).await;
+                        });
+                    }
+                >
+                    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
+                        inner_html=move || if is_dark() { SUN_PATHS } else { MOON_PATHS }></svg>
+                </button>
+                <button
+                    class="rail-btn"
+                    id="rail-settings"
+                    title="Settings"
+                    aria-label="Settings"
+                    on:click=move |_| spawn(async move { store.open_settings().await })
+                >
+                    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" inner_html=SETTINGS_PATHS></svg>
+                </button>
+            </div>
+        </nav>
+    }
+}
 
 /// `rowTarget` of app.js: the entry a row element stands for.
 pub fn row_target(row: &web_sys::Element) -> Target {

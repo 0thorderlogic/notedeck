@@ -130,12 +130,6 @@ fn FileActions(kind: String) -> impl IntoView {
                 <input class="tag-input" list="tag-options" placeholder="Add tag" spellcheck="false"
                     on:keydown=move |ev: web_sys::KeyboardEvent| tag_keydown(store, ev)/>
             </div>
-            <button class="icon-btn" id="tb-fav" title="Favorite" class:fav-on=move || store.meta.with(|m| m.favorite)
-                on:click=move |_| spawn(async move { store.toggle_favorite_current().await })>{icon_view("star", "")}</button>
-            {has_outline.then(|| view! {
-                <button class="icon-btn" id="tb-outline" title="Table of contents" class:active=move || store.outline_open.get()
-                    on:click=move |_| store.toggle_outline()>{icon_view("outline", "")}</button>
-            })}
             <button class="tb-note-btn" id="tb-notes" title="Companion note (Alt+N)"
                 class:active=move || store.notes_visible() class:has-note=move || store.meta.with(|m| m.has_note)
                 on:click=move |_| store.toggle_notes(None)>
@@ -148,24 +142,35 @@ fn FileActions(kind: String) -> impl IntoView {
                     <button class="seg-btn" id="tb-edit" title="Edit (Ctrl+E)" class:active=move || store.edit.get()
                         on:click=move |_| spawn(async move { store.set_edit(true).await })>{icon_view("edit", "")}<span>"Edit"</span></button>
                 </div>
-                <button class="btn primary small" id="tb-save" title="Save (Ctrl+S)" disabled=move || !store.dirty.get() hidden=move || !store.edit.get()
+                <span class="tb-save-dot" title="All changes saved" aria-label="Saved"
+                    hidden=move || !store.edit.get() || store.dirty.get()></span>
+                <button class="btn primary small" id="tb-save" title="Save (Ctrl+S)"
+                    hidden=move || !store.edit.get() || !store.dirty.get()
                     on:click=move |_| spawn(async move { store.save(false).await; })>{icon_view("save", "")}<span>"Save"</span></button>
             })}
-            <button class="icon-btn" id="tb-ext" title="Open with default app" on:click=move |_| {
-                if let Some(Current::Entry { root, path, .. }) = store.current.get_untracked() {
-                    spawn(async move {
-                        if let Err(e) = crate::tauri::invoke_unit("open_external", &serde_json::json!({"root": root, "path": path})).await {
-                            toast_err(e);
-                        }
-                    });
-                }
-            }>{icon_view("external", "")}</button>
-            <button class="icon-btn" id="tb-more" title="More" on:click=move |ev: web_sys::MouseEvent| {
-                let (x, y) = button_rect(&ev);
-                if let Some(Current::Entry { root, path, .. }) = store.current.get_untracked() {
-                    store.entry_menu(x, y, Target { root, path, kind: kind2.clone(), is_dir: false }, true);
-                }
-            }>{icon_view("more", "")}</button>
+            <div class="tb-action-group">
+                <button class="icon-btn" id="tb-fav" title="Favorite" class:fav-on=move || store.meta.with(|m| m.favorite)
+                    on:click=move |_| spawn(async move { store.toggle_favorite_current().await })>{icon_view("star", "")}</button>
+                {has_outline.then(|| view! {
+                    <button class="icon-btn" id="tb-outline" title="Table of contents" class:active=move || store.outline_open.get()
+                        on:click=move |_| store.toggle_outline()>{icon_view("outline", "")}</button>
+                })}
+                <button class="icon-btn" id="tb-ext" title="Open with default app" on:click=move |_| {
+                    if let Some(Current::Entry { root, path, .. }) = store.current.get_untracked() {
+                        spawn(async move {
+                            if let Err(e) = crate::tauri::invoke_unit("open_external", &serde_json::json!({"root": root, "path": path})).await {
+                                toast_err(e);
+                            }
+                        });
+                    }
+                }>{icon_view("external", "")}</button>
+                <button class="icon-btn" id="tb-more" title="More" on:click=move |ev: web_sys::MouseEvent| {
+                    let (x, y) = button_rect(&ev);
+                    if let Some(Current::Entry { root, path, .. }) = store.current.get_untracked() {
+                        store.entry_menu(x, y, Target { root, path, kind: kind2.clone(), is_dir: false }, true);
+                    }
+                }>{icon_view("more", "")}</button>
+            </div>
         </div>
     }
 }

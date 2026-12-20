@@ -115,6 +115,7 @@ pub(super) fn finder_api(
 
 #[component]
 pub fn DocxView(ctx: ViewerCtx) -> impl IntoView {
+    let store = crate::state::use_store();
     let host_ref = NodeRef::<html::Div>::new();
     let token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let destroyed = Arc::new(AtomicBool::new(false));
@@ -189,9 +190,11 @@ pub fn DocxView(ctx: ViewerCtx) -> impl IntoView {
             <div class="sub-toolbar">
                 <span class="note-badge">"Preview"</span>
                 <span class="muted">"Word documents are read-only here — use “Open externally” to edit."</span>
+                <span class="grow"></span>
+                {super::pdf::night_paper_button(store)}
             </div>
             <div class="docx-scroll">
-                <div class="docx-host" node_ref=host_ref on:click=move |ev: web_sys::MouseEvent| {
+                <div class="docx-host" class:paper-dim=move || super::pdf::paper_dim_active(store) node_ref=host_ref on:click=move |ev: web_sys::MouseEvent| {
                     intercept_link(ev, host_for_click.get_untracked().map(|d| d.unchecked_into::<Element>()), true, set_status.clone());
                 }>
                     <div class="empty-state"><div class="spinner"></div><p>"Loading document…"</p></div>

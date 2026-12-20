@@ -201,15 +201,20 @@ pub fn FolderDbView(
                             on:change=move |ev| subfolders.set(event_target_checked(&ev))/>
                         <span>"Subfolders"</span>
                     </label>
-                    <select class="fdb-select" aria-label="Filter by extension"
-                        prop:value=move || filter_ext.get()
-                        on:change=move |ev| filter_ext.set(event_target_value(&ev))>
-                        <option value="">"All types"</option>
-                        {move || data.with(|d| d.as_ref().map(|r| r.all_exts.clone()).unwrap_or_default())
+                    <div class="fdb-type-pills" role="group" aria-label="File type filter">
+                        {[("", "All"), ("md", "MD"), ("pdf", "PDF"), ("tex", "TeX"), ("xlsx", "Sheets"), ("docx", "Office"), ("html", "HTML")]
                             .into_iter()
-                            .map(|ext| view! { <option value=ext.clone()>{format!(".{ext}")}</option> })
+                            .map(|(ext, label)| {
+                                view! {
+                                    <button
+                                        class="fdb-type-pill"
+                                        class:active=move || filter_ext.get() == ext
+                                        on:click=move |_| filter_ext.set(ext.to_string())
+                                    >{label}</button>
+                                }
+                            })
                             .collect_view()}
-                    </select>
+                    </div>
                     <select class="fdb-select" aria-label="Filter by tag"
                         prop:value=move || filter_tag.get()
                         on:change=move |ev| filter_tag.set(event_target_value(&ev))>
@@ -220,7 +225,12 @@ pub fn FolderDbView(
                             .collect_view()}
                     </select>
                     {move || (mode.get() == FolderMode::Kanban).then(|| {
-                        let prop_keys = data.with(|d| d.as_ref().map(|r| r.prop_keys.clone()).unwrap_or_default());
+                        let mut prop_keys = data.with(|d| d.as_ref().map(|r| r.prop_keys.clone()).unwrap_or_default());
+                        for required in ["status", "priority"] {
+                            if !prop_keys.iter().any(|k| k == required) {
+                                prop_keys.insert(0, required.to_string());
+                            }
+                        }
                         view! {
                             <select class="fdb-select" aria-label="Group by"
                                 prop:value=move || group_by.get()
@@ -329,6 +339,11 @@ pub fn FolderDbView(
                                                     </td>
                                                     <td class="fdb-td muted">{if row.ext.is_empty() { row.kind.clone() } else { format!(".{}", row.ext) }}</td>
                                                     <td class="fdb-td">
+                                                        {(!row.tags.is_empty()).then(|| view! {
+                                                            <div class="fdb-tag-chips">
+                                                                {row.tags.iter().map(|t| view! { <span class="fdb-tag-chip">{format!("#{t}")}</span> }).collect_view()}
+                                                            </div>
+                                                        })}
                                                         <input class="fdb-cell-input" value=tags_val placeholder="tag1, tag2"
                                                             on:blur=move |ev| {
                                                                 let next = event_target_value(&ev);

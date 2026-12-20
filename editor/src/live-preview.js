@@ -7,7 +7,7 @@
  */
 
 import { StateField, StateEffect } from '@codemirror/state';
-import { Decoration, EditorView, WidgetType } from '@codemirror/view';
+import { Decoration, EditorView, ViewPlugin, WidgetType } from '@codemirror/view';
 import { syntaxTree } from '@codemirror/language';
 
 export const setLivePreviewModeEffect = StateEffect.define();
@@ -330,6 +330,15 @@ class DetailsWidget extends WidgetType {
   }
 }
 
+const HTML_LIVE_DEFAULT_HEIGHT = 260;
+const HTML_LIVE_MIN_HEIGHT = 140;
+const HTML_LIVE_MAX_HEIGHT = 900;
+const htmlLiveHeights = new Map();
+
+function clampHtmlLiveHeight(px) {
+  return Math.max(HTML_LIVE_MIN_HEIGHT, Math.min(HTML_LIVE_MAX_HEIGHT, Math.round(px)));
+}
+
 class HtmlLiveWidget extends WidgetType {
   constructor(html, sourceFrom, getHtmlLiveCallbacks) {
     super();
@@ -343,22 +352,43 @@ class HtmlLiveWidget extends WidgetType {
   }
 
   toDOM(view) {
+    const heightKey = `${this.sourceFrom}:${this.html.length}`;
+    let currentHeight = htmlLiveHeights.has(heightKey)
+      ? clampHtmlLiveHeight(htmlLiveHeights.get(heightKey))
+      : HTML_LIVE_DEFAULT_HEIGHT;
+
     const wrap = document.createElement('div');
     wrap.className = 'nd-html-live-widget';
     wrap.__ndDestroyed = false;
     wrap.__ndStagedUrl = null;
+    wrap.__ndStageSeq = 0;
 
     const header = document.createElement('div');
     header.className = 'nd-html-live-header';
 
     const badge = document.createElement('span');
     badge.className = 'nd-html-live-badge';
-    badge.textContent = 'html-live';
+    badge.textContent = 'HTML Live · Sandboxed';
     header.appendChild(badge);
+
+    const actions = document.createElement('div');
+    actions.className = 'nd-html-live-actions';
+
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'nd-html-live-btn';
+    refreshBtn.textContent = 'Refresh';
+    refreshBtn.title = 'Reload sandboxed HTML preview';
+
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'nd-html-live-btn';
+    resetBtn.textContent = 'Reset Height';
+    resetBtn.title = `Reset height to ${HTML_LIVE_DEFAULT_HEIGHT}px`;
 
     const editBtn = document.createElement('button');
     editBtn.type = 'button';
-    editBtn.className = 'nd-html-live-edit';
+    editBtn.className = 'nd-html-live-btn nd-html-live-edit';
     editBtn.textContent = 'Edit';
     editBtn.title = 'Edit raw html-live block';
     editBtn.addEventListener('mousedown', (e) => {
@@ -367,19 +397,44 @@ class HtmlLiveWidget extends WidgetType {
       view.dispatch({ selection: { anchor: this.sourceFrom }, scrollIntoView: true });
       view.focus();
     });
-    header.appendChild(editBtn);
+
+    actions.appendChild(refreshBtn);
+    actions.appendChild(resetBtn);
+    actions.appendChild(editBtn);
+    header.appendChild(actions);
     wrap.appendChild(header);
 
     const body = document.createElement('div');
     body.className = 'nd-html-live-body';
+    body.style.height = `${currentHeight}px`;
     wrap.appendChild(body);
 
-    const cbs = typeof this.getHtmlLiveCallbacks === 'function'
-      ? this.getHtmlLiveCallbacks()
-      : {};
+    const applyHeight = (px) => {
+      currentHeight = clampHtmlLiveHeight(px);
+      body.style.height = `${currentHeight}px`;
+      htmlLiveHeights.set(heightKey, currentHeight);
+    };
+
+    const resetHeight = () => {
+      currentHeight = HTML_LIVE_DEFAULT_HEIGHT;
+      body.style.height = `${currentHeight}px`;
+      htmlLiveHeights.delete(heightKey);
+    };
+
+    resetBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      resetHeight();
+    });
+
+    const getCallbacks = () =>
+      typeof this.getHtmlLiveCallbacks === 'function' ? this.getHtmlLiveCallbacks() : {};
+
+    const cbs = getCallbacks();
     const onStageHtml = cbs && typeof cbs.onStageHtml === 'function' ? cbs.onStageHtml : null;
 
     if (!onStageHtml) {
+      refreshBtn.disabled = true;
       const notice = document.createElement('div');
       notice.className = 'nd-html-live-fallback';
       const label = document.createElement('div');
@@ -391,52 +446,146 @@ class HtmlLiveWidget extends WidgetType {
       pre.textContent = this.html;
       notice.appendChild(pre);
       body.appendChild(notice);
-      return wrap;
-    }
+    } else {
+      const iframe = document.createElement('iframe');
+      iframe.className = 'nd-html-live-frame';
+      iframe.setAttribute('sandbox', 'allow-scripts');
+      iframe.setAttribute('referrerpolicy', 'no-referrer');
+      iframe.title = 'Sandboxed HTML live block';
+      body.appendChild(iframe);
 
-    const iframe = document.createElement('iframe');
-    iframe.className = 'nd-html-live-frame';
-    iframe.setAttribute('sandbox', 'allow-scripts');
-    iframe.setAttribute('referrerpolicy', 'no-referrer');
-    iframe.title = 'Sandboxed HTML live block';
-    body.appendChild(iframe);
+      const loading = document.createElement('div');
+      loading.className = 'nd-html-live-loading';
+      loading.textContent = 'Loading sandboxed preview…';
 
-    const loading = document.createElement('div');
-    loading.className = 'nd-html-live-loading';
-    loading.textContent = 'Loading sandboxed preview…';
-    body.appendChild(loading);
-
-    Promise.resolve()
-      .then(() => onStageHtml(this.html))
-      .then((url) => {
-        if (wrap.__ndDestroyed) {
-          if (url && cbs && typeof cbs.onReleaseHtml === 'function') {
-            try { cbs.onReleaseHtml(url); } catch (_err) { /* ignore */ }
+      const releaseCurrentUrl = () => {
+        const url = wrap.__ndStagedUrl;
+        wrap.__ndStagedUrl = null;
+        if (url) {
+          const curCbs = getCallbacks();
+          if (curCbs && typeof curCbs.onReleaseHtml === 'function') {
+            try { curCbs.onReleaseHtml(url); } catch (_err) { /* ignore */ }
           }
-          return;
         }
-        if (loading.parentNode) loading.parentNode.removeChild(loading);
-        if (typeof url === 'string' && url.length > 0) {
-          wrap.__ndStagedUrl = url;
-          iframe.src = url;
-        } else {
-          if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-          const err = document.createElement('div');
-          err.className = 'nd-html-live-fallback';
-          err.textContent = 'Preview could not be staged.';
-          body.appendChild(err);
-        }
-      })
-      .catch((e) => {
-        if (wrap.__ndDestroyed) return;
-        if (loading.parentNode) loading.parentNode.removeChild(loading);
-        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-        const err = document.createElement('div');
-        err.className = 'nd-html-live-fallback';
-        err.textContent = `Preview error: ${e && e.message ? e.message : String(e)}`;
-        body.appendChild(err);
+      };
+
+      const clearError = () => {
+        const prev = body.querySelector('.nd-html-live-fallback');
+        if (prev && prev.parentNode) prev.parentNode.removeChild(prev);
+      };
+
+      const loadPreview = () => {
+        const curCbs = getCallbacks();
+        const stager = curCbs && typeof curCbs.onStageHtml === 'function' ? curCbs.onStageHtml : null;
+        if (!stager || wrap.__ndDestroyed) return;
+        const seq = ++wrap.__ndStageSeq;
+        clearError();
+        if (!iframe.parentNode) body.appendChild(iframe);
+        if (!loading.parentNode) body.appendChild(loading);
+        releaseCurrentUrl();
+
+        Promise.resolve()
+          .then(() => stager(this.html))
+          .then((url) => {
+            if (wrap.__ndDestroyed || seq !== wrap.__ndStageSeq) {
+              if (url && curCbs && typeof curCbs.onReleaseHtml === 'function') {
+                try { curCbs.onReleaseHtml(url); } catch (_err) { /* ignore */ }
+              }
+              return;
+            }
+            if (loading.parentNode) loading.parentNode.removeChild(loading);
+            if (typeof url === 'string' && url.length > 0) {
+              wrap.__ndStagedUrl = url;
+              iframe.src = url;
+            } else {
+              if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+              const err = document.createElement('div');
+              err.className = 'nd-html-live-fallback';
+              err.textContent = 'Preview could not be staged.';
+              body.appendChild(err);
+            }
+          })
+          .catch((e) => {
+            if (wrap.__ndDestroyed || seq !== wrap.__ndStageSeq) return;
+            if (loading.parentNode) loading.parentNode.removeChild(loading);
+            if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+            const err = document.createElement('div');
+            err.className = 'nd-html-live-fallback';
+            err.textContent = `Preview error: ${e && e.message ? e.message : String(e)}`;
+            body.appendChild(err);
+          });
+      };
+
+      refreshBtn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        loadPreview();
       });
 
+      loadPreview();
+    }
+
+    // Bottom pointer-event resize handle (no HTML5 drag-and-drop)
+    const handle = document.createElement('div');
+    handle.className = 'nd-html-live-resize';
+    handle.title = 'Drag to resize height (double-click to reset)';
+    handle.setAttribute('role', 'separator');
+    handle.setAttribute('aria-orientation', 'horizontal');
+
+    const grip = document.createElement('span');
+    grip.className = 'nd-html-live-resize-grip';
+    handle.appendChild(grip);
+
+    let dragging = false;
+    let pointerId = null;
+    let startY = 0;
+    let startHeight = currentHeight;
+
+    const finishDrag = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      wrap.classList.remove('is-resizing');
+      if (pointerId != null && typeof handle.releasePointerCapture === 'function') {
+        try {
+          if (handle.hasPointerCapture(pointerId)) {
+            handle.releasePointerCapture(pointerId);
+          }
+        } catch (_err) { /* ignore */ }
+      }
+      pointerId = null;
+      if (e) e.stopPropagation();
+    };
+
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragging = true;
+      pointerId = e.pointerId;
+      startY = e.clientY;
+      startHeight = body.getBoundingClientRect().height || currentHeight;
+      wrap.classList.add('is-resizing');
+      if (typeof handle.setPointerCapture === 'function') {
+        try { handle.setPointerCapture(e.pointerId); } catch (_err) { /* ignore */ }
+      }
+    });
+
+    handle.addEventListener('pointermove', (e) => {
+      if (!dragging || e.pointerId !== pointerId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      applyHeight(startHeight + (e.clientY - startY));
+    });
+
+    handle.addEventListener('pointerup', finishDrag);
+    handle.addEventListener('pointercancel', finishDrag);
+    handle.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      resetHeight();
+    });
+
+    wrap.appendChild(handle);
     return wrap;
   }
 
@@ -970,4 +1119,307 @@ export function createLivePreviewExtension(initialEnabled = true, getHtmlLiveCal
   });
 
   return [modeField, decoField];
+}
+
+// ---------------------------------------------------------------------------
+// Floating Selection Bubble Toolbar
+// ---------------------------------------------------------------------------
+
+function toggleInlineWrap(view, openMark, closeMark = openMark) {
+  const { state } = view;
+  const sel = state.selection.main;
+  if (sel.empty) return;
+
+  const from = sel.from;
+  const to = sel.to;
+  const text = state.sliceDoc(from, to);
+  const oLen = openMark.length;
+  const cLen = closeMark.length;
+
+  // Unwrap if markers are inside the selection
+  if (text.length >= oLen + cLen && text.startsWith(openMark) && text.endsWith(closeMark)) {
+    const inner = text.slice(oLen, text.length - cLen);
+    view.dispatch({
+      changes: { from, to, insert: inner },
+      selection: { anchor: from, head: from + inner.length },
+    });
+    view.focus();
+    return;
+  }
+
+  // Unwrap if markers sit immediately outside the selection
+  const before = state.sliceDoc(Math.max(0, from - oLen), from);
+  const after = state.sliceDoc(to, Math.min(state.doc.length, to + cLen));
+  if (before === openMark && after === closeMark) {
+    view.dispatch({
+      changes: [
+        { from: from - oLen, to: from, insert: '' },
+        { from: to, to: to + cLen, insert: '' },
+      ],
+      selection: { anchor: from - oLen, head: to - oLen },
+    });
+    view.focus();
+    return;
+  }
+
+  // Otherwise wrap the selection
+  view.dispatch({
+    changes: { from, to, insert: `${openMark}${text}${closeMark}` },
+    selection: { anchor: from + oLen, head: from + oLen + text.length },
+  });
+  view.focus();
+}
+
+function insertLink(view) {
+  const { state } = view;
+  const sel = state.selection.main;
+  if (sel.empty) return;
+  const text = state.sliceDoc(sel.from, sel.to);
+  const placeholder = 'url';
+  const insert = `[${text}](${placeholder})`;
+  const urlStart = sel.from + text.length + 3;
+  view.dispatch({
+    changes: { from: sel.from, to: sel.to, insert },
+    selection: { anchor: urlStart, head: urlStart + placeholder.length },
+  });
+  view.focus();
+}
+
+function cycleHeading(view) {
+  const { state } = view;
+  const sel = state.selection.main;
+  const line = state.doc.lineAt(sel.from);
+  const m = /^(#{1,6})\s+/.exec(line.text);
+  let nextPrefix = '# ';
+  let removeLen = 0;
+  if (m) {
+    removeLen = m[0].length;
+    const level = m[1].length;
+    if (level === 1) nextPrefix = '## ';
+    else if (level === 2) nextPrefix = '### ';
+    else nextPrefix = '';
+  }
+  const delta = nextPrefix.length - removeLen;
+  view.dispatch({
+    changes: { from: line.from, to: line.from + removeLen, insert: nextPrefix },
+    selection: {
+      anchor: Math.max(line.from, sel.from + delta),
+      head: Math.max(line.from, sel.to + delta),
+    },
+  });
+  view.focus();
+}
+
+const BUBBLE_ACTIONS = [
+  {
+    id: 'bold',
+    label: 'B',
+    title: 'Bold (**text**)',
+    cls: 'nd-bubble-bold',
+    run: (view) => toggleInlineWrap(view, '**'),
+  },
+  {
+    id: 'italic',
+    label: 'I',
+    title: 'Italic (*text*)',
+    cls: 'nd-bubble-italic',
+    run: (view) => toggleInlineWrap(view, '*'),
+  },
+  {
+    id: 'code',
+    label: '</>',
+    title: 'Inline code (`code`)',
+    cls: 'nd-bubble-code',
+    run: (view) => toggleInlineWrap(view, '`'),
+  },
+  {
+    id: 'link',
+    label: 'Link',
+    title: 'Link ([text](url))',
+    cls: 'nd-bubble-link',
+    svg: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.8 9.2a3 3 0 0 0 4.24 0l2.12-2.12a3 3 0 0 0-4.24-4.24L7.7 4.06"/><path d="M9.2 6.8a3 3 0 0 0-4.24 0L2.84 8.92a3 3 0 0 0 4.24 4.24L8.3 11.94"/></svg>',
+    run: insertLink,
+  },
+  {
+    id: 'math',
+    label: '$',
+    title: 'Inline math ($expr$)',
+    cls: 'nd-bubble-math',
+    run: (view) => toggleInlineWrap(view, '$'),
+  },
+  {
+    id: 'highlight',
+    label: 'Mark',
+    title: 'Highlight (==text==)',
+    cls: 'nd-bubble-highlight',
+    svg: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5l4 4L6.2 13.8H2.2v-4L9.5 2.5z"/><path d="M2 14.5h12"/></svg>',
+    run: (view) => toggleInlineWrap(view, '=='),
+  },
+  {
+    id: 'heading',
+    label: 'H',
+    title: 'Toggle heading (# / ## / ###)',
+    cls: 'nd-bubble-heading',
+    run: cycleHeading,
+  },
+];
+
+/**
+ * Floating selection bubble toolbar for Markdown modes (`live` and `raw`).
+ * Stays clamped within the editor viewport bounds and flips below selection near top edge.
+ */
+export function createSelectionBubbleExtension(getMode) {
+  return ViewPlugin.fromClass(
+    class SelectionBubblePlugin {
+      constructor(view) {
+        this.view = view;
+        this.dom = document.createElement('div');
+        this.dom.className = 'nd-bubble-toolbar';
+        this.dom.setAttribute('role', 'toolbar');
+        this.dom.setAttribute('aria-label', 'Text formatting');
+        this.dom.hidden = true;
+
+        BUBBLE_ACTIONS.forEach((act) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `nd-bubble-btn ${act.cls || ''}`.trim();
+          btn.title = act.title;
+          btn.setAttribute('aria-label', act.title);
+          if (act.svg) {
+            btn.innerHTML = act.svg;
+          } else {
+            btn.textContent = act.label;
+          }
+          btn.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            act.run(this.view);
+          });
+          this.dom.appendChild(btn);
+        });
+
+        view.dom.appendChild(this.dom);
+
+        this.rafId = null;
+        this.onScroll = () => this.schedulePosition();
+        this.onResize = () => this.schedulePosition();
+        view.scrollDOM.addEventListener('scroll', this.onScroll, { passive: true });
+        window.addEventListener('resize', this.onResize, { passive: true });
+        this.schedulePosition();
+      }
+
+      update(update) {
+        if (
+          update.selectionSet ||
+          update.docChanged ||
+          update.geometryChanged ||
+          update.focusChanged ||
+          update.viewportChanged
+        ) {
+          this.schedulePosition();
+        }
+      }
+
+      schedulePosition() {
+        if (this.rafId != null) return;
+        this.rafId = requestAnimationFrame(() => {
+          this.rafId = null;
+          this.position();
+        });
+      }
+
+      hide() {
+        this.dom.hidden = true;
+        this.dom.classList.remove('is-visible');
+      }
+
+      position() {
+        const view = this.view;
+        const mode = typeof getMode === 'function' ? getMode() : 'live';
+        if (mode !== 'live' && mode !== 'raw') {
+          this.hide();
+          return;
+        }
+        if (view.state.readOnly || !view.hasFocus) {
+          this.hide();
+          return;
+        }
+
+        const sel = view.state.selection.main;
+        if (sel.empty) {
+          this.hide();
+          return;
+        }
+        const selectedText = view.state.sliceDoc(sel.from, sel.to);
+        if (!selectedText || !selectedText.trim()) {
+          this.hide();
+          return;
+        }
+
+        const fromCoords = view.coordsAtPos(sel.from);
+        const toCoords = view.coordsAtPos(sel.to);
+        if (!fromCoords || !toCoords) {
+          this.hide();
+          return;
+        }
+
+        const editorRect = view.dom.getBoundingClientRect();
+        const boundsTop = Math.max(4, editorRect.top + 6);
+        const boundsBottom = Math.min(window.innerHeight - 4, editorRect.bottom - 6);
+        const boundsLeft = Math.max(4, editorRect.left + 8);
+        const boundsRight = Math.min(window.innerWidth - 4, editorRect.right - 8);
+
+        const selTop = Math.min(fromCoords.top, toCoords.top);
+        const selBottom = Math.max(fromCoords.bottom, toCoords.bottom);
+
+        // Hide if selection is completely scrolled outside the editor viewport
+        if (selBottom < boundsTop || selTop > boundsBottom) {
+          this.hide();
+          return;
+        }
+
+        // Measure toolbar dimensions without flashing
+        this.dom.hidden = false;
+        this.dom.style.visibility = 'hidden';
+        const tbRect = this.dom.getBoundingClientRect();
+        const tbWidth = tbRect.width || 220;
+        const tbHeight = tbRect.height || 34;
+
+        // Horizontal center: handle multi-line selections cleanly
+        let anchorX;
+        if (Math.abs(fromCoords.top - toCoords.top) < 8) {
+          anchorX = (fromCoords.left + toCoords.right) / 2;
+        } else {
+          anchorX = (fromCoords.left + Math.min(boundsRight, editorRect.left + editorRect.width / 2)) / 2;
+        }
+        let left = anchorX - tbWidth / 2;
+        left = Math.max(boundsLeft, Math.min(boundsRight - tbWidth, left));
+
+        // Vertical: prefer above selection; flip below if near top edge
+        const gap = 8;
+        let top = selTop - tbHeight - gap;
+        if (top < boundsTop) {
+          top = selBottom + gap;
+        }
+        top = Math.max(boundsTop, Math.min(boundsBottom - tbHeight, top));
+
+        this.dom.style.left = `${Math.round(left)}px`;
+        this.dom.style.top = `${Math.round(top)}px`;
+        this.dom.style.visibility = 'visible';
+        this.dom.classList.add('is-visible');
+      }
+
+      destroy() {
+        if (this.rafId != null) {
+          cancelAnimationFrame(this.rafId);
+          this.rafId = null;
+        }
+        this.view.scrollDOM.removeEventListener('scroll', this.onScroll);
+        window.removeEventListener('resize', this.onResize);
+        if (this.dom.parentNode) {
+          this.dom.parentNode.removeChild(this.dom);
+        }
+      }
+    }
+  );
 }
