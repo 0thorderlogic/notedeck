@@ -4,3 +4,5 @@ app-icon.png
 dist/
 src-tauri/binaries/
 .claude/
+PLAN.md
+PHASE5.md

@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 description = "NoteDeck user interface in Leptos (CSR), built with Trunk"
 
-# Its own Cargo root, separate from src-tauri (see PHASE5.md).
+# Its own Cargo root, separate from src-tauri.
 [workspace]
 
 [dependencies]
