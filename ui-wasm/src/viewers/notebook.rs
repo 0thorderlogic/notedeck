@@ -1054,6 +1054,12 @@ fn SandboxedFrame(
     let msg_guard: Rc<RefCell<Option<Closure<dyn FnMut(MessageEvent)>>>> = Rc::new(RefCell::new(None));
     let obs_slot: Rc<RefCell<Option<JsValue>>> = Rc::new(RefCell::new(None));
     let obs_cb: Rc<RefCell<Option<Closure<dyn FnMut(JsValue)>>>> = Rc::new(RefCell::new(None));
+    // The builders leave the bridge's token empty; give the document this frame's token,
+    // or the size messages it posts are never matched. The bridge tag is the last one.
+    let mut html_doc = html_doc;
+    if let Some(at) = html_doc.rfind(r#"data-nd-token="""#) {
+        html_doc.insert_str(at + r#"data-nd-token=""#.len(), &token);
+    }
     let doc_rc = Rc::new(html_doc);
 
     let nb_setup = nb.clone();

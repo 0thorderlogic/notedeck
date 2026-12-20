@@ -148,6 +148,8 @@ pub struct Store {
     pub notes_preview: RwSignal<bool>,
     pub notes_target: RwSignal<Option<(u32, String)>>,
     pub notes_body: RwSignal<String>,
+    /// Bumped when a PDF highlight is added, edited or deleted.
+    pub annot_rev: RwSignal<u64>,
     pub notes_dirty: StoredValue<bool>,
     pub notes_status: RwSignal<String>,
     pub notes_html: RwSignal<String>,
@@ -223,6 +225,7 @@ impl Store {
             notes_preview: RwSignal::new(false),
             notes_target: RwSignal::new(None),
             notes_body: RwSignal::new(String::new()),
+            annot_rev: RwSignal::new(0),
             notes_dirty: StoredValue::new(false),
             notes_status: RwSignal::new("Ready".into()),
             notes_html: RwSignal::new(String::new()),

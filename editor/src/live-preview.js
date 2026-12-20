@@ -979,16 +979,17 @@ function buildLiveDecorations(state, getHtmlLiveCallbacks) {
   const tree = syntaxTree(state);
   tree.iterate({
     enter(node) {
-      const lineNoAt = doc.lineAt(node.from).number;
-      if (codeBlockLines.has(lineNoAt)) return false;
-      if (overlapsRange(blockReplaced, node.from, node.to)) return false;
-
       if (
         node.name === 'StrongEmphasis' ||
         node.name === 'Emphasis' ||
         node.name === 'Strikethrough' ||
         node.name === 'InlineCode'
       ) {
+        // Only the inline nodes are filtered: the Document and other ancestors
+        // start on, or overlap, code and widget blocks but must still be walked.
+        if (codeBlockLines.has(doc.lineAt(node.from).number)) return false;
+        if (overlapsRange(blockReplaced, node.from, node.to)) return false;
+
         const cls =
           node.name === 'StrongEmphasis'
             ? 'nd-strong'

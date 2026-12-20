@@ -88,6 +88,8 @@ struct Inner {
     keep: RefCell<Vec<Box<dyn Any>>>,
     on_find: RefCell<Option<Cb<FindCount>>>,
     destroyed: Cell<bool>,
+    /// Page asked for before the document finished loading.
+    pending_page: Cell<Option<u32>>,
     has_doc: RwSignal<bool>,
     placeholder: RwSignal<String>,
     pages: RwSignal<u32>,
@@ -109,6 +111,7 @@ impl PdfHandle {
             keep: RefCell::new(Vec::new()),
             on_find: RefCell::new(None),
             destroyed: Cell::new(false),
+            pending_page: Cell::new(None),
             has_doc: RwSignal::new(false),
             placeholder: RwSignal::new(String::new()),
             pages: RwSignal::new(0),
@@ -192,6 +195,11 @@ impl PdfHandle {
         };
         let v = JsFuture::from(promise).await.map_err(|e| js_err(&e))?;
         let n = v.as_f64().unwrap_or(0.0) as u32;
+        if n > 0 {
+            if let Some(page) = self.0.pending_page.take() {
+                self.set_page(page);
+            }
+        }
         Ok((n > 0).then_some(n))
     }
 
@@ -231,8 +239,10 @@ impl PdfHandle {
 
     /// Jump directly to a 1-based PDF page number.
     pub fn set_page(&self, page: u32) {
-        if let Some(core) = self.0.core.borrow().as_ref() {
-            core.set_page(page.max(1));
+        let page = page.max(1);
+        match self.0.core.borrow().as_ref() {
+            Some(core) if core.num_pages() > 0 => core.set_page(page),
+            _ => self.0.pending_page.set(Some(page)),
         }
     }
 
@@ -627,6 +637,7 @@ fn pages_status(n: u32) -> String {
 /// A library .pdf file with non-destructive highlight overlays & selection toolbar.
 #[component]
 pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
+    let store = crate::state::use_store();
     let handle = PdfHandle::new();
     handle.set_on_find(ctx.on_find_count.clone());
     (ctx.register)(pdf_api(&handle));
@@ -663,6 +674,17 @@ pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
                 }
                 Ok(None) => {}
                 Err(e) => handle.set_placeholder(&format!("Cannot open this PDF: {e}")),
+            }
+        });
+    }
+
+    // Repaint when highlights change here or in the Notes drawer.
+    {
+        let refresh = StoredValue::new_local(refresh_hl.clone());
+        Effect::new(move |prev: Option<()>| {
+            store.annot_rev.track();
+            if prev.is_some() {
+                refresh.with_value(|f| f());
             }
         });
     }
@@ -710,11 +732,11 @@ pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
     };
 
     let save_hl: StoredValue<Rc<dyn Fn(&'static str)>, LocalStorage> = StoredValue::new_local({
-        let (root, path, refresh_hl, set_status) = (ctx.root, ctx.path.clone(), refresh_hl.clone(), ctx.set_status.clone());
+        let (root, path, set_status) = (ctx.root, ctx.path.clone(), ctx.set_status.clone());
         Rc::new(move |color: &'static str| {
             let Some((page, rect_json, quote)) = sel_pending.get_untracked() else { return };
             let comment = note_draft.get_untracked();
-            let (p, rf, st) = (path.clone(), refresh_hl.clone(), set_status.clone());
+            let (p, st) = (path.clone(), set_status.clone());
             sel_pending.set(None);
             sel_pos.set(None);
             note_draft.set(String::new());
@@ -724,7 +746,7 @@ pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
             spawn_local(async move {
                 match crate::tauri::add_pdf_annotation(root, &p, page, &rect_json, &quote, &comment, color).await {
                     Ok(_) => {
-                        rf();
+                        store.annot_rev.update(|t| *t += 1);
                         st(format!("Saved {color} highlight on page {page}"));
                     }
                     Err(e) => st(format!("Could not save highlight: {e}")),

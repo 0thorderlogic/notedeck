@@ -505,25 +505,15 @@ export function create(container, options = {}) {
     revealLine(line) {
       const target = Math.max(1, Math.min(view.state.doc.lines, Number(line) || 1));
       const lineObj = view.state.doc.line(target);
+      // CodeMirror's own scrolling re-measures as it goes; heights of lines that
+      // have not been drawn yet are only estimates, so a computed offset falls short.
       view.dispatch({
         selection: { anchor: lineObj.from },
-        effects: [setRevealLineEffect.of(target)],
+        effects: [
+          setRevealLineEffect.of(target),
+          EditorView.scrollIntoView(lineObj.from, { y: 'center' }),
+        ],
       });
-      try {
-        const block = view.lineBlockAt(lineObj.from);
-        const scroller = view.scrollDOM;
-        const viewHeight = scroller.clientHeight || 0;
-        const targetTop = Math.max(0, block.top + block.height / 2 - viewHeight / 2);
-        if (typeof scroller.scrollTo === 'function') {
-          scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
-        } else {
-          scroller.scrollTop = targetTop;
-        }
-      } catch (_err) {
-        view.dispatch({
-          effects: [EditorView.scrollIntoView(lineObj.from, { y: 'center' })],
-        });
-      }
       if (revealTimer) clearTimeout(revealTimer);
       revealTimer = setTimeout(() => {
         revealTimer = null;

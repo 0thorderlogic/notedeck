@@ -6,7 +6,7 @@ use serde_json::json;
 use wasm_bindgen::JsCast;
 
 use crate::state::{use_store, Current, MainView, SearchRow, Store};
-use notedeck_types::SearchResult;
+use notedeck_types::{MatchLocation, SearchResult};
 use crate::tauri::invoke;
 use crate::util::{by_id, icon_view, kind_icon_static, parent_path, query, sleep, spawn, storage_set, timeout, toast, toast_err};
 
@@ -253,16 +253,38 @@ impl Store {
 
     pub fn pick_search(self, i: usize) {
         let Some(r) = self.search_results.with_untracked(|v| v.get(i).cloned()) else { return };
+        let query = self.search_query.get_untracked();
         self.close_search();
         if r.source == "cmd" {
             run_command(self, &r.path);
             return;
         }
         self.reveal_in_tree(r.root, &r.path);
-        let target_jump = r.page.or(r.line).filter(|&n| n > 0).map(|n| n as u32);
+        let mut target_jump = r.page.or(r.line).filter(|&n| n > 0).map(|n| n as u32);
         let open_notes = r.source == "note" || r.match_kind == "annotation";
         spawn(async move {
-            self.open_entry(r.root, &r.path, None).await;
+            // A match inside the file: ask where it is. Lines are only addressable in the
+            // editor, so they are looked up before opening. A large PDF takes a while to
+            // search, so it opens first and jumps when the page is known.
+            let wants_match = target_jump.is_none() && r.source == "file" && !r.is_dir;
+            let pdf = r.kind == "pdf";
+            let args = serde_json::json!({"root": r.root, "path": r.path, "query": query});
+            let mut edit = None;
+            if wants_match && !pdf {
+                if let Ok(at) = invoke::<_, MatchLocation>("locate_match", &args).await {
+                    target_jump = at.line;
+                    edit = at.line.map(|_| true);
+                }
+            }
+            self.open_entry(r.root, &r.path, edit).await;
+            if wants_match && pdf {
+                if let Ok(at) = invoke::<_, MatchLocation>("locate_match", &args).await {
+                    if !self.is_current(r.root, &r.path) {
+                        return;
+                    }
+                    target_jump = at.page;
+                }
+            }
             if open_notes {
                 self.toggle_notes(Some(true));
             }

@@ -120,7 +120,6 @@ pub fn NotesDrawer() -> impl IntoView {
     let backlinks: RwSignal<Vec<Backlink>> = RwSignal::new(Vec::new());
     let backlinks_loading: RwSignal<bool> = RwSignal::new(false);
     let pdf_annots: RwSignal<Vec<PdfAnnotation>> = RwSignal::new(Vec::new());
-    let annot_reload: RwSignal<u64> = RwSignal::new(0);
 
     let is_pdf_target = move || {
         store.notes_target.with(|t| {
@@ -132,7 +131,7 @@ pub fn NotesDrawer() -> impl IntoView {
     Effect::new(move |_| {
         let open = store.notes_open.get();
         let target = store.notes_target.get();
-        let _tick = annot_reload.get();
+        let _tick = store.annot_rev.get();
         if !open {
             return;
         }
@@ -285,7 +284,7 @@ pub fn NotesDrawer() -> impl IntoView {
                                                         if let Err(e) = update_pdf_annotation(root, &id, &cm, &next_col).await {
                                                             toast_err(e);
                                                         } else {
-                                                            annot_reload.update(|t| *t += 1);
+                                                            store.annot_rev.update(|t| *t += 1);
                                                         }
                                                     });
                                                 }>
@@ -301,7 +300,7 @@ pub fn NotesDrawer() -> impl IntoView {
                                                     if let Err(e) = delete_pdf_annotation(root, &id).await {
                                                         toast_err(e);
                                                     } else {
-                                                        annot_reload.update(|t| *t += 1);
+                                                        store.annot_rev.update(|t| *t += 1);
                                                     }
                                                 });
                                             }>"\u{00d7}"</button>
@@ -321,7 +320,7 @@ pub fn NotesDrawer() -> impl IntoView {
                                                     if let Err(e) = update_pdf_annotation(root, &id, &next, &c).await {
                                                         toast_err(e);
                                                     } else {
-                                                        annot_reload.update(|t| *t += 1);
+                                                        store.annot_rev.update(|t| *t += 1);
                                                     }
                                                 });
                                             }/>

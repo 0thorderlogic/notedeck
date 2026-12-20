@@ -1010,28 +1010,14 @@ body.dirty .status-dirty { display: inline; }
   user-select: text;
   background: var(--bg);
 }
-.code-table {
-  display: table;
-  width: 100%;
-  border-collapse: collapse;
-}
-.code-line { display: table-row; }
+/* `highlight_code` puts each line in a block with an inline-block number, and its
+   inline styles size the number column. */
 .code-ln {
-  display: table-cell;
-  width: 1%;
-  min-width: 46px;
-  padding: 0 14px 0 16px;
-  text-align: right;
   color: var(--fg-faint);
-  user-select: none;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.code-src {
-  display: table-cell;
-  padding-right: 20px;
-  white-space: pre;
-}
+.code-src { white-space: pre; }
 mark.nd-find-hit,
 .code-hl mark.find-hit, .text-view mark.find-hit, .docx-scroll mark.find-hit, .sheet-scroll td.find-hit {
   background: var(--mark);
@@ -1979,11 +1965,10 @@ html[data-theme="dark"] {
 
 /* ---------------------------------------------------------- Backlinks panel in notes drawer */
 .notes-backlinks {
-  border-top: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  max-height: 42%;
-  min-height: 84px;
+  flex: 1;
+  min-height: 0;
   background: var(--bg-side);
 }
 .notes-backlinks-head {
@@ -2004,6 +1989,8 @@ html[data-theme="dark"] {
   font-variant-numeric: tabular-nums;
 }
 .notes-backlinks-list {
+  flex: 1;
+  min-height: 0;
   overflow: auto;
   padding: 0 8px 8px;
   display: flex;
@@ -2589,11 +2576,10 @@ html[data-theme="dark"] {
   color: var(--accent-fg);
 }
 .notes-annots {
-  border-top: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  max-height: 36%;
-  min-height: 64px;
+  flex: 1;
+  min-height: 0;
   background: var(--bg-side);
 }
 .notes-annot-item {
@@ -3363,7 +3349,7 @@ html[data-theme="dark"] .nd-hl-swatch {
 }
 .nb-code-preview pre {
   margin: 0;
-  padding: 0;
+  padding: 0 !important;
   background: transparent !important;
   font: inherit;
   white-space: pre;
@@ -3435,6 +3421,8 @@ html[data-theme="dark"] .nd-hl-swatch {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: #ffffff;
+  /* Otherwise the white shows through the translucent border in dark themes. */
+  background-clip: padding-box;
 }
 
 .nb-output-placeholder {

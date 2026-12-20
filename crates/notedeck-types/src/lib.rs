@@ -103,6 +103,15 @@ pub struct Node {
     pub children: Option<Vec<Node>>,
 }
 
+/// Where a search term first occurs inside a file.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MatchLocation {
+    /// 1-based PDF page.
+    pub page: Option<u32>,
+    /// 1-based line of a Markdown, LaTeX or text file.
+    pub line: Option<u32>,
+}
+
 /// One row of the search palette: a name match or a full-text hit.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SearchResult {

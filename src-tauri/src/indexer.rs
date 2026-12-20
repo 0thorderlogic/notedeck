@@ -115,6 +115,37 @@ fn is_pptx_text_part(name: &str) -> bool {
         || (name.starts_with("ppt/notesSlides/notesSlide") && name.ends_with(".xml"))
 }
 
+/// First line (text formats) or page (PDF) containing every term, else any term.
+/// `terms` must be lowercase.
+pub fn locate_terms(path: &Path, terms: &[String]) -> (Option<u32>, Option<u32>) {
+    if terms.is_empty() {
+        return (None, None);
+    }
+    fn first<'a>(parts: impl Iterator<Item = &'a str>, terms: &[String]) -> Option<u32> {
+        let mut any = None;
+        for (i, part) in parts.enumerate() {
+            let low = part.to_lowercase();
+            if terms.iter().all(|t| low.contains(t.as_str())) {
+                return Some(i as u32 + 1);
+            }
+            if any.is_none() && terms.iter().any(|t| low.contains(t.as_str())) {
+                any = Some(i as u32 + 1);
+            }
+        }
+        any
+    }
+    match kind_of(path) {
+        "markdown" | "text" | "latex" => (None, first(read_string(path).lines(), terms)),
+        "pdf" => {
+            let p = path.to_path_buf();
+            let pages = std::panic::catch_unwind(move || pdf_extract::extract_text_by_pages(&p).unwrap_or_default())
+                .unwrap_or_default();
+            (first(pages.iter().map(String::as_str), terms), None)
+        }
+        _ => (None, None),
+    }
+}
+
 pub fn extract_text(path: &Path) -> String {
     let text = match kind_of(path) {
         "markdown" | "text" | "latex" => read_string(path),
@@ -1384,5 +1415,24 @@ Cost is 50\% and \cite{smith2020, doe2021}.
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod locate_tests {
+    use super::*;
+
+    #[test]
+    fn locate_terms_prefers_a_line_with_all_terms_then_any() {
+        let dir = std::env::temp_dir().join(format!("nd-locate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.md");
+        std::fs::write(&f, "one\nRed fox\nblue\nred and BLUE\n").unwrap();
+        let terms = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(locate_terms(&f, &terms(&["red", "blue"])), (None, Some(4)));
+        assert_eq!(locate_terms(&f, &terms(&["blue", "absent"])), (None, Some(3)));
+        assert_eq!(locate_terms(&f, &terms(&["absent"])), (None, None));
+        assert_eq!(locate_terms(&f, &[]), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

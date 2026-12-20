@@ -13,7 +13,7 @@ use crate::library::{self, check_name, move_path, unique_path};
 use crate::state::{to_rel, AppState};
 use notedeck_types::{
     Backlink, BookInfo, CompileResult, Config, CustomTheme, DocxPreview, EmbedContent, EngineInfo, Entry,
-    ExportResult, FolderViewResult, GraphData, LatexTableRefreshResult, LinkTarget, Meta, NbEnvStatus,
+    ExportResult, FolderViewResult, GraphData, LatexTableRefreshResult, LinkTarget, MatchLocation, Meta, NbEnvStatus,
     NbKernelChoice, NbKernelStartResult, Node, Overview, PdfAnnotation, PdfLoc, PptxPreview, RenameResult,
     Rendered, ResolvedLink, Root, SearchResult, SheetCell, SheetEdit, SourceLoc, TabRef, WordStats,
 };
@@ -867,6 +867,23 @@ fn merge_search(names: Vec<(u32, library::NameMatch)>, mut hits: Vec<db::Hit>) -
         .collect();
     out.extend(content);
     out
+}
+
+/// Page or line of a search result's first match, looked up when it is picked.
+#[tauri::command]
+pub async fn locate_match(state: State<'_, AppState>, root: u32, path: String, query: String) -> R<MatchLocation> {
+    let abs = state.resolve(root, &path)?;
+    blocking(move || {
+        let terms: Vec<String> = db::parse_search_query(&query)
+            .terms
+            .iter()
+            .map(|t| t.replace('"', "").to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let (page, line) = indexer::locate_terms(&abs, &terms);
+        Ok(MatchLocation { page, line })
+    })
+    .await
 }
 
 /// Search every library: file and folder names, indexed contents, companion notes, and PDF annotations.
