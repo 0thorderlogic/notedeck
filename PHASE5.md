@@ -4,10 +4,9 @@ Working notes for moving `ui/*.js` to a Leptos CSR app built by Trunk. Branch: `
 
 ## Ground rules
 
-- **No cutover until parity.** The JS UI in `ui/` stays the default (`frontendDist: "../ui"`).
-  The Leptos UI is opt-in with `src-tauri/tauri.leptos.conf.json`:
-  `cargo tauri dev --config tauri.leptos.conf.json` / `cargo tauri build --config tauri.leptos.conf.json`.
-  Flipping the default and deleting the ported JS is the last stage.
+- **Cutover done (stage 5).** The Leptos UI is the default (`frontendDist: "../ui-wasm/dist"`,
+  Trunk runs from `beforeDevCommand` / `beforeBuildCommand`); the old JS UI and
+  `tauri.leptos.conf.json` are gone (see git history before the cutover commit).
 - **`src-tauri` stays its own crate root** (no workspace root): `target/`, `Cargo.lock`, the
   release profile, installer paths, CI globs and the commands in `CLAUDE.md` do not move.
   Plain `cargo run` / `cargo check` / `cargo test` in `src-tauri/` never need Trunk.
@@ -38,7 +37,6 @@ ui-wasm/                 Leptos 0.8 CSR app (own Cargo root, own Cargo.lock/targ
     sidebar.rs tabs.rs toolbar.rs search.rs notes.rs settings.rs find.rs outline.rs
     viewers/             one module per viewer kind (port of ui/viewers.js, ui/latex.js)
     debug.rs             debug-only window.__nd equivalent for probes
-src-tauri/tauri.leptos.conf.json
 ```
 
 Types: `notedeck-types` derives `Serialize + Deserialize`. Fields that are `&'static str` in the
@@ -76,4 +74,8 @@ backend today (`kind`, `source`, …) become `String` there; the JSON is identic
   panic-free (dev-hook probe). Tidy-up left: `text_util`, `latex_hl`, `latex_keys`, `latex_ui`
   are `#[path]` modules (declare them in `viewers/mod.rs`); viewers report some errors through
   the status bar or their own toast instead of `util::toast`.
-- [ ] Stage 5
+- [x] Stage 5 (cutover: Leptos is the default; `ui/app.js`, `viewers.js`, `latex.js`, `util.js`, `index.html` and
+  `tauri.leptos.conf.json` removed; `ui/` keeps only the shared assets (`app.css`, `frame-bridge.js`, `icon.png`,
+  `vendor/`); CI installs the wasm target and Trunk 0.22.2; README and CLAUDE.md updated; the `#[path]` viewer
+  modules are declared in `viewers/mod.rs`. `build.rs` creates an empty `ui-wasm/dist` so `cargo check`/`test` work
+  on a fresh checkout. Doc comments in `ui-wasm` that say "port of `ui/app.js`" etc. refer to the removed JS.)

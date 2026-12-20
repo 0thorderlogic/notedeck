@@ -114,19 +114,26 @@ JSON themes are built in.
 ```bash
 sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+rustup target add wasm32-unknown-unknown
 cargo install tauri-cli --version "^2" --locked
+cargo install trunk --version 0.22.2 --locked
 ```
+
+The UI is a Leptos app compiled to WebAssembly by [Trunk](https://trunkrs.dev) (`ui-wasm/`).
+`cargo tauri build` and `cargo tauri dev` run Trunk for you.
 
 ```bash
 cd src-tauri
-cargo run                                   # development build
 cargo tauri build --bundles deb,appimage    # installers in target/release/bundle/
+cargo tauri dev                             # development build (rebuilds the UI first)
+# or, without the Tauri CLI: (cd ../ui-wasm && trunk build) && cargo run
 ```
 
 ### Windows
 
 Install [Rust](https://rustup.rs) and the *Microsoft C++ Build Tools*. WebView2 is
-already part of Windows 10/11. Then run `cargo install tauri-cli --version "^2" --locked`
+already part of Windows 10/11. Then run `rustup target add wasm32-unknown-unknown`,
+`cargo install tauri-cli --version "^2" --locked`, `cargo install trunk --version 0.22.2 --locked`
 and `cargo tauri build` inside `src-tauri`. The `.msi` and `.exe` installers are in
 `src-tauri\target\release\bundle\`.
 
@@ -155,15 +162,14 @@ src-tauri/src/
   synctex.rs    source ↔ PDF position mapping
   theme.rs      custom themes
   convert.rs    LibreOffice → PDF conversion (optional, cached)
-ui/             plain HTML/CSS/JS, no build step
-  app.js        sidebar, tree, toolbar, search, organize actions
-  viewers.js    one viewer/editor per file type
-  latex.js      LaTeX editor and PDF preview
-  util.js       icons, dialogs, helpers
-  vendor/       pdf.js, KaTeX (see licenses inside)
+ui-wasm/        Leptos (Rust -> WebAssembly) UI, built by Trunk
+  src/          app shell: sidebar, tabs, toolbar, search, notes drawer, settings, …
+  src/viewers/  one viewer/editor per file type (markdown, html, text, sheet, pdf, docx, pptx, LaTeX, …)
+crates/notedeck-types/  serde types shared by the backend and the UI
+ui/             static assets the UI shares: app.css, frame-bridge.js, icon, vendor/ (pdf.js, KaTeX)
 ```
 
-## Third-party libraries (bundled in `ui/vendor`)
+## Third-party libraries (bundled in `ui/vendor`, copied into the app by Trunk)
 
 * [pdf.js](https://github.com/mozilla/pdf.js) 4.10.38, Apache-2.0
 * [KaTeX](https://katex.org) 0.19.1, MIT (math in Markdown notes)

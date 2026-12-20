@@ -100,7 +100,7 @@ impl PreviewStore {
     }
 }
 
-/// Base URL of this protocol as the webview sees it (`ui/util.js` picks the same one).
+/// Base URL of this protocol as the webview sees it (`ui-wasm/src/util.rs` picks the same one).
 pub const NOTEFILE_BASE: &str = if cfg!(windows) { "http://notefile.localhost/" } else { "notefile://localhost/" };
 
 /// Most rendered Word documents whose images stay servable.

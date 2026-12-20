@@ -9,7 +9,7 @@ use leptos::task::spawn_local;
 use notedeck_types::HeadingItem;
 use web_sys::HtmlIFrameElement;
 
-use super::basic::text_util::{
+use super::text_util::{
     build_md_doc, listen_frame, markdown_css, on_load_once, post, read_text, render_md, FindWaiter, Local,
 };
 use super::common::{dir_url, frame, next_token};
@@ -30,7 +30,7 @@ pub fn MarkdownView(ctx: ViewerCtx) -> impl IntoView {
     let path = Rc::new(RefCell::new(ctx.path.clone()));
     let outline: Rc<RefCell<Vec<HeadingItem>>> = Rc::new(RefCell::new(Vec::new()));
     let waiter = Rc::new(FindWaiter::default());
-    let guard: Rc<RefCell<Option<super::basic::text_util::MsgGuard>>> = Rc::new(RefCell::new(None));
+    let guard: Rc<RefCell<Option<super::text_util::MsgGuard>>> = Rc::new(RefCell::new(None));
 
     // Theme / custom-theme colours: push into the frame whenever they change.
     {

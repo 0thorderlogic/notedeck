@@ -8,7 +8,7 @@
 //!
 //! Files: `latex_hl.rs` (tokenizer + incremental overlay), `latex_keys.rs` (toolbar snippets and
 //! key handling), `latex_ui.rs` (toast, confirm, status chip, problems panel), `pdf.rs` (PDF pane).
-//! They are declared here with `#[path]` because `viewers/mod.rs` is not ours to edit.
+//! They are declared in `viewers/mod.rs`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -25,21 +25,14 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlElement, HtmlTextAreaElement};
 
-#[path = "latex_hl.rs"]
-mod latex_hl;
-#[path = "latex_keys.rs"]
-mod latex_keys;
-#[path = "latex_ui.rs"]
-mod latex_ui;
-
 use super::common::TextareaFinder;
 use super::pdf::{pdf_api, PdfHandle, PdfSurface};
 use super::{FindCount, LocalFuture, ViewerApi, ViewerCtx};
 use crate::tauri::{invoke, invoke_bytes, invoke_unit, NoArgs};
 use crate::util::{base_name, icon, storage_get, storage_set};
-use latex_hl::Highlighter;
-use latex_keys::{apply_tool, handle_edit_key, line_of, line_start_offset, Caret, Edit, KeyAction, LATEX_TOOLS};
-use latex_ui::{confirm_box, diag_error, toast, Chip, Diag, Problems, ProblemsPanel};
+use super::latex_hl::Highlighter;
+use super::latex_keys::{apply_tool, handle_edit_key, line_of, line_start_offset, Caret, Edit, KeyAction, LATEX_TOOLS};
+use super::latex_ui::{confirm_box, diag_error, toast, Chip, Diag, Problems, ProblemsPanel};
 
 /// ms after the last keystroke before a quick compile.
 const QUICK_DELAY: u64 = 900;

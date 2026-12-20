@@ -25,6 +25,9 @@ pub mod common;
 pub mod docx;
 pub mod html;
 pub mod latex;
+mod latex_hl;
+mod latex_keys;
+mod latex_ui;
 pub mod markdown;
 pub mod office;
 pub mod pdf;
@@ -32,6 +35,7 @@ pub mod pptx;
 pub mod sheet;
 pub mod split;
 pub mod text;
+pub mod text_util;
 
 pub type LocalFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 

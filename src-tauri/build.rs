@@ -11,5 +11,9 @@ fn main() {
         let _ = std::fs::write(&sidecar, b"");
     }
     println!("cargo:rerun-if-changed=binaries");
+    // frontendDist (the Trunk output) must exist for tauri-build, even for `cargo check` / `cargo test`
+    // on a fresh checkout. `cargo tauri build` runs Trunk first (beforeBuildCommand); a bare
+    // `cargo run` needs `trunk build` in ../ui-wasm beforehand, otherwise the window is empty.
+    let _ = std::fs::create_dir_all("../ui-wasm/dist");
     tauri_build::build()
 }

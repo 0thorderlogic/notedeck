@@ -4,7 +4,9 @@
   "version": "0.1.0",
   "identifier": "dev.notedeck.app",
   "build": {
-    "frontendDist": "../ui"
+    "frontendDist": "../ui-wasm/dist",
+    "beforeDevCommand": { "script": "trunk build", "cwd": "../ui-wasm", "wait": true },
+    "beforeBuildCommand": { "script": "trunk build --release", "cwd": "../ui-wasm" }
   },
   "app": {
     "withGlobalTauri": true,
@@ -19,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' notefile: http://notefile.localhost blob: data:; font-src 'self' data: blob:; frame-src 'self' notefile: http://notefile.localhost blob:; connect-src 'self' ipc: http://ipc.localhost blob: data:; worker-src 'self' blob:; media-src 'self' notefile: http://notefile.localhost blob: data:; object-src 'none'; base-uri 'self' notefile: http://notefile.localhost"
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' notefile: http://notefile.localhost blob: data:; font-src 'self' data: blob:; frame-src 'self' notefile: http://notefile.localhost blob:; connect-src 'self' ipc: http://ipc.localhost blob: data:; worker-src 'self' blob:; media-src 'self' notefile: http://notefile.localhost blob: data:; object-src 'none'; base-uri 'self' notefile: http://notefile.localhost"
     }
   },
   "bundle": {

@@ -11,7 +11,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use web_sys::HtmlIFrameElement;
 
-use super::basic::text_util::{
+use super::text_util::{
     drop_preview, inject_into_html, listen_frame, post, read_text, set_preview, FindWaiter, Local, MsgGuard,
 };
 use super::common::{dir_url, frame, next_token, note_bridge_url, preview_url};

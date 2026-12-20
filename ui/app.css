@@ -1044,7 +1044,7 @@ mark.nd-find-hit.nd-find-active,
   background: var(--accent-soft);
   white-space: normal;
 }
-/* Virtualized grid (viewers.js sheetView): fixed row height and column width, spacer
+/* Virtualized grid (ui-wasm/src/viewers/sheet.rs): fixed row height and column width, spacer
    rows/cells for what is not rendered. Keep the height in step with ROW_H / COL_W. */
 .grid.virtual { table-layout: fixed; }
 .grid.virtual th, .grid.virtual td {

@@ -14,7 +14,7 @@ use notedeck_types::HeadingItem;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlElement, HtmlIFrameElement, HtmlTextAreaElement};
 
-use super::basic::text_util::{
+use super::text_util::{
     apply_tool, build_md_doc, clear_timeout, drop_preview, inject_into_html, insert_tab, line_height, listen_frame,
     markdown_css, on_load_once, post, read_text, render_md, set_preview, set_timeout, write_text, Debounce,
     FindWaiter, Local, MsgGuard, MD_TOOLS,
@@ -241,7 +241,7 @@ pub fn SplitEditor(ctx: ViewerCtx, is_md: bool) -> impl IntoView {
     let gutter_ref = NodeRef::<html::Div>::new();
     let slot: Rc<RefCell<Option<Rc<Split>>>> = Rc::new(RefCell::new(None));
     let sync_sig = RwSignal::new(storage_get("ndScrollSync").as_deref() != Some("0"));
-    let tools: &'static [super::basic::text_util::Tool] = if is_md { MD_TOOLS } else { &[] };
+    let tools: &'static [super::text_util::Tool] = if is_md { MD_TOOLS } else { &[] };
 
     // Theme / preview colours (markdown only).
     {

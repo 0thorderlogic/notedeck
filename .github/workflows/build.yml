@@ -22,12 +22,20 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: |
+            src-tauri
+            ui-wasm
 
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
+
+      # The UI is a Leptos/WASM app built by Trunk; tauri.conf.json's beforeBuildCommand runs it.
+      - name: Install Trunk
+        run: cargo install trunk --version 0.22.2 --locked
 
       - name: Fetch Tectonic sidecar (Linux)
         if: runner.os == 'Linux'

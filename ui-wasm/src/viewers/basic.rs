@@ -9,9 +9,6 @@ use super::{ViewerApi, ViewerCtx};
 use crate::tauri::invoke_unit;
 use crate::util::{base_name, file_url, icon};
 
-#[path = "text_util.rs"]
-pub mod text_util;
-
 /// viewers.js `imageView`: fit-to-window, click toggles actual size.
 #[component]
 pub fn ImageView(ctx: ViewerCtx) -> impl IntoView {

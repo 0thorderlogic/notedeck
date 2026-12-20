@@ -14,7 +14,7 @@ use serde::Serialize;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlTextAreaElement};
 
-use super::basic::text_util::{insert_tab, read_text, word_stats, write_text, Debounce, Local};
+use super::text_util::{insert_tab, read_text, word_stats, write_text, Debounce, Local};
 use super::common::{DomFinder, TextareaFinder};
 use super::{FindCount, LocalFuture, ViewerApi, ViewerCtx};
 use crate::tauri::invoke;
@@ -253,7 +253,7 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
                 *original.borrow_mut() = t.clone();
                 refresher.refresh(t);
                 let ta_focus = ta.clone();
-                super::basic::text_util::set_timeout(0, move || {
+                super::text_util::set_timeout(0, move || {
                     let _ = ta_focus.focus();
                 });
 
