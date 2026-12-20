@@ -11,6 +11,7 @@ Offline, open-format and fast. For Linux and Windows.
 [![Build installers](https://github.com/snehangshu2002/notedeck/actions/workflows/build.yml/badge.svg)](https://github.com/snehangshu2002/notedeck/actions/workflows/build.yml)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-informational)
 ![Built with Rust](https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri%202-orange)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [**Download**](#download) · [Features](#features) · [Screenshots](#screenshots) · [Shortcuts](#keyboard-shortcuts) · [Build from source](#building-from-source)
 
@@ -233,3 +234,8 @@ ui/             static assets the UI shares: app.css, frame-bridge.js, icon, ven
 
 * [pdf.js](https://github.com/mozilla/pdf.js) 4.10.38, Apache-2.0
 * [KaTeX](https://katex.org) 0.19.1, MIT (math in Markdown notes)
+
+## License
+
+NoteDeck is released under the [MIT License](LICENSE). The bundled third-party libraries keep their
+own licenses, listed above.

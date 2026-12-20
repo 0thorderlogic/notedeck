@@ -3,6 +3,7 @@ name = "notedeck"
 version = "0.2.0"
 description = "NoteDeck - a lightweight notes library for HTML, Markdown, PDF and Office files"
 edition = "2021"
+license = "MIT"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

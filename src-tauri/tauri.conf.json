@@ -28,6 +28,8 @@
     "active": true,
     "targets": ["deb", "appimage", "msi", "nsis"],
     "category": "Productivity",
+    "license": "MIT",
+    "licenseFile": "../LICENSE",
     "externalBin": ["binaries/notedeck-tectonic"],
     "shortDescription": "Notes library for HTML, Markdown, PDF and Office files",
     "icon": [
