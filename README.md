@@ -7,6 +7,66 @@ organized as real folders on disk, with tags, favorites and full-text search.
 Built with Rust and [Tauri 2](https://tauri.app). It uses the web engine already on your
 system (WebKitGTK on Linux, WebView2 on Windows), so it doesn't ship its own browser.
 
+![Markdown note with split editor, live preview and math](docs/screenshots/markdown.png)
+
+## Why NoteDeck?
+
+Most note apps want your notes inside *their* format or *their* cloud. Real study and work
+material doesn't look like that: it's a lecture PDF, a Word report from a colleague, a budget
+spreadsheet, slides, a LaTeX paper, an HTML page you saved or generated, and your own Markdown
+notes, all scattered across folders and apps.
+
+NoteDeck opens all of it in one window, without importing or converting anything:
+
+* **Your files stay your files.** A library is just a folder. Subfolders are categories. Nothing
+  is locked into a database, so you can keep using other editors, Git, or Syncthing/Dropbox on
+  the same folder, and NoteDeck picks up the changes live.
+* **One search for everything.** `Ctrl+K` searches *inside* Markdown, HTML, PDF, Word,
+  PowerPoint, spreadsheets and OpenDocument files, plus file names and your companion notes.
+* **Write, not just read.** Edit Markdown, HTML, text, LaTeX and spreadsheets in place, with
+  live previews.
+* **Annotate anything.** Attach a Markdown *companion note* to any file, even a PDF or a slide
+  deck you can't edit, and tag or star it.
+* **Fast, small, offline.** A native Rust backend with the system web view: no Electron, no
+  account, no cloud. The app itself makes no network requests (only an HTML note that links to
+  web resources will load them).
+* **Safe with untrusted notes.** HTML notes run in a sandbox, so a downloaded page with
+  JavaScript can't touch the app or your other files.
+
+## Screenshots
+
+### HTML notes, rendered exactly
+Saved web pages and generated study guides render with their own CSS, fonts and scripts, safely
+sandboxed.
+
+![HTML note](docs/screenshots/html.png)
+
+### LaTeX with live PDF preview
+Type on the left, see the compiled PDF on the right. Multi-file projects, BibTeX and SyncTeX
+(jump between source and PDF) work; *Export PDF* saves the result next to the source.
+
+![LaTeX editor and PDF preview](docs/screenshots/latex.png)
+
+### Search inside every format
+One query finds matches in a Word report, an OpenDocument file, a slide deck and a PDF at once,
+with highlighted snippets.
+
+![Full-text search](docs/screenshots/search.png)
+
+### PDF, Word, PowerPoint and spreadsheets
+
+| PDF (find, zoom, page navigation) | Word documents |
+|---|---|
+| ![PDF viewer](docs/screenshots/pdf.png) | ![Word viewer](docs/screenshots/word.png) |
+| **PowerPoint slides** | **Spreadsheets (edit xlsx/csv, view xls/ods)** |
+| ![PowerPoint viewer](docs/screenshots/powerpoint.png) | ![Spreadsheet grid](docs/screenshots/spreadsheet.png) |
+
+### Companion notes, light theme
+Every file can carry its own Markdown note in a side drawer. Light, dark, system and custom
+JSON themes are built in.
+
+![Companion note in light theme](docs/screenshots/companion-notes-light.png)
+
 ## Features
 
 | | |
@@ -23,7 +83,9 @@ system (WebKitGTK on Linux, WebView2 on Windows), so it doesn't ship its own bro
 | **Organize** | New note/folder, import (button or drag files from your file manager), rename (F2), drag a file onto a folder to move it, move to system trash. |
 | **Search** | Ctrl+K searches file and folder names, the text inside every supported format, and companion notes, ranked together in Rust. |
 | **Tags & favorites** | Tag any file, browse by tag, star favorites, recent files list. |
+| **Companion notes** | A Markdown note attached to any file (opened with the *Notes* button), stored in the library's `.notedeck/index.db` and included in search. |
 | **Live sync** | Changes made outside the app (other editors, sync tools) show up automatically. |
+| **Themes** | Light, dark, follow-the-system, or your own JSON themes. |
 
 ### Keyboard shortcuts
 
@@ -40,9 +102,9 @@ system (WebKitGTK on Linux, WebView2 on Windows), so it doesn't ship its own bro
 ## Where data lives
 
 * **Your notes**: wherever you put them. NoteDeck never moves files unless you ask it to.
-* **Tags, favorites, search index**: `<library>/.notedeck/index.db` (SQLite). Paths are stored
+* **Tags, favorites, companion notes, search index**: `<library>/.notedeck/index.db` (SQLite). Paths are stored
   relative to the library, so the folder can be moved or synced. If you delete this file,
-  the search index is rebuilt automatically, but tags and favorites are lost.
+  the search index is rebuilt automatically, but tags, favorites and companion notes are lost.
 * **Settings**: `~/.config/dev.notedeck.app/config.json` (Linux), `%APPDATA%\dev.notedeck.app\` (Windows).
 
 ## Building

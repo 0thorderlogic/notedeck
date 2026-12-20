@@ -3,3 +3,4 @@ src-tauri/gen/
 app-icon.png
 dist/
 src-tauri/binaries/
+.claude/
