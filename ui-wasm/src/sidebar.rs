@@ -10,11 +10,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use leptos::prelude::*;
-use notedeck_types::Node;
+use notedeck_types::{Entry, Node};
 use serde::Deserialize;
 use wasm_bindgen::JsCast;
 
-use crate::state::{key, Current, OvEntry, Store, Target};
+use crate::state::{key, Current, Store, Target};
 use crate::tauri::listen;
 use crate::util::{
     add_listener, attr, base_name, body_class, closest, document, icon_view, kind_icon, kind_icon_view,
@@ -101,7 +101,7 @@ fn Overview() -> impl IntoView {
     let recent = Memo::new(move |_| store.overview.with(|o| o.recent.iter().take(8).cloned().collect::<Vec<_>>()));
     let tags = Memo::new(move |_| store.overview.with(|o| o.tags.clone()));
 
-    let item = move |e: OvEntry| {
+    let item = move |e: Entry| {
         let title = format!("{} / {}", store.root_name(e.root), e.path);
         view! {
             <li><div class="row flat" data-root=e.root data-path=e.path.clone() data-dir=if e.kind == "folder" { "1" } else { "0" } data-kind=e.kind.clone() title=title>

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+pub use notedeck_types::PdfLoc;
 
 /// Scaled points per big point (1bp = 65781.76sp).
 const SP_PER_BP: f64 = 65781.76;
@@ -37,17 +37,6 @@ struct Rec {
 pub struct Sync {
     inputs: HashMap<u32, PathBuf>,
     recs: Vec<Rec>,
-}
-
-#[derive(Serialize, Debug, PartialEq)]
-pub struct PdfLoc {
-    pub page: u32,
-    /// Left edge, bp from the page's left.
-    pub x: f64,
-    /// Top edge of the text, bp from the page's top.
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
 }
 
 pub fn load(path: &Path) -> Result<Sync, String> {

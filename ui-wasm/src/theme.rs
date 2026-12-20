@@ -2,31 +2,15 @@
 //! `apply_theme` writes CSS variables on `<html>` and feeds the `theme` / `preview_vars`
 //! signals that viewers react to.
 
-use std::collections::BTreeMap;
-
 use leptos::prelude::*;
-use notedeck_types::Config;
-use serde::Deserialize;
+use notedeck_types::{Config, CustomTheme};
 use wasm_bindgen::{JsCast, JsValue};
 
 use crate::state::Store;
 use crate::util::js_call;
 
-/// `theme::CustomTheme` from the backend (already validated there).
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
-pub struct CustomTheme {
-    pub id: String,
-    pub name: String,
-    pub base: String,
-    pub colors: BTreeMap<String, String>,
-    pub font_ui: Option<String>,
-    pub font_mono: Option<String>,
-    pub radius: Option<u32>,
-}
-
 pub fn custom_themes(cfg: &Config) -> Vec<CustomTheme> {
-    cfg.custom_themes.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()
+    cfg.custom_themes.clone()
 }
 
 /// The custom theme selected by `value` (`custom:<id>`), if any.

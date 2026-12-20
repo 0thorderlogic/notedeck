@@ -19,7 +19,7 @@ use leptos::html;
 use leptos::leptos_dom::helpers::{set_timeout_with_handle, window_event_listener_untyped, TimeoutHandle};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use serde::Deserialize;
+use notedeck_types::{CompileResult, ExportResult, PdfLoc, SourceLoc};
 use serde_json::json;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -39,54 +39,12 @@ use crate::tauri::{invoke, invoke_bytes, invoke_unit, NoArgs};
 use crate::util::{base_name, icon, storage_get, storage_set};
 use latex_hl::Highlighter;
 use latex_keys::{apply_tool, handle_edit_key, line_of, line_start_offset, Caret, Edit, KeyAction, LATEX_TOOLS};
-use latex_ui::{confirm_box, toast, Chip, Diag, Problems, ProblemsPanel};
+use latex_ui::{confirm_box, diag_error, toast, Chip, Diag, Problems, ProblemsPanel};
 
 /// ms after the last keystroke before a quick compile.
 const QUICK_DELAY: u64 = 900;
 
 const FIRST_RUN_TEXT: &str = "Downloading LaTeX packages (first time only, may take a few minutes)…";
-
-// ------------------------------------------------------------------ backend types
-
-#[derive(Deserialize, Clone, Debug, Default)]
-#[serde(default)]
-struct CompileResult {
-    ok: bool,
-    cancelled: bool,
-    job: String,
-    engine: String,
-    ms: u64,
-    has_pdf: bool,
-    main: String,
-    redirected: bool,
-    diagnostics: Vec<Diag>,
-    log: String,
-    notice: Option<String>,
-}
-
-#[derive(Deserialize, Clone, Debug, Default)]
-#[serde(default)]
-struct PdfLoc {
-    page: u32,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-#[derive(Deserialize, Clone, Debug, Default)]
-#[serde(default)]
-struct SourceLoc {
-    path: String,
-    line: u32,
-}
-
-#[derive(Deserialize, Clone, Debug, Default)]
-#[serde(default)]
-struct ExportResult {
-    path: String,
-    written: bool,
-}
 
 thread_local! {
     /// Asked once per app session (`latex_first_run`); Some(false) once Tectonic has run.
@@ -251,7 +209,7 @@ impl ViewState {
                     return;
                 }
                 self.chip.set("fail", "Failed");
-                self.problems.show(vec![Diag::error(e.clone())], "");
+                self.problems.show(vec![diag_error(e.clone())], "");
                 self.pdf.set_placeholder(&e);
                 return;
             }
@@ -697,7 +655,7 @@ impl Ed {
                     return;
                 }
                 self.chip.set("fail", "Can't compile");
-                self.problems.show(vec![Diag::error(e.clone())], "");
+                self.problems.show(vec![diag_error(e.clone())], "");
                 if !self.st.borrow().has_pdf {
                     self.pdf.set_placeholder(&e);
                 }

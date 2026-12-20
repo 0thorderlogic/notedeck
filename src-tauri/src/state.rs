@@ -5,7 +5,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::db;
@@ -13,70 +12,8 @@ use crate::watcher::WatchHandle;
 
 pub type Db = Arc<Mutex<Connection>>;
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Root {
-    pub id: u32,
-    pub path: PathBuf,
-    pub name: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct TabRef {
-    pub root: u32,
-    pub path: String,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_editor_mode() -> String {
-    "view".into()
-}
-
-fn default_latex_engine() -> String {
-    "auto".into()
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(default)]
-pub struct Config {
-    pub roots: Vec<Root>,
-    pub next_id: u32,
-    /// "system" | "light" | "dark"
-    pub theme: String,
-    pub font_size: u32,
-    pub sidebar_width: u32,
-    #[serde(default = "default_true")]
-    pub autosave: bool,
-    #[serde(default = "default_editor_mode")]
-    pub default_editor_mode: String,
-    #[serde(default)]
-    pub open_tabs: Vec<TabRef>,
-    /// "auto" | "tectonic" | "pdflatex" | "xelatex" | "lualatex"
-    #[serde(default = "default_latex_engine")]
-    pub latex_engine: String,
-    /// Themes imported from JSON files; `theme` selects one as `custom:<id>`.
-    #[serde(default)]
-    pub custom_themes: Vec<crate::theme::CustomTheme>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Config {
-            roots: Vec::new(),
-            next_id: 1,
-            theme: "system".into(),
-            font_size: 15,
-            sidebar_width: 290,
-            autosave: default_true(),
-            default_editor_mode: default_editor_mode(),
-            open_tabs: Vec::new(),
-            latex_engine: default_latex_engine(),
-            custom_themes: Vec::new(),
-        }
-    }
-}
+// Config, Root and TabRef cross the IPC boundary and live in `notedeck-types`.
+pub use notedeck_types::{Config, Root};
 
 pub struct AppState {
     pub config: Mutex<Config>,
@@ -123,7 +60,7 @@ impl AppState {
             .roots
             .iter()
             .find(|r| r.id == id)
-            .map(|r| r.path.clone())
+            .map(|r| PathBuf::from(&r.path))
             .ok_or_else(|| format!("Unknown library #{id}"))
     }
 

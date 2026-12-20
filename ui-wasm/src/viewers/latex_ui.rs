@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use leptos::leptos_dom::helpers::set_timeout;
 use leptos::prelude::*;
-use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -162,23 +161,11 @@ impl Chip {
 // ------------------------------------------------------------------ problems panel
 
 /// One compiler problem (`latex::Diagnostic`).
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
-pub struct Diag {
-    /// "error" | "warning"
-    pub severity: String,
-    /// Library-relative path when the file is inside the library.
-    pub path: Option<String>,
-    /// File name as shown to the user.
-    pub file: String,
-    pub line: Option<u32>,
-    pub message: String,
-}
+pub use notedeck_types::Diagnostic as Diag;
 
-impl Diag {
-    pub fn error(message: String) -> Self {
-        Diag { severity: "error".into(), message, ..Default::default() }
-    }
+/// A client-side error shown in the problems panel.
+pub fn diag_error(message: String) -> Diag {
+    Diag { severity: "error".into(), message, ..Default::default() }
 }
 
 #[derive(Clone, Copy)]

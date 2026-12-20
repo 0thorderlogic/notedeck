@@ -3,13 +3,13 @@
 //! method on the `Copy` `Store`, so handlers and tasks capture the store by value.
 
 use leptos::prelude::*;
-use notedeck_types::{Config, Node, TabRef};
+use notedeck_types::{Config, Meta, Node, Overview, TabRef};
 use serde::Serialize;
 use serde_json::json;
 use wasm_bindgen::JsValue;
 
 use crate::dialogs::{modal, Btn, ModalSpec};
-use crate::state::{key, Current, Hist, MainView, Meta, Overview, Store, Target};
+use crate::state::{key, Current, Hist, MainView, Store, Target};
 use crate::tauri::{invoke, invoke_unit, NoArgs};
 use crate::util::{
     base_name, esc, fmt_date, fmt_size, kind_label, spawn, storage_get, storage_set, time_hm, timeout, toast,

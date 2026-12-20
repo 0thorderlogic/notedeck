@@ -5,8 +5,8 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 
-use notedeck_types::{HeadingItem, WordStats};
-use serde::{Deserialize, Serialize};
+use notedeck_types::{Rendered, WordStats};
+use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -271,13 +271,6 @@ pub fn inject_into_html(html: &str, base: &str, token: &str, bridge_url: &str) -
 }
 
 // ------------------------------------------------------------------ backend calls
-
-#[derive(Deserialize, Clone, Debug)]
-pub struct Rendered {
-    pub html: String,
-    pub outline: Vec<HeadingItem>,
-    pub stats: WordStats,
-}
 
 #[derive(Serialize)]
 struct TextArg<'a> {

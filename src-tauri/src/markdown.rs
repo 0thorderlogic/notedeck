@@ -9,7 +9,6 @@ use comrak::adapters::SyntaxHighlighterAdapter;
 use comrak::html::Anchorizer;
 use comrak::nodes::{AstNode, NodeValue};
 use comrak::{format_html_with_plugins, markdown_to_html_with_plugins, parse_document, Arena, Options, Plugins};
-use serde::Serialize;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
 use syntect::html::{
@@ -18,6 +17,8 @@ use syntect::html::{
 };
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
+
+pub use notedeck_types::{HeadingItem, Rendered, WordStats};
 
 const CLASS_STYLE: ClassStyle = ClassStyle::Spaced;
 const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
@@ -232,33 +233,6 @@ fn options() -> Options<'static> {
 
 pub fn render(text: &str) -> String {
     render_full(text).html
-}
-
-/// One heading of the table of contents (h1–h4).
-#[derive(Serialize, Debug, Clone, PartialEq)]
-pub struct HeadingItem {
-    pub level: u8,
-    pub text: String,
-    /// Same value as the `id` comrak writes for this heading.
-    pub slug: String,
-    /// 0-based source line, for scrolling the editor.
-    pub line: usize,
-    /// Position among the outline items (and among the h1–h4 elements of the HTML).
-    pub index: usize,
-}
-
-#[derive(Serialize, Debug, Clone, Copy, PartialEq, Default)]
-pub struct WordStats {
-    pub words: usize,
-    pub chars: usize,
-    pub reading_mins: usize,
-}
-
-#[derive(Serialize, Debug, Clone)]
-pub struct Rendered {
-    pub html: String,
-    pub outline: Vec<HeadingItem>,
-    pub stats: WordStats,
 }
 
 /// Render Markdown and, from the same parse, its outline and word statistics.

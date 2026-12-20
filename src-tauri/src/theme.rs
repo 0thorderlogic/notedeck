@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+pub use notedeck_types::CustomTheme;
 use serde_json::Value;
 
 /// Largest theme file accepted.
@@ -49,24 +49,6 @@ pub const COLOR_KEYS: &[(&str, &str)] = &[
     ("highlightText", "--mark-fg"),
     ("highlightActive", "--mark-active"),
 ];
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
-#[serde(default)]
-pub struct CustomTheme {
-    /// Stable id used in `Config::theme` as `custom:<id>`.
-    pub id: String,
-    pub name: String,
-    /// "light" | "dark": the built-in palette the overrides sit on.
-    pub base: String,
-    /// CSS custom property (from `COLOR_KEYS`) -> validated colour.
-    pub colors: BTreeMap<String, String>,
-    /// CSS `font-family` value for the interface, already quoted.
-    pub font_ui: Option<String>,
-    /// CSS `font-family` value for code and figures, already quoted.
-    pub font_mono: Option<String>,
-    /// Base corner radius in px (0–16).
-    pub radius: Option<u32>,
-}
 
 /// Parse and validate a theme file. `existing` are the ids already in use.
 pub fn parse_theme(json: &str, existing: &[String]) -> Result<CustomTheme, String> {

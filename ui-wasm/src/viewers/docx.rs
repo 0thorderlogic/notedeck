@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use leptos::html;
 use leptos::prelude::*;
-use notedeck_types::{HeadingItem, WordStats};
-use serde::{Deserialize, Serialize};
+use notedeck_types::{DocxPreview, HeadingItem};
+use serde::Serialize;
 use wasm_bindgen::JsCast;
 use web_sys::Element;
 
@@ -19,14 +19,6 @@ use super::common::DomFinder;
 use super::{Cb, FindCount, LocalFuture, ViewerApi, ViewerCtx};
 use crate::tauri::{invoke, invoke_unit};
 use crate::util::esc;
-
-#[derive(Deserialize)]
-struct DocxPreview {
-    html: String,
-    outline: Vec<HeadingItem>,
-    stats: WordStats,
-    token: String,
-}
 
 #[derive(Serialize)]
 struct PathArgs<'a> {

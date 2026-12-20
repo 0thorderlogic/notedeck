@@ -9,8 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use leptos::leptos_dom::helpers::TimeoutHandle;
 use leptos::prelude::*;
-use notedeck_types::{Config, HeadingItem, Node, WordStats};
-use serde::Deserialize;
+use notedeck_types::{Config, HeadingItem, Meta, Node, Overview, WordStats};
 
 use crate::util::{storage_get, storage_set, Timer};
 use crate::viewers::{FindCount, ViewerApi};
@@ -59,49 +58,6 @@ pub struct Target {
 pub enum Hist {
     Entry(Target),
     Tag(String),
-}
-
-// ------------------------------------------------------------------ backend structs
-
-/// `commands::Entry` (favorites / recent / tag results).
-#[derive(Deserialize, Clone, Debug, PartialEq)]
-pub struct OvEntry {
-    pub root: u32,
-    pub path: String,
-    pub name: String,
-    pub kind: String,
-}
-
-/// `commands::Overview`.
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
-pub struct Overview {
-    pub favorites: Vec<OvEntry>,
-    pub recent: Vec<OvEntry>,
-    pub tags: Vec<(String, i64)>,
-}
-
-/// `commands::Meta`.
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
-pub struct Meta {
-    pub tags: Vec<String>,
-    pub favorite: bool,
-    pub has_note: bool,
-}
-
-/// `commands::SearchResult`.
-#[derive(Deserialize, Clone, Debug, PartialEq)]
-pub struct SearchHit {
-    pub root: u32,
-    pub path: String,
-    pub name: String,
-    pub kind: String,
-    #[serde(default)]
-    pub is_dir: bool,
-    #[serde(default)]
-    pub snippet: Option<String>,
-    #[serde(default)]
-    pub source: String,
 }
 
 /// Row of the search palette.

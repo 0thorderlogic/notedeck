@@ -20,10 +20,10 @@ use std::path::Path;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use serde::Serialize;
 use zip::ZipArchive;
 
-use crate::markdown::{word_stats, HeadingItem, WordStats};
+use crate::markdown::{word_stats, HeadingItem};
+pub use notedeck_types::DocxPreview;
 
 /// Largest XML part read (decompressed), against zip bombs.
 pub(crate) const MAX_PART_BYTES: u64 = 256 * 1024 * 1024;
@@ -31,14 +31,6 @@ pub(crate) const MAX_PART_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
 
-#[derive(Serialize, Debug, Clone)]
-pub struct DocxPreview {
-    pub html: String,
-    pub outline: Vec<HeadingItem>,
-    pub stats: WordStats,
-    /// Pass to `drop_preview` when the viewer closes.
-    pub token: String,
-}
 
 pub struct Rendered {
     pub preview: DocxPreview,

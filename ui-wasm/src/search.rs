@@ -5,7 +5,8 @@ use leptos::prelude::*;
 use serde_json::json;
 use wasm_bindgen::JsCast;
 
-use crate::state::{use_store, SearchHit, SearchRow, Store};
+use crate::state::{use_store, SearchRow, Store};
+use notedeck_types::SearchResult;
 use crate::tauri::invoke;
 use crate::util::{by_id, kind_icon_static, parent_path, query, spawn, timeout};
 
@@ -57,7 +58,7 @@ impl Store {
                 .collect()
         } else {
             // One ranked list from Rust: name matches, then content and companion-note hits.
-            let hits = invoke::<_, Vec<SearchHit>>("search", &json!({"query": q})).await.unwrap_or_default();
+            let hits = invoke::<_, Vec<SearchResult>>("search", &json!({"query": q})).await.unwrap_or_default();
             if self.search_query.get_untracked().trim() != q {
                 return; // a newer query is on its way
             }

@@ -4,14 +4,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use serde::Serialize;
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-use crate::library::{self, check_name, move_path, unique_path, Node};
-use crate::state::{to_rel, AppState, Config, Root, TabRef};
+use crate::library::{self, check_name, move_path, unique_path};
+use crate::state::{to_rel, AppState};
+use notedeck_types::{
+    BookInfo, CompileResult, Config, CustomTheme, DocxPreview, EngineInfo, Entry, ExportResult, Meta, Node, Overview, PdfLoc,
+    PptxPreview, Rendered, Root, SearchResult, SheetCell, SheetEdit, SourceLoc, TabRef, WordStats,
+};
 use crate::{convert, db, docx, indexer, latex, markdown, pptx, protocol, sheets, synctex, theme, watcher};
 
 type R<T> = Result<T, String>;
@@ -55,10 +58,10 @@ pub(crate) fn build_note_file(name: &str, kind: &str) -> (String, String) {
 pub fn activate_root(app: &AppHandle, root: &Root) {
     let state = app.state::<AppState>();
     let Ok(db) = state.db(root.id) else { return };
-    if let Some(h) = watcher::watch(app.clone(), root.id, root.path.clone(), db.clone()) {
+    if let Some(h) = watcher::watch(app.clone(), root.id, PathBuf::from(&root.path), db.clone()) {
         lock(&state.watchers).insert(root.id, h);
     }
-    let path = root.path.clone();
+    let path = PathBuf::from(&root.path);
     let app2 = app.clone();
     let id = root.id;
     std::thread::spawn(move || {
@@ -124,7 +127,7 @@ pub fn set_settings(
 /// Returns `None` when the dialog is cancelled. Importing a theme with the same name
 /// as an existing one replaces it (and keeps its id, so a selection stays valid).
 #[tauri::command]
-pub async fn import_theme(app: AppHandle, state: State<'_, AppState>) -> R<Option<theme::CustomTheme>> {
+pub async fn import_theme(app: AppHandle, state: State<'_, AppState>) -> R<Option<CustomTheme>> {
     let picked = tauri::async_runtime::spawn_blocking(move || {
         app.dialog()
             .file()
@@ -215,15 +218,16 @@ pub fn add_root(app: AppHandle, state: State<AppState>, path: String) -> R<Root>
     if !path.is_dir() {
         return Err("Not a folder".into());
     }
+    let path = path.to_string_lossy().into_owned();
     let root = {
         let mut c = lock(&state.config);
         if let Some(r) = c.roots.iter().find(|r| r.path == path) {
             return Ok(r.clone());
         }
-        let name = path
+        let name = std::path::Path::new(&path)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            .unwrap_or_else(|| path.clone());
         let root = Root { id: c.next_id, path, name };
         c.next_id += 1;
         c.roots.push(root.clone());
@@ -464,12 +468,12 @@ pub fn render_markdown(text: String) -> String {
 
 /// Rendered HTML plus outline (h1–h4, ids matching the HTML) and word stats, in one parse.
 #[tauri::command]
-pub async fn render_markdown_full(text: String) -> R<markdown::Rendered> {
+pub async fn render_markdown_full(text: String) -> R<Rendered> {
     blocking(move || Ok(markdown::render_full(&text))).await
 }
 
 #[tauri::command]
-pub async fn word_stats(text: String, markdown: bool) -> R<markdown::WordStats> {
+pub async fn word_stats(text: String, markdown: bool) -> R<WordStats> {
     blocking(move || Ok(markdown::word_stats(&text, markdown))).await
 }
 
@@ -493,7 +497,7 @@ pub async fn render_docx(
     media: State<'_, protocol::DocMediaStore>,
     root: u32,
     path: String,
-) -> R<docx::DocxPreview> {
+) -> R<DocxPreview> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let abs = state.resolve(root, &path)?;
     let token = format!("docx-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -511,7 +515,7 @@ pub async fn render_pptx(
     media: State<'_, protocol::DocMediaStore>,
     root: u32,
     path: String,
-) -> R<pptx::PptxPreview> {
+) -> R<PptxPreview> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let abs = state.resolve(root, &path)?;
     let token = format!("pptx-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -538,7 +542,7 @@ pub async fn sheet_info(
     cache: State<'_, Arc<sheets::SheetCache>>,
     root: u32,
     path: String,
-) -> R<sheets::BookInfo> {
+) -> R<BookInfo> {
     let abs = state.resolve(root, &path)?;
     let cache = cache.inner().clone();
     blocking(move || Ok(cache.get(&abs)?.info())).await
@@ -557,7 +561,7 @@ pub async fn read_sheet_window(
     row_count: usize,
     col_start: usize,
     col_count: usize,
-) -> R<Vec<sheets::SheetCell>> {
+) -> R<Vec<SheetCell>> {
     let abs = state.resolve(root, &path)?;
     let cache = cache.inner().clone();
     blocking(move || {
@@ -590,7 +594,7 @@ pub async fn write_sheet(
     cache: State<'_, Arc<sheets::SheetCache>>,
     root: u32,
     path: String,
-    edits: Vec<sheets::SheetEdit>,
+    edits: Vec<SheetEdit>,
 ) -> R<()> {
     let abs = state.resolve(root, &path)?;
     let cache = cache.inner().clone();
@@ -632,7 +636,7 @@ pub async fn latex_compile(
     path: String,
     content: String,
     full: bool,
-) -> R<latex::CompileResult> {
+) -> R<CompileResult> {
     let library_root = state.root_path(root)?.canonicalize().map_err(e)?;
     let cache_dir = state.cache_dir.clone();
     let engine = lock(&state.config).latex_engine.clone();
@@ -666,7 +670,7 @@ pub fn latex_cancel(jobs: State<'_, std::sync::Arc<latex::LatexJobs>>, job: Stri
 }
 
 #[tauri::command]
-pub fn latex_engines() -> Vec<latex::EngineInfo> {
+pub fn latex_engines() -> Vec<EngineInfo> {
     latex::available_engines()
 }
 
@@ -675,13 +679,6 @@ pub fn latex_engines() -> Vec<latex::EngineInfo> {
 pub fn latex_first_run(state: State<AppState>) -> bool {
     let engine = lock(&state.config).latex_engine.clone();
     latex::tectonic_first_run(&engine, &state.cache_dir)
-}
-
-#[derive(Serialize)]
-pub struct ExportResult {
-    pub path: String,
-    pub exists: bool,
-    pub written: bool,
 }
 
 /// Copy the compiled PDF of `job` next to its main `.tex` file (`main` is library-relative).
@@ -703,7 +700,7 @@ pub async fn latex_export(state: State<'_, AppState>, root: u32, main: String, j
 
 /// SyncTeX forward search: line of `path` → place in the PDF of `job`.
 #[tauri::command]
-pub async fn latex_forward(state: State<'_, AppState>, root: u32, job: String, path: String, line: u32) -> R<Option<synctex::PdfLoc>> {
+pub async fn latex_forward(state: State<'_, AppState>, root: u32, job: String, path: String, line: u32) -> R<Option<PdfLoc>> {
     let cache = state.cache_dir.clone();
     let file = state.resolve(root, &path)?;
     blocking(move || {
@@ -713,12 +710,6 @@ pub async fn latex_forward(state: State<'_, AppState>, root: u32, job: String, p
         Ok(sync.forward(&file, alias, &src_dir, line))
     })
     .await
-}
-
-#[derive(Serialize)]
-pub struct SourceLoc {
-    pub path: String,
-    pub line: u32,
 }
 
 /// SyncTeX inverse search: point on a PDF page (bp from the top-left) → source file and line.
@@ -737,22 +728,6 @@ pub async fn latex_inverse(state: State<'_, AppState>, root: u32, job: String, p
 }
 
 // ------------------------------------------------------------------ search, tags, favorites, notes
-
-/// One row of the search palette: a name match or a full-text hit.
-#[derive(Serialize, Debug, Clone, PartialEq)]
-pub struct SearchResult {
-    pub root: u32,
-    pub path: String,
-    pub name: String,
-    /// `library::kind_of`, or "folder".
-    pub kind: &'static str,
-    pub is_dir: bool,
-    /// HTML-escaped snippet with <mark> around matches.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snippet: Option<String>,
-    /// "name" (file/folder path matched), "file" (indexed contents) or "note" (companion note).
-    pub source: &'static str,
-}
 
 const NAME_LIMIT: usize = 8;
 const CONTENT_LIMIT: usize = 80;
@@ -773,7 +748,7 @@ fn merge_search(names: Vec<(u32, library::NameMatch)>, mut hits: Vec<db::Hit>) -
                 .iter()
                 .find(|h| h.source == "file" && h.root == root && h.path == m.path)
                 .map(|h| h.snippet.clone());
-            SearchResult { root, path: m.path, name: m.name, kind: m.kind, is_dir: m.is_dir, snippet, source: "name" }
+            SearchResult { root, path: m.path, name: m.name, kind: m.kind.to_string(), is_dir: m.is_dir, snippet, source: "name".to_string() }
         })
         .collect();
     let content: Vec<SearchResult> = hits
@@ -781,13 +756,13 @@ fn merge_search(names: Vec<(u32, library::NameMatch)>, mut hits: Vec<db::Hit>) -
         .filter(|h| h.source == "note" || !out.iter().any(|n| n.root == h.root && n.path == h.path))
         .take(CONTENT_LIMIT)
         .map(|h| SearchResult {
-            kind: library::kind_of(std::path::Path::new(&h.path)),
+            kind: library::kind_of(std::path::Path::new(&h.path)).to_string(),
             root: h.root,
             path: h.path,
             name: h.name,
             is_dir: false,
             snippet: Some(h.snippet),
-            source: h.source,
+            source: h.source.to_string(),
         })
         .collect();
     out.extend(content);
@@ -800,7 +775,7 @@ pub async fn search(state: State<'_, AppState>, query: String) -> R<Vec<SearchRe
     let targets: Vec<(u32, PathBuf, Option<crate::state::Db>)> = state
         .roots()
         .into_iter()
-        .map(|r| (r.id, r.path.clone(), state.db(r.id).ok()))
+        .map(|r| (r.id, PathBuf::from(&r.path), state.db(r.id).ok()))
         .collect();
     blocking(move || {
         let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
@@ -819,13 +794,6 @@ pub async fn search(state: State<'_, AppState>, query: String) -> R<Vec<SearchRe
         Ok(merge_search(names, hits))
     })
     .await
-}
-
-#[derive(Serialize)]
-pub struct Meta {
-    tags: Vec<String>,
-    favorite: bool,
-    has_note: bool,
 }
 
 #[tauri::command]
@@ -886,33 +854,18 @@ pub fn touch_recent(state: State<AppState>, root: u32, path: String) -> R<()> {
     db::touch_recent(&conn, &path).map_err(e)
 }
 
-#[derive(Serialize)]
-pub struct Entry {
-    root: u32,
-    path: String,
-    name: String,
-    kind: &'static str,
-}
-
 fn entry(state: &AppState, root: u32, path: String) -> Option<Entry> {
     let abs = state.resolve(root, &path).ok()?;
     if !abs.exists() {
         return None;
     }
-    let kind = if abs.is_dir() { "folder" } else { library::kind_of(&abs) };
+    let kind = if abs.is_dir() { "folder" } else { library::kind_of(&abs) }.to_string();
     Some(Entry {
         root,
         name: path.rsplit('/').next().unwrap_or(&path).to_string(),
         path,
         kind,
     })
-}
-
-#[derive(Serialize)]
-pub struct Overview {
-    favorites: Vec<Entry>,
-    recent: Vec<Entry>,
-    tags: Vec<(String, i64)>,
 }
 
 /// Everything the sidebar's Favorites / Recent / Tags sections need.
@@ -1005,7 +958,7 @@ mod tests {
             hit(2, "c/x.docx", "file", -3.0),
         ];
         let r = merge_search(names, hits);
-        let rows: Vec<(u32, &str, &str, &str)> = r.iter().map(|x| (x.root, x.path.as_str(), x.source, x.kind)).collect();
+        let rows: Vec<(u32, &str, &str, &str)> = r.iter().map(|x| (x.root, x.path.as_str(), x.source.as_str(), x.kind.as_str())).collect();
         assert_eq!(
             rows,
             [

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use calamine::{open_workbook_auto, Data, ExcelDateTime, Reader};
-use serde::{Deserialize, Serialize};
+pub use notedeck_types::{BookInfo, SheetCell, SheetEdit, SheetInfo};
 
 /// Excel's own limits: nothing beyond them is read.
 pub const MAX_ROWS: usize = 1_048_576;
@@ -20,27 +20,11 @@ pub const MAX_WINDOW_COLS: usize = 500;
 /// Most hits one `search_sheet` call returns.
 pub const MAX_SEARCH_HITS: usize = 50_000;
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
-pub struct SheetCell {
-    /// 0-based row index.
-    pub r: usize,
-    /// 0-based column index.
-    pub c: usize,
-    /// Display value.
-    pub value: String,
-    /// Formula without leading '=', when present.
-    pub formula: Option<String>,
-    /// "string" | "number" | "bool" | "date" | "error" | "empty"
-    pub kind: &'static str,
-}
-
-impl SheetCell {
-    /// The text the grid shows: the value, or `=formula` when there is no cached value.
-    fn shown(&self) -> std::borrow::Cow<'_, str> {
-        match &self.formula {
-            Some(f) if self.value.is_empty() => format!("={f}").into(),
-            _ => self.value.as_str().into(),
-        }
+/// The text the grid shows: the value, or `=formula` when there is no cached value.
+fn shown(cell: &SheetCell) -> std::borrow::Cow<'_, str> {
+    match &cell.formula {
+        Some(f) if cell.value.is_empty() => format!("={f}").into(),
+        _ => cell.value.as_str().into(),
     }
 }
 
@@ -84,7 +68,7 @@ impl Sheet {
         self.cells
             .values()
             .flatten()
-            .filter(|c| c.shown().to_lowercase().contains(&q))
+            .filter(|c| shown(c).to_lowercase().contains(&q))
             .map(|c| [c.r, c.c])
             .take(limit)
             .collect()
@@ -98,22 +82,6 @@ pub struct Book {
     pub format: String,
     pub truncated: bool,
     pub sheets: Vec<Sheet>,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq)]
-pub struct SheetInfo {
-    pub name: String,
-    pub total_rows: usize,
-    pub total_cols: usize,
-}
-
-/// What the viewer needs before it asks for any cells.
-#[derive(Serialize, Clone, Debug, PartialEq)]
-pub struct BookInfo {
-    pub writable: bool,
-    pub format: String,
-    pub truncated: bool,
-    pub sheets: Vec<SheetInfo>,
 }
 
 impl Book {
@@ -168,16 +136,6 @@ impl SheetCache {
     pub fn invalidate(&self, path: &Path) {
         self.books.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
     }
-}
-
-#[derive(Deserialize, Clone, Debug)]
-pub struct SheetEdit {
-    pub sheet: String,
-    /// 0-based row index.
-    pub r: usize,
-    /// 0-based column index.
-    pub c: usize,
-    pub value: String,
 }
 
 fn ext_of(path: &Path) -> String {
@@ -315,7 +273,7 @@ fn read_workbook(path: &Path, format: &str, writable: bool) -> Result<Book, Stri
                         c,
                         value,
                         formula: None,
-                        kind,
+                        kind: kind.to_string(),
                     },
                 );
             }
@@ -341,7 +299,7 @@ fn read_workbook(path: &Path, format: &str, writable: bool) -> Result<Book, Stri
                     c,
                     value: String::new(),
                     formula: None,
-                    kind: "empty",
+                    kind: "empty".to_string(),
                 });
                 entry.formula = Some(f.clone());
             }
@@ -519,7 +477,7 @@ fn read_delimited(path: &Path, delim: char, format: &str) -> Result<Book, String
                 c,
                 value: val,
                 formula: None,
-                kind,
+                kind: kind.to_string(),
             });
         }
     }
@@ -683,8 +641,8 @@ mod tests {
             2,
             2,
             vec![
-                SheetCell { r: 1, c: 1, value: String::new(), formula: Some("SUM(A1:A2)".into()), kind: "empty" },
-                SheetCell { r: 0, c: 0, value: "total".into(), formula: Some("X()".into()), kind: "string" },
+                SheetCell { r: 1, c: 1, value: String::new(), formula: Some("SUM(A1:A2)".into()), kind: "empty".into() },
+                SheetCell { r: 0, c: 0, value: "total".into(), formula: Some("X()".into()), kind: "string".into() },
             ],
         );
         assert_eq!(sheet.search("=sum", 10), [[1, 1]]);

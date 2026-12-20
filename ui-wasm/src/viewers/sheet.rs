@@ -18,7 +18,8 @@ use std::rc::{Rc, Weak};
 use leptos::prelude::*;
 use leptos::__reexports::send_wrapper::SendWrapper;
 use leptos::task::spawn_local;
-use serde::{Deserialize, Serialize};
+use notedeck_types::{BookInfo, SheetCell, SheetEdit};
+use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, Event, EventTarget, HtmlElement, KeyboardEvent, ResizeObserver, Window};
@@ -55,44 +56,9 @@ fn js_is_number(s: &str) -> bool {
 
 // ------------------------------------------------------------------ wire types
 
-#[derive(Deserialize)]
-struct InfoDto {
-    #[serde(default)]
-    writable: bool,
-    #[serde(default)]
-    format: String,
-    #[serde(default)]
-    truncated: bool,
-    #[serde(default)]
-    sheets: Vec<SheetInfoDto>,
-}
-
-#[derive(Deserialize)]
-struct SheetInfoDto {
-    name: String,
-    #[serde(default)]
-    total_rows: usize,
-    #[serde(default)]
-    total_cols: usize,
-}
-
-#[derive(Deserialize, Clone)]
-struct CellDto {
-    r: usize,
-    c: usize,
-    #[serde(default)]
-    value: String,
-    #[serde(default)]
-    formula: Option<String>,
-    #[serde(default)]
-    kind: String,
-}
-
-impl CellDto {
-    /// JS truthiness of `cell.formula`.
-    fn formula(&self) -> Option<&str> {
-        self.formula.as_deref().filter(|f| !f.is_empty())
-    }
+/// JS truthiness of `cell.formula`.
+fn cell_formula(cell: &SheetCell) -> Option<&str> {
+    cell.formula.as_deref().filter(|f| !f.is_empty())
 }
 
 #[derive(Serialize)]
@@ -123,18 +89,10 @@ struct SearchArgs<'a> {
 }
 
 #[derive(Serialize)]
-struct Change {
-    sheet: String,
-    r: usize,
-    c: usize,
-    value: String,
-}
-
-#[derive(Serialize)]
 struct WriteArgs<'a> {
     root: u32,
     path: &'a str,
-    edits: Vec<Change>,
+    edits: Vec<SheetEdit>,
 }
 
 // ------------------------------------------------------------------ state
@@ -147,7 +105,7 @@ struct SheetMeta {
 
 enum Tile {
     Loading,
-    Loaded(HashMap<(usize, usize), CellDto>),
+    Loaded(HashMap<(usize, usize), SheetCell>),
 }
 
 /// `(sheet, tile row, tile col)` -> (LRU stamp, tile). The lowest stamp is evicted first.
@@ -263,7 +221,7 @@ impl Sh {
                 col_start: tc * TILE_C,
                 col_count: TILE_C,
             };
-            let res = invoke::<_, Vec<CellDto>>("read_sheet_window", &args).await;
+            let res = invoke::<_, Vec<SheetCell>>("read_sheet_window", &args).await;
             if this.destroyed.get() {
                 return;
             }
@@ -273,7 +231,7 @@ impl Sh {
                         let mut t = this.tiles.borrow_mut();
                         match t.map.get_mut(&k) {
                             Some(e) if matches!(e.1, Tile::Loading) => {
-                                let m: HashMap<(usize, usize), CellDto> =
+                                let m: HashMap<(usize, usize), SheetCell> =
                                     cells.into_iter().map(|c| ((c.r, c.c), c)).collect();
                                 e.1 = Tile::Loaded(m);
                             }
@@ -306,7 +264,7 @@ impl Sh {
     }
 
     /// Run `f` on the loaded cell at (si, r, c), if any.
-    fn with_cell<T>(&self, si: usize, r: usize, c: usize, f: impl FnOnce(&CellDto) -> T) -> Option<T> {
+    fn with_cell<T>(&self, si: usize, r: usize, c: usize, f: impl FnOnce(&SheetCell) -> T) -> Option<T> {
         let t = self.tiles.borrow();
         match t.map.get(&(si, r / TILE_R, c / TILE_C)) {
             Some((_, Tile::Loaded(m))) => m.get(&(r, c)).map(f),
@@ -327,7 +285,7 @@ impl Sh {
         }
         self.with_cell(si, r, c, |cell| {
             let mut txt = cell.value.clone();
-            let formula = cell.formula();
+            let formula = cell_formula(cell);
             if formula.is_some() && txt.is_empty() {
                 txt = format!("={}", formula.unwrap_or(""));
             }
@@ -687,7 +645,7 @@ impl Sh {
         let si = self.active.get();
         let edited = self.edits.borrow().get(&si).is_some_and(|m| m.contains_key(&(r, c)));
         if !edited {
-            if let Some(Some(f)) = self.with_cell(si, r, c, |cell| cell.formula().map(|f| if f.starts_with('=') { f.to_string() } else { format!("={f}") })) {
+            if let Some(Some(f)) = self.with_cell(si, r, c, |cell| cell_formula(cell).map(|f| if f.starts_with('=') { f.to_string() } else { format!("={f}") })) {
                 td.set_text_content(Some(&f));
             }
         }
@@ -701,7 +659,7 @@ impl Sh {
             let si = self.active.get();
             let edited = self.edits.borrow().get(&si).is_some_and(|m| m.contains_key(&(r, c)));
             if !edited {
-                let v = self.with_cell(si, r, c, |cell| (cell.formula().is_some() && !cell.value.is_empty()).then(|| cell.value.clone()));
+                let v = self.with_cell(si, r, c, |cell| (cell_formula(cell).is_some() && !cell.value.is_empty()).then(|| cell.value.clone()));
                 if let Some(Some(v)) = v {
                     td.set_text_content(Some(&v));
                 }
@@ -864,9 +822,9 @@ impl Sh {
             (self.on_dirty)(false);
             return Ok(true);
         }
-        let changes: Vec<Change> = {
+        let changes: Vec<SheetEdit> = {
             let sheets = self.sheets.borrow();
-            saved.iter().map(|(si, r, c, v)| Change { sheet: sheets[*si].name.clone(), r: *r, c: *c, value: v.clone() }).collect()
+            saved.iter().map(|(si, r, c, v)| SheetEdit { sheet: sheets[*si].name.clone(), r: *r, c: *c, value: v.clone() }).collect()
         };
         let path = self.path.borrow().clone();
         invoke_unit("write_sheet", &WriteArgs { root: self.root, path: &path, edits: changes }).await?;
@@ -891,7 +849,7 @@ impl Sh {
             if val.is_empty() {
                 m.remove(&(r, c));
             } else if let Some(f) = val.strip_prefix('=') {
-                m.insert((r, c), CellDto { r, c, value: String::new(), formula: Some(f.to_string()), kind: "string".into() });
+                m.insert((r, c), SheetCell { r, c, value: String::new(), formula: Some(f.to_string()), kind: "string".into() });
             } else {
                 let is_num = !val.trim().is_empty() && js_is_number(val);
                 let low = val.trim().to_lowercase();
@@ -902,7 +860,7 @@ impl Sh {
                 } else {
                     "string"
                 };
-                m.insert((r, c), CellDto { r, c, value: val.clone(), formula: None, kind: kind.into() });
+                m.insert((r, c), SheetCell { r, c, value: val.clone(), formula: None, kind: kind.into() });
             }
         }
         // Drop what was written; anything typed while the write was in flight stays unsaved.
@@ -954,7 +912,7 @@ impl Sh {
 }
 
 /// Wire up one open workbook: build `Sh`, listeners, first render, and the viewer API.
-fn setup(ctx: &ViewerCtx, wrap: &HtmlElement, info: InfoDto, path: String) -> Rc<Sh> {
+fn setup(ctx: &ViewerCtx, wrap: &HtmlElement, info: BookInfo, path: String) -> Rc<Sh> {
     let writable = info.writable;
     let format = if info.format.is_empty() { ext_of(&path) } else { info.format.clone() }.to_uppercase();
     let can_edit_cell = ctx.edit && writable;
@@ -1128,7 +1086,7 @@ pub fn SheetView(ctx: ViewerCtx) -> impl IntoView {
 
     spawn_local(async move {
         let path = ctx.path.clone();
-        let res = invoke::<_, InfoDto>("sheet_info", &PathArgs { root: ctx.root, path: &path }).await;
+        let res = invoke::<_, BookInfo>("sheet_info", &PathArgs { root: ctx.root, path: &path }).await;
         if destroyed.get() {
             return;
         }

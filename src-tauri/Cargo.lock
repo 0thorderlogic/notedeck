@@ -2725,6 +2725,7 @@ dependencies = [
  "comrak",
  "flate2",
  "mime_guess",
+ "notedeck-types",
  "notify-debouncer-mini",
  "pdf-extract",
  "percent-encoding",
@@ -2741,6 +2742,13 @@ dependencies = [
  "umya-spreadsheet",
  "walkdir",
  "zip 2.6.1",
+]
+
+[[package]]
+name = "notedeck-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

@@ -4,21 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use serde::Serialize;
-
 use crate::state::to_rel;
 
-#[derive(Serialize, Clone)]
-pub struct Node {
-    pub name: String,
-    pub path: String,
-    pub is_dir: bool,
-    pub kind: &'static str,
-    pub size: u64,
-    pub modified: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub children: Option<Vec<Node>>,
-}
+pub use notedeck_types::Node;
 
 /// File category, used by the UI to choose a viewer and by the indexer.
 pub fn kind_of(path: &Path) -> &'static str {
@@ -132,7 +120,7 @@ pub fn tree(root: &Path, dir: &Path, depth: usize) -> Vec<Node> {
                 None
             };
             Some(Node {
-                kind: if is_dir { "folder" } else { kind_of(&path) },
+                kind: if is_dir { "folder" } else { kind_of(&path) }.to_string(),
                 name,
                 path: rel,
                 is_dir,

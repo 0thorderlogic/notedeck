@@ -6,4 +6,6 @@ description = "Serde-only structs shared by the NoteDeck backend (src-tauri) and
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
 serde_json = "1"

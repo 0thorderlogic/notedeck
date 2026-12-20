@@ -36,7 +36,7 @@ fn main() {
             app.manage(std::sync::Arc::new(sheets::SheetCache::default()));
             app.manage(std::sync::Arc::new(latex::LatexJobs::default()));
             for root in roots {
-                if root.path.is_dir() {
+                if std::path::Path::new(&root.path).is_dir() {
                     commands::activate_root(app.handle(), &root);
                 }
             }

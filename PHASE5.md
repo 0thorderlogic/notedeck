@@ -69,7 +69,7 @@ backend today (`kind`, `source`, …) become `String` there; the JSON is identic
 ## Status
 
 - [x] Stage 1 (walking skeleton; release build verified under the app CSP)
-- [ ] Stage 2
+- [x] Stage 2 (shared types: every IPC struct lives in `notedeck-types`, used by `src-tauri` and `ui-wasm`; wire JSON verified unchanged in both UIs)
 - [x] Stage 3 (shell)
 - [x] Stage 4a text viewers  - [x] 4b pdf + LaTeX, docx/pptx/office  - [x] 4c sheets  - [x] 4d LaTeX
 - Integration: all viewers render, find/word count/outline reach the shell, rapid switching is

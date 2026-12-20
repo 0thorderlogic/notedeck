@@ -24,9 +24,9 @@ use std::fs::File;
 use std::path::Path;
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use serde::Serialize;
 use zip::ZipArchive;
 
+pub use notedeck_types::PptxPreview;
 use crate::docx::{esc, format_num, hex_color, safe_font, El, Pkg, Rels, IMAGE_EXTS};
 
 const MAX_SLIDES: usize = 1000;
@@ -34,17 +34,6 @@ const MAX_SHAPES_PER_SLIDE: usize = 4000;
 const MAX_DEPTH: usize = 12;
 const EMU_PER_PT: f64 = 12700.0;
 
-#[derive(Serialize, Debug, Clone)]
-pub struct PptxPreview {
-    pub slide_count: usize,
-    /// Slide size in EMU (914400 per inch).
-    pub width: i64,
-    pub height: i64,
-    /// One HTML fragment per slide, in presentation order.
-    pub slides: Vec<String>,
-    /// Pass to `drop_preview` when the viewer closes.
-    pub token: String,
-}
 
 pub struct Rendered {
     pub preview: PptxPreview,

@@ -1,21 +1,14 @@
 //! Settings modal and custom themes (port of the settings section of `ui/app.js`).
 
 use leptos::prelude::*;
-use serde::Deserialize;
 use serde_json::json;
 
 use crate::dialogs::{confirm_box, modal, Btn, Field, ModalSpec};
 use crate::state::{Current, Store};
 use crate::tauri::{invoke, invoke_unit, NoArgs};
-use crate::theme::{custom_theme, custom_themes, CustomTheme};
+use crate::theme::{custom_theme, custom_themes};
 use crate::util::{esc, toast};
-use notedeck_types::Config;
-
-#[derive(Deserialize)]
-struct EngineInfo {
-    name: String,
-    available: bool,
-}
+use notedeck_types::{Config, CustomTheme, EngineInfo};
 
 enum SettingsNext {
     Done,

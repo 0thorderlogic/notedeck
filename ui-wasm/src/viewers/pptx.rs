@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use leptos::html;
 use leptos::prelude::*;
-use serde::{Deserialize, Serialize};
+use notedeck_types::PptxPreview;
+use serde::Serialize;
 use wasm_bindgen::JsCast;
 use web_sys::Element;
 
@@ -21,13 +22,6 @@ use super::pdf::PdfPane;
 use super::{ViewerApi, ViewerCtx};
 use crate::tauri::{invoke, invoke_bytes};
 use crate::util::esc;
-
-#[derive(Deserialize)]
-struct PptxPreview {
-    slide_count: usize,
-    slides: Vec<String>,
-    token: String,
-}
 
 #[derive(Serialize)]
 struct PathArgs<'a> {

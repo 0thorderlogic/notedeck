@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+pub use notedeck_types::{CompileResult, Diagnostic, EngineInfo};
 
 use crate::library::is_hidden;
 use crate::state::{safe_join, to_rel};
@@ -31,41 +31,6 @@ const OUTPUT_SYNCTEX: &str = "output.synctex.gz";
 const META_FILE: &str = "job.json";
 
 // ------------------------------------------------------------------ results
-
-#[derive(Serialize, Clone, Debug, PartialEq)]
-pub struct Diagnostic {
-    /// "error" | "warning"
-    pub severity: &'static str,
-    /// Library-relative path when the file is inside the library.
-    pub path: Option<String>,
-    /// File name as shown to the user.
-    pub file: String,
-    pub line: Option<u32>,
-    pub message: String,
-}
-
-#[derive(Serialize, Clone, Debug, Default)]
-pub struct CompileResult {
-    pub ok: bool,
-    pub cancelled: bool,
-    /// Build id; pass it to `latex_pdf`, `latex_export` and the SyncTeX commands.
-    pub job: String,
-    /// Engine that ran ("pdflatex", "tectonic", …).
-    pub engine: String,
-    pub ms: u64,
-    /// True when a PDF is available for this job (possibly from an earlier, successful run).
-    pub has_pdf: bool,
-    /// Library-relative path of the file that was compiled (differs from the
-    /// open file when it names another with `% !TEX root`).
-    pub main: String,
-    /// True when the buffer was not compiled because the file points at another root.
-    pub redirected: bool,
-    pub diagnostics: Vec<Diagnostic>,
-    /// End of the compiler log.
-    pub log: String,
-    /// A one-line note for the status bar (e.g. Tectonic's first-run download).
-    pub notice: Option<String>,
-}
 
 // ------------------------------------------------------------------ engine lookup
 
@@ -134,16 +99,10 @@ impl Engine {
     }
 }
 
-#[derive(Serialize)]
-pub struct EngineInfo {
-    pub name: &'static str,
-    pub available: bool,
-}
-
 pub fn available_engines() -> Vec<EngineInfo> {
-    let mut out = vec![EngineInfo { name: "tectonic", available: find_tectonic().is_some() }];
+    let mut out = vec![EngineInfo { name: "tectonic".into(), available: find_tectonic().is_some() }];
     for p in TEX_PROGRAMS {
-        out.push(EngineInfo { name: p, available: find_program(p).is_some() });
+        out.push(EngineInfo { name: p.to_string(), available: find_program(p).is_some() });
     }
     out
 }
@@ -436,7 +395,7 @@ pub fn compile(jobs: &LatexJobs, req: CompileRequest) -> Result<CompileResult, S
             d.extend(parse_tex_log(&tex_log, &ctx).into_iter().filter(|d| d.severity == "warning"));
             if !ok && is_network_failure(&log) {
                 d.insert(0, Diagnostic {
-                    severity: "error",
+                    severity: "error".into(),
                     path: None,
                     file: String::new(),
                     line: None,
@@ -450,7 +409,7 @@ pub fn compile(jobs: &LatexJobs, req: CompileRequest) -> Result<CompileResult, S
         }
     };
     if !ok && log.starts_with("Compilation timed out.") {
-        res.diagnostics.insert(0, Diagnostic { severity: "error", path: None, file: String::new(), line: None, message: "Compilation timed out.".into() });
+        res.diagnostics.insert(0, Diagnostic { severity: "error".into(), path: None, file: String::new(), line: None, message: "Compilation timed out.".into() });
     }
     // Publish the new PDF only when the run succeeded, so the last good one stays visible.
     let produced = build.join(format!("{stem}.pdf"));
@@ -471,7 +430,7 @@ pub fn compile(jobs: &LatexJobs, req: CompileRequest) -> Result<CompileResult, S
     res.has_pdf = build.join(OUTPUT_PDF).is_file();
     if !ok && res.diagnostics.iter().all(|d| d.severity != "error") {
         res.diagnostics.insert(0, Diagnostic {
-            severity: "error",
+            severity: "error".into(),
             path: None,
             file: String::new(),
             line: None,
@@ -832,7 +791,7 @@ pub fn parse_tex_log(log: &str, ctx: &MapCtx) -> Vec<Diagnostic> {
                     message = format!("{message}  ‹{snippet}›");
                 }
             }
-            out.push(Diagnostic { severity: "error", path, file: disp, line: Some(ln), message });
+            out.push(Diagnostic { severity: "error".into(), path, file: disp, line: Some(ln), message });
             i += 1;
             continue;
         }
@@ -846,7 +805,7 @@ pub fn parse_tex_log(log: &str, ctx: &MapCtx) -> Vec<Diagnostic> {
                     .iter()
                     .take(12)
                     .find_map(|l| l.strip_prefix("l.").and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()));
-                out.push(Diagnostic { severity: "error", path, file: disp, line: ln, message: msg.trim().to_string() });
+                out.push(Diagnostic { severity: "error".into(), path, file: disp, line: ln, message: msg.trim().to_string() });
             }
             i += 1;
             continue;
@@ -871,7 +830,7 @@ pub fn parse_tex_log(log: &str, ctx: &MapCtx) -> Vec<Diagnostic> {
             let file = current(&stack);
             let (path, disp) = file.as_deref().map(|f| ctx.map(f)).unwrap_or((None, String::new()));
             if !msg.starts_with("There were undefined references") && !msg.starts_with("Label(s) may have changed") {
-                out.push(Diagnostic { severity: "warning", path, file: disp, line: ln, message: msg });
+                out.push(Diagnostic { severity: "warning".into(), path, file: disp, line: ln, message: msg });
             }
             track_parens(&lines[i..j].join("\n"), &mut stack);
             i = j;
@@ -885,12 +844,12 @@ pub fn parse_tex_log(log: &str, ctx: &MapCtx) -> Vec<Diagnostic> {
                 let file = current(&stack);
                 let (path, disp) = file.as_deref().map(|f| ctx.map(f)).unwrap_or((None, String::new()));
                 let msg = line.split(" in paragraph").next().unwrap_or(line).split(" detected at").next().unwrap_or(line);
-                out.push(Diagnostic { severity: "warning", path, file: disp, line: ln, message: msg.to_string() });
+                out.push(Diagnostic { severity: "warning".into(), path, file: disp, line: ln, message: msg.to_string() });
             }
         }
         if line.contains("biber-missing") && line.starts_with("NoteDeck:") {
             out.push(Diagnostic {
-                severity: "error",
+                severity: "error".into(),
                 path: None,
                 file: String::new(),
                 line: None,
@@ -969,14 +928,14 @@ pub fn parse_tectonic_output(out: &str, ctx: &MapCtx) -> Vec<Diagnostic> {
         }
         if let Some((file, ln, msg)) = split_file_line(rest) {
             let (path, disp) = ctx.map(file);
-            v.push(Diagnostic { severity, path, file: disp, line: Some(ln), message: msg.trim().to_string() });
+            v.push(Diagnostic { severity: severity.into(), path, file: disp, line: Some(ln), message: msg.trim().to_string() });
         } else {
-            v.push(Diagnostic { severity, path: None, file: String::new(), line: None, message: rest.trim().to_string() });
+            v.push(Diagnostic { severity: severity.into(), path: None, file: String::new(), line: None, message: rest.trim().to_string() });
         }
     }
     if !v.iter().any(|d| d.severity == "error") && out.contains("error:") {
         if let Some(l) = out.lines().find(|l| l.contains("error:")) {
-            v.insert(0, Diagnostic { severity: "error", path: None, file: String::new(), line: None, message: l.trim().to_string() });
+            v.insert(0, Diagnostic { severity: "error".into(), path: None, file: String::new(), line: None, message: l.trim().to_string() });
         }
     }
     dedupe(v)

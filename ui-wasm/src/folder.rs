@@ -8,7 +8,8 @@ use notedeck_types::Node;
 use serde_json::json;
 
 use crate::sidebar::{count_files, drag_pointerdown, row_target};
-use crate::state::{key, use_store, Current, OvEntry, SortCol, Store};
+use crate::state::{key, use_store, Current, SortCol, Store};
+use notedeck_types::Entry;
 use crate::tauri::invoke;
 use crate::util::{
     closest, fmt_date, fmt_size, icon_view, kind_icon_static, kind_label, natural_cmp, parent_path, query, spawn,
@@ -236,7 +237,7 @@ pub fn TagView(tag: String) -> impl IntoView {
     let rows: RwSignal<Option<Vec<FlEntry>>> = RwSignal::new(None);
     let t = tag.clone();
     spawn(async move {
-        let list = invoke::<_, Vec<OvEntry>>("files_with_tag", &json!({"tag": t})).await.unwrap_or_default();
+        let list = invoke::<_, Vec<Entry>>("files_with_tag", &json!({"tag": t})).await.unwrap_or_default();
         let out = list
             .into_iter()
             .map(|e| {
@@ -277,7 +278,7 @@ pub fn Home() -> impl IntoView {
             }
             .into_any()
         } else {
-            let recent: Vec<OvEntry> = store.overview.with(|o| o.recent.iter().take(6).cloned().collect());
+            let recent: Vec<Entry> = store.overview.with(|o| o.recent.iter().take(6).cloned().collect());
             view! {
                 <div class="empty-state">
                     <img src="icon.png" class="welcome-logo" alt=""/>
