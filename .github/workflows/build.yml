@@ -30,12 +30,13 @@ jobs:
             src-tauri
             ui-wasm
 
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2" --locked
-
-      # The UI is a Leptos/WASM app built by Trunk; tauri.conf.json's beforeBuildCommand runs it.
-      - name: Install Trunk
-        run: cargo install trunk --version 0.22.2 --locked
+      # Prebuilt binaries instead of compiling them on every run (cargo-binstall fallback;
+      # it compiles from source only if no prebuilt binary exists for the runner).
+      # Trunk builds the Leptos/WASM UI; tauri.conf.json's beforeBuildCommand runs it.
+      - name: Install Tauri CLI and Trunk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2.13.1,trunk@0.22.2
 
       - name: Fetch Tectonic sidecar (Linux)
         if: runner.os == 'Linux'
