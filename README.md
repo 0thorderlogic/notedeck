@@ -4,7 +4,7 @@
 
 # NoteDeck
 
-**All your notes in one window: Markdown, HTML, LaTeX, PDF, Word, Excel and PowerPoint.**
+**All your notes in one window: Markdown, HTML, LaTeX, PDF, Word, Excel, PowerPoint and Jupyter notebooks.**
 Offline, open-format and fast. For Linux and Windows.
 
 [![Latest release](https://img.shields.io/github/v/release/snehangshu2002/notedeck?label=release)](https://github.com/snehangshu2002/notedeck/releases/latest)
@@ -17,17 +17,21 @@ Offline, open-format and fast. For Linux and Windows.
 
 </div>
 
-![Markdown note with split editor, live preview and math](docs/screenshots/markdown.png)
+![Markdown note in the live-preview editor](docs/screenshots/markdown.png)
 
 NoteDeck is a lightweight desktop notes library. It opens **HTML, Markdown, LaTeX, PDF, Word, Excel,
-PowerPoint, OpenDocument, text and images** side by side, organized as real folders on disk, with
-tags, favorites and full-text search across every format.
+PowerPoint, OpenDocument, Jupyter notebooks, text and images** side by side, organized as real
+folders on disk, with tags, favorites, links between notes and full-text search across every format.
 
 It is written in Rust with [Tauri 2](https://tauri.app) and a [Leptos](https://leptos.dev)
 (WebAssembly) interface, and uses the web engine already on your system (WebKitGTK on Linux,
 WebView2 on Windows), so it doesn't ship its own browser.
 
 ## Download
+
+> **The 0.2.0 installers are older than this page.** The live-preview editor, links and graph,
+> folder views, embeds, PDF highlights, search filters, notebooks and the new interface are on
+> `main` and not in a release yet. To use them now, [build from source](#building-from-source).
 
 **Latest version: [0.2.0](https://github.com/snehangshu2002/notedeck/releases/latest)** · [Release notes](https://github.com/snehangshu2002/notedeck/releases/tag/v0.2.0) · [All releases](https://github.com/snehangshu2002/notedeck/releases)
 
@@ -64,8 +68,8 @@ Tectonic engine; an installed TeX Live or MiKTeX is used if you prefer it.
 
 Most note apps want your notes inside *their* format or *their* cloud. Real study and work
 material doesn't look like that: it's a lecture PDF, a Word report from a colleague, a budget
-spreadsheet, slides, a LaTeX paper, an HTML page you saved or generated, and your own Markdown
-notes, all scattered across folders and apps.
+spreadsheet, slides, a LaTeX paper, a notebook, an HTML page you saved or generated, and your own
+Markdown notes, all scattered across folders and apps.
 
 NoteDeck opens all of it in one window, without importing or converting anything:
 
@@ -73,18 +77,60 @@ NoteDeck opens all of it in one window, without importing or converting anything
   is locked into a database, so you can keep using other editors, Git, or Syncthing/Dropbox on
   the same folder, and NoteDeck picks up the changes live.
 * **One search for everything.** `Ctrl+K` searches *inside* Markdown, HTML, PDF, Word,
-  PowerPoint, spreadsheets and OpenDocument files, plus file names and your companion notes.
-* **Write, not just read.** Edit Markdown, HTML, text, LaTeX and spreadsheets in place, with
-  live previews.
-* **Annotate anything.** Attach a Markdown *companion note* to any file, even a PDF or a slide
-  deck you can't edit, and tag or star it.
-* **Fast, small, offline.** A native Rust backend with the system web view: no Electron, no
-  account, no cloud. The app itself makes no network requests (only an HTML note that links to
-  web resources will load them).
-* **Safe with untrusted notes.** HTML notes run in a sandbox, so a downloaded page with
-  JavaScript can't touch the app or your other files.
+  PowerPoint, spreadsheets, OpenDocument files and notebooks, plus file names, companion notes and
+  PDF highlights.
+* **Connect your material.** `[[Link]]` any file to any other, see what links back, explore the
+  graph, and embed a spreadsheet range or a PDF page inside a note.
+* **Write, not just read.** Edit Markdown, HTML, text, LaTeX, spreadsheets and notebooks in place.
+* **Annotate anything.** Highlight PDFs, attach a Markdown *companion note* to any file, and tag
+  or star it. The original file is never changed.
+* **Small and local.** A native Rust backend with the system web view: no Electron, no account,
+  no cloud. The network is used only when something you do needs it: an HTML note that links to
+  web resources, the bundled TeX engine fetching a package, or setting up Python for notebooks.
+* **Careful with untrusted files.** HTML notes, notebook HTML output and `html-live` blocks run
+  in a sandbox, so their scripts can't reach the app or your other files. Notebook *code* runs
+  only when you press Run, and then it has the same access as any Python program you start.
 
 ## Screenshots
+
+### Live-preview Markdown editor
+Headings, callouts, task lists, tables and math render as you type; the line you are on shows its
+raw Markdown. *Split* and *Source* modes are one `Ctrl+E` away (shown at the top of the page).
+
+### Link graph
+Every `[[link]]` and embed, across all formats, as an interactive map.
+
+![Link graph](docs/screenshots/graph.png)
+
+### Folders as a database
+View any folder as **Files, Table, Kanban or Gallery**, using the properties at the top of your
+notes (`status`, `priority`, …).
+
+| Table | Kanban |
+|---|---|
+| ![Folder shown as a table](docs/screenshots/table.png) | ![Folder shown as a Kanban board](docs/screenshots/kanban.png) |
+
+### Embeds and interactive blocks
+Pull a live spreadsheet range or a PDF page into a note, or run a small sandboxed HTML widget.
+
+![Note with a spreadsheet embed and an html-live block](docs/screenshots/embeds.png)
+
+### PDF highlights
+Highlight in four colors and add a comment. Highlights are saved in the library's `.notedeck` folder,
+not written into the PDF.
+
+![PDF with highlights listed in the Notes drawer](docs/screenshots/pdf.png)
+
+### Search inside every format
+One query finds matches in a Word report, an OpenDocument file, a slide deck and a PDF at once.
+Filter with `ext:`, `tag:`, `folder:`, `in:note` or `prop:status=todo`.
+
+![Full-text search with filter chips](docs/screenshots/search.png)
+
+### Jupyter notebooks
+Open `.ipynb` files with their saved outputs, edit cells and run them.
+
+![Jupyter notebook](docs/screenshots/notebook.png)
 
 ### HTML notes, rendered exactly
 Saved web pages and generated study guides render with their own CSS, fonts and scripts, safely
@@ -98,19 +144,13 @@ Type on the left, see the compiled PDF on the right. Multi-file projects, BibTeX
 
 ![LaTeX editor and PDF preview](docs/screenshots/latex.png)
 
-### Search inside every format
-One query finds matches in a Word report, an OpenDocument file, a slide deck and a PDF at once,
-with highlighted snippets.
+### Word, PowerPoint and spreadsheets
 
-![Full-text search](docs/screenshots/search.png)
-
-### PDF, Word, PowerPoint and spreadsheets
-
-| PDF (find, zoom, page navigation) | Word documents |
+| Word documents | PowerPoint slides |
 |---|---|
-| ![PDF viewer](docs/screenshots/pdf.png) | ![Word viewer](docs/screenshots/word.png) |
-| **PowerPoint slides** | **Spreadsheets (edit xlsx/csv, view xls/ods)** |
-| ![PowerPoint viewer](docs/screenshots/powerpoint.png) | ![Spreadsheet grid](docs/screenshots/spreadsheet.png) |
+| ![Word viewer](docs/screenshots/word.png) | ![PowerPoint viewer](docs/screenshots/powerpoint.png) |
+
+![Spreadsheet grid with Copy as LaTeX](docs/screenshots/spreadsheet.png)
 
 ### Companion notes, light theme
 Every file can carry its own Markdown note in a side drawer. Light, dark, system and custom
@@ -122,29 +162,35 @@ JSON themes are built in.
 
 | | |
 |---|---|
-| **Libraries** | Add one or more folders. Subfolders are your categories. Files stay normal files. |
-| **HTML notes** | Rendered exactly, with their own CSS, images and JavaScript. They run in a sandbox, so a note can't reach the app or your files. |
-| **Markdown** | Rendered in Rust (comrak + syntect) with tables, task lists, footnotes and `$math$`. Split editor with live preview, formatting toolbar, outline and word count. |
-| **LaTeX (.tex)** | Editor with live PDF preview, compiled by the bundled Tectonic or an installed pdflatex/xelatex/lualatex. SyncTeX jumps between source and PDF; *Export PDF* writes the result next to the source. |
-| **PDF** | pdf.js viewer: page navigation, zoom, find in document, text selection. |
+| **Libraries** | Add one or more folders (`Ctrl+Shift+O`). Subfolders are your categories. *Open File* (`Ctrl+O`) opens a single file, adding its folder as a library if needed. |
+| **Markdown** | CodeMirror 6 editor with Live, Split and Source modes, a `/` menu for blocks, `[[` link completion, callouts, toggles, tables, task lists and `$math$`, a toolbar on selected text, outline and word count. The reading view is rendered in Rust (comrak + syntect), with footnotes and highlighted code. |
+| **Links** | `[[note]]`, `[[file\|label]]`, `[[note#section]]` to any file type. Backlinks panel, link graph, and links that are rewritten when you rename or move files. |
+| **Embeds** | `![[data.xlsx#Sheet1!A1:C4]]`, `![[paper.tex#eq:euler]]`, `![[paper.pdf#page=2]]`, `![[widget.html]]`. |
+| **`html-live` blocks** | A fenced block that runs as a small offline HTML/JavaScript widget in a sandbox. |
+| **Folder views** | Files, Table, Kanban and Gallery, with sorting, filters and inline editing of tags and properties. Markdown properties go in the note's frontmatter; other files keep theirs in `.notedeck/meta.json`. |
+| **HTML notes** | Rendered exactly, with their own CSS, images and JavaScript, in a sandbox. |
+| **LaTeX (.tex)** | Editor with live PDF preview, compiled by the bundled Tectonic or an installed pdflatex/xelatex/lualatex. SyncTeX, *Export PDF*, and tables filled from a spreadsheet range. |
+| **Jupyter notebooks (.ipynb)** | View, edit and run. Uses the project's virtual environment or an installed kernel, or sets up a managed Python with [uv](https://docs.astral.sh/uv/). |
+| **PDF** | pdf.js viewer with page navigation, zoom, find, text selection, highlights with comments, and a Night Paper mode for dark theme. |
 | **Word (.docx)** | Rendered in Rust (headings, lists, tables, images, headers/footers, footnotes) with outline, word count and find. Read-only. |
-| **Excel (.xlsx .xls .ods .csv .tsv)** | Read in Rust (calamine), shown as a sheet grid with tabs. Click **Edit** to change cells, then Ctrl+S; xlsx/xlsm are written back with umya-spreadsheet, csv/tsv as plain text. Formulas are kept. |
-| **PowerPoint (.pptx)** | Rendered in Rust (text with inherited placeholder styles, shapes, pictures, tables, groups, backgrounds) as scalable slides with find. Charts and SmartArt are not drawn. An optional *High-fidelity preview* uses LibreOffice. |
+| **Spreadsheets (.xlsx .xls .ods .csv .tsv)** | Sheet grid with tabs and a formula bar. Edit xlsx/xlsm/csv/tsv (formulas are kept), view xls/ods. *Copy as LaTeX* gives a `booktabs` table. |
+| **PowerPoint (.pptx)** | Scalable slides with find. Charts and SmartArt are not drawn; an optional *High-fidelity preview* uses LibreOffice. |
 | **.doc .odt .rtf .ppt .odp** | Converted to PDF with LibreOffice (if installed), then shown inside the app. |
-| **Organize** | New note/folder, import (button or drag files from your file manager), rename (F2), drag a file onto a folder to move it, move to system trash. |
-| **Search** | Ctrl+K searches file and folder names, the text inside every supported format, and companion notes, ranked together in Rust. |
-| **Tags & favorites** | Tag any file, browse by tag, star favorites, recent files list. |
-| **Companion notes** | A Markdown note attached to any file (opened with the *Notes* button), stored in the library's `.notedeck/index.db` and included in search. |
+| **Organize** | New note/folder, import (button or drag files from your file manager), rename (F2), drag onto a folder to move, move to system trash. |
+| **Search** | Ranked search over names, contents, companion notes and highlights, with filters. Picking a result jumps to the PDF page or the line. |
+| **Tags & favorites** | Manual and inline `#tags`, browse by tag, favorites and recent files. |
+| **Companion notes** | A Markdown note attached to any file (the *Notes* button), saved in `.notedeck/sidecars/` and included in search. |
 | **Live sync** | Changes made outside the app (other editors, sync tools) show up automatically. |
-| **Themes** | Light, dark, follow-the-system, or your own JSON themes. |
+| **Interface** | Tabs, activity rail, command palette (`Ctrl+K`), outline, light, dark, system and custom JSON themes. |
 
 ## Keyboard shortcuts
 
 | Keys | Action |
 |---|---|
-| Ctrl+K / Ctrl+P | Search everything |
+| Ctrl+K / Ctrl+P | Search and commands |
+| Ctrl+O / Ctrl+Shift+O | Open a file / add a folder |
 | Ctrl+F | Find in the open document |
-| Ctrl+E | Toggle view / edit |
+| Ctrl+E | Toggle view / edit; in the Markdown editor, cycle Live / Split / Source |
 | Ctrl+S | Save |
 | Ctrl+N | New note in the current folder |
 | F2 | Rename the open file |
@@ -154,16 +200,20 @@ JSON themes are built in.
 | Ctrl+\\ | Toggle sidebar |
 | Alt+N | Toggle the companion note |
 | Ctrl+B / Ctrl+I | Bold / italic (Markdown editor) |
-| Ctrl+Enter | Full LaTeX compile |
+| Ctrl+Enter | Full LaTeX compile; run the notebook cell |
+| Shift+Enter | Run the notebook cell |
 | Ctrl+J | Jump from LaTeX source to the PDF |
 
 ## Where data lives
 
 * **Your notes**: wherever you put them. NoteDeck never moves files unless you ask it to.
-* **Tags, favorites, companion notes, search index**: `<library>/.notedeck/index.db` (SQLite). Paths are stored
-  relative to the library, so the folder can be moved or synced. If you delete this file,
-  the search index is rebuilt automatically, but tags, favorites and companion notes are lost.
+* **Tags, favorites and properties of non-Markdown files**: `<library>/.notedeck/meta.json`.
+* **Companion notes and PDF highlights**: readable files in `<library>/.notedeck/sidecars/`.
+* **Search index**: `<library>/.notedeck/index.db` (SQLite). If you delete it, it is rebuilt and
+  your tags, favorites, notes and highlights are restored from the files above.
 * **Settings**: `~/.config/dev.notedeck.app/config.json` (Linux), `%APPDATA%\dev.notedeck.app\` (Windows).
+
+Paths are stored relative to the library, so the folder can be moved or synced.
 
 ## Building from source
 
@@ -178,7 +228,9 @@ cargo install trunk --version 0.22.2 --locked
 ```
 
 The UI is a Leptos app compiled to WebAssembly by [Trunk](https://trunkrs.dev) (`ui-wasm/`).
-`cargo tauri build` and `cargo tauri dev` run Trunk for you.
+`cargo tauri build` and `cargo tauri dev` run Trunk for you. The CodeMirror editor is a prebuilt
+bundle in `ui/vendor`; only if you change `editor/src` do you need Node.js, to run
+`npm install && npm run build` inside `editor/`.
 
 ```bash
 cd src-tauri
@@ -212,7 +264,14 @@ src-tauri/src/
   commands.rs   everything the UI can ask for (files, tags, search, …)
   library.rs    folder tree, file types, file operations
   db.rs         SQLite: full-text index (FTS5), tags, favorites, recent
-  indexer.rs    text extraction (HTML, MD, PDF, DOCX, PPTX, XLSX, ODT)
+  meta_sync.rs  meta.json and sidecar files: backup and restore
+  links.rs      wikilinks, backlinks, graph, rewriting links on rename
+  embeds.rs     cross-format embeds
+  views.rs      folder table / Kanban / gallery data
+  indexer.rs    text extraction (HTML, MD, PDF, DOCX, PPTX, XLSX, ODT, notebooks)
+  notebook.rs   .ipynb load and save
+  kernel.rs     Jupyter kernels
+  pyenv.rs      managed Python environment (uv)
   watcher.rs    file-system watcher → re-index + refresh the UI
   protocol.rs   serves library files to the webview (path-checked)
   markdown.rs   Markdown → HTML, outline and word stats (comrak + syntect)
@@ -223,17 +282,19 @@ src-tauri/src/
   synctex.rs    source ↔ PDF position mapping
   theme.rs      custom themes
   convert.rs    LibreOffice → PDF conversion (optional, cached)
+editor/         CodeMirror 6 editor source, bundled into ui/vendor
 ui-wasm/        Leptos (Rust -> WebAssembly) UI, built by Trunk
   src/          app shell: sidebar, tabs, toolbar, search, notes drawer, settings, …
   src/viewers/  one viewer/editor per file type (markdown, html, text, sheet, pdf, docx, pptx, LaTeX, …)
 crates/notedeck-types/  serde types shared by the backend and the UI
-ui/             static assets the UI shares: app.css, frame-bridge.js, icon, vendor/ (pdf.js, KaTeX)
+ui/             static assets the UI shares: app.css, frame-bridge.js, icon, vendor/ (pdf.js, KaTeX, editor)
 ```
 
 ## Third-party libraries (bundled in `ui/vendor`, copied into the app by Trunk)
 
 * [pdf.js](https://github.com/mozilla/pdf.js) 4.10.38, Apache-2.0
 * [KaTeX](https://katex.org) 0.19.1, MIT (math in Markdown notes)
+* [CodeMirror](https://codemirror.net) 6, MIT (the editor)
 
 ## Contributing
 
