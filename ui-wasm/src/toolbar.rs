@@ -15,9 +15,9 @@ fn NavGroup() -> impl IntoView {
             <button class="icon-btn" id="tb-sidebar-toggle" title="Toggle sidebar (Ctrl+\\)"
                 hidden=move || !store.sidebar_collapsed.get() on:click=move |_| store.toggle_sidebar()>{icon_view("panelLeft", "")}</button>
             <button class="icon-btn" id="tb-back" title="Back (Alt+Left)"
-                disabled=move || store.hist_idx.get() <= 0 on:click=move |_| spawn(async move { store.nav_history(-1).await })>{icon_view("arrowLeft", "")}</button>
+                disabled={move || store.hist_idx.get() <= 0} on:click=move |_| spawn(async move { store.nav_history(-1).await })>{icon_view("arrowLeft", "")}</button>
             <button class="icon-btn" id="tb-fwd" title="Forward (Alt+Right)"
-                disabled=move || store.hist_idx.get() >= store.history.with(|h| h.len() as i32) - 1
+                disabled={move || store.hist_idx.get() >= store.history.with(|h| h.len() as i32) - 1}
                 on:click=move |_| spawn(async move { store.nav_history(1).await })>{icon_view("arrowRight", "")}</button>
         </div>
         <span class="tb-sep"></span>
