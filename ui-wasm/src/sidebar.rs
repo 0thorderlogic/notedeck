@@ -191,9 +191,14 @@ pub fn Sidebar() -> impl IntoView {
                 <Overview/>
                 <section class="side-section" id="sec-libs">
                     <h3>"Libraries"
-                        <button id="btn-add-root" class="icon-btn small" title="Add a library folder" on:click=move |_| spawn(async move { store.add_root().await })>
-                            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" inner_html=r##"<path d="M12 5v14M5 12h14"/>"##></svg>
-                        </button>
+                        <span class="side-h3-actions">
+                            <button id="btn-open-file" class="icon-btn small" title="Open file (Ctrl+O)" on:click=move |_| spawn(async move { store.open_file().await })>
+                                {icon_view("file", "")}
+                            </button>
+                            <button id="btn-add-root" class="icon-btn small" title="Open folder (Ctrl+Shift+O)" on:click=move |_| spawn(async move { store.add_root().await })>
+                                {icon_view("folderOpen", "")}
+                            </button>
+                        </span>
                     </h3>
                     <div id="trees" tabindex="0"
                         on:click=move |ev| tree_click(store, ev.into())
@@ -335,9 +340,14 @@ fn Trees() -> impl IntoView {
         if list.is_empty() {
             return view! {
                 <div class="side-empty">"No library yet."<br/>
-                    <button class="btn small primary" id="side-add-root" on:click=move |_| spawn(async move { store.add_root().await })>
-                        {icon_view("plus", "")}" Add a folder"
-                    </button>
+                    <div class="side-empty-actions">
+                        <button class="btn small primary" id="side-add-root" on:click=move |_| spawn(async move { store.add_root().await })>
+                            {icon_view("folderOpen", "")}" Open Folder\u{2026}"
+                        </button>
+                        <button class="btn small" id="side-open-file" on:click=move |_| spawn(async move { store.open_file().await })>
+                            {icon_view("file", "")}" Open File\u{2026}"
+                        </button>
+                    </div>
                 </div>
             }
             .into_any();

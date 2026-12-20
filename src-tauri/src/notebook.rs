@@ -1,0 +1,507 @@
+//! Jupyter notebook (`.ipynb`) loading, saving, text extraction, and venv discovery.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nbformat::{parse_notebook, serialize_notebook, upgrade_legacy_notebook, upgrade_v3_notebook, Notebook};
+use serde_json::Value;
+
+/// Information about a Python virtual environment discovered near a notebook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VenvInfo {
+    pub env_dir: PathBuf,
+    pub python: PathBuf,
+    pub label: String,
+    pub has_ipykernel: bool,
+}
+
+/// Candidate venv directory names checked when walking up from a notebook folder.
+const VENV_DIR_NAMES: &[&str] = &[".venv", "venv", "env"];
+
+/// Parse an `.ipynb` file, upgrading v3 / v4.0-4.4 and repairing v4.5 quirks to v4.5 JSON.
+pub fn load(abs: &Path) -> Result<Value, String> {
+    let raw = fs::read_to_string(abs).map_err(|e| format!("Failed to read notebook: {e}"))?;
+    load_str(&raw)
+}
+
+/// Parse notebook JSON text and upgrade/repair to a v4.5 `serde_json::Value`.
+pub fn load_str(raw: &str) -> Result<Value, String> {
+    let parsed = parse_notebook(raw).map_err(|e| format!("Failed to parse notebook: {e}"))?;
+    let v4 = match parsed {
+        Notebook::V4(nb) => nb,
+        Notebook::V4QuirksMode(quirks) => quirks.repair(),
+        Notebook::Legacy(nb) => {
+            upgrade_legacy_notebook(nb).map_err(|e| format!("Failed to upgrade notebook: {e}"))?
+        }
+        Notebook::V3(nb) => {
+            upgrade_v3_notebook(nb).map_err(|e| format!("Failed to upgrade v3 notebook: {e}"))?
+        }
+        _ => return Err("Unsupported notebook format version".into()),
+    };
+    serde_json::to_value(&v4).map_err(|e| format!("Failed to serialize notebook JSON: {e}"))
+}
+
+/// Validate a notebook JSON value with `nbformat`, serialize in Jupyter style
+/// (1-space indent, sorted keys, trailing newline), and write atomically (temp file + rename).
+pub fn save(abs: &Path, val: Value) -> Result<(), String> {
+    let raw = serde_json::to_string(&val).map_err(|e| format!("Invalid notebook JSON: {e}"))?;
+    let parsed = parse_notebook(&raw).map_err(|e| format!("Notebook validation failed: {e}"))?;
+    let v4 = match parsed {
+        Notebook::V4(nb) => nb,
+        Notebook::V4QuirksMode(quirks) => quirks.repair(),
+        Notebook::Legacy(nb) => {
+            upgrade_legacy_notebook(nb).map_err(|e| format!("Failed to upgrade notebook: {e}"))?
+        }
+        Notebook::V3(nb) => {
+            upgrade_v3_notebook(nb).map_err(|e| format!("Failed to upgrade v3 notebook: {e}"))?
+        }
+        _ => return Err("Unsupported notebook format version".into()),
+    };
+    let text = serialize_notebook(&Notebook::V4(v4))
+        .map_err(|e| format!("Failed to serialize notebook: {e}"))?;
+
+    let parent = abs
+        .parent()
+        .ok_or_else(|| "Notebook path has no parent directory".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("Failed to create parent directory: {e}"))?;
+
+    let file_name = abs
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "notebook.ipynb".into());
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write temporary notebook file: {e}"));
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, abs) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to save notebook atomically: {e}"));
+    }
+    Ok(())
+}
+
+/// Extract searchable plain text from a notebook: markdown & code cell sources,
+/// plus `text/plain` and `stream` outputs. Never includes base64 image data.
+pub fn extract_text(abs: &Path) -> String {
+    let Ok(raw) = fs::read_to_string(abs) else {
+        return String::new();
+    };
+    extract_text_str(&raw)
+}
+
+/// Extract searchable plain text from notebook JSON text.
+pub fn extract_text_str(raw: &str) -> String {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return String::new();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    collect_cells_text(&val, &mut parts);
+    parts.join("\n")
+}
+
+fn collect_cells_text(val: &Value, out: &mut Vec<String>) {
+    if let Some(cells) = val.get("cells").and_then(Value::as_array) {
+        for cell in cells {
+            collect_one_cell_text(cell, out);
+        }
+    }
+    // Also handle v3 worksheets if called on an un-upgraded notebook file.
+    if let Some(worksheets) = val.get("worksheets").and_then(Value::as_array) {
+        for ws in worksheets {
+            if let Some(cells) = ws.get("cells").and_then(Value::as_array) {
+                for cell in cells {
+                    collect_one_cell_text(cell, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_one_cell_text(cell: &Value, out: &mut Vec<String>) {
+    let cell_type = cell.get("cell_type").and_then(Value::as_str).unwrap_or("");
+    if matches!(cell_type, "markdown" | "code" | "heading") {
+        if let Some(src) = cell.get("source").or_else(|| cell.get("input")) {
+            let s = value_to_multiline(src);
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+    }
+    if cell_type == "code" {
+        if let Some(outputs) = cell.get("outputs").and_then(Value::as_array) {
+            for output in outputs {
+                let ot = output.get("output_type").and_then(Value::as_str).unwrap_or("");
+                match ot {
+                    "stream" => {
+                        if let Some(text) = output.get("text") {
+                            let s = value_to_multiline(text);
+                            if !s.is_empty() {
+                                out.push(s);
+                            }
+                        }
+                    }
+                    "execute_result" | "display_data" => {
+                        // Only extract text/plain; never base64 image/* or HTML blobs.
+                        if let Some(plain) = output
+                            .get("data")
+                            .and_then(|d| d.get("text/plain"))
+                        {
+                            let s = value_to_multiline(plain);
+                            if !s.is_empty() {
+                                out.push(s);
+                            }
+                        }
+                    }
+                    "pyout" => {
+                        if let Some(plain) = output.get("text") {
+                            let s = value_to_multiline(plain);
+                            if !s.is_empty() {
+                                out.push(s);
+                            }
+                        }
+                    }
+                    "error" => {
+                        if let Some(ename) = output.get("ename").and_then(Value::as_str) {
+                            if !ename.is_empty() {
+                                out.push(ename.to_string());
+                            }
+                        }
+                        if let Some(evalue) = output.get("evalue").and_then(Value::as_str) {
+                            if !evalue.is_empty() {
+                                out.push(evalue.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn value_to_multiline(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let mut s = String::new();
+            for item in arr {
+                if let Some(line) = item.as_str() {
+                    s.push_str(line);
+                }
+            }
+            s
+        }
+        _ => String::new(),
+    }
+}
+
+/// Return the expected Python interpreter path inside a virtualenv directory.
+pub fn venv_python_path(env_dir: &Path) -> PathBuf {
+    venv_python_path_for(env_dir, cfg!(windows))
+}
+
+/// Pure testable helper that computes the venv Python path for Unix or Windows layouts.
+pub fn venv_python_path_for(env_dir: &Path, is_windows: bool) -> PathBuf {
+    if is_windows {
+        env_dir.join("Scripts").join("python.exe")
+    } else {
+        env_dir.join("bin").join("python")
+    }
+}
+
+/// Walk upward from `notebook_dir` up to and including `library_root`, looking for
+/// `.venv`, `venv`, or `env` containing `pyvenv.cfg` and a Python executable.
+pub fn find_venv(notebook_dir: &Path, library_root: &Path) -> Option<VenvInfo> {
+    let root = library_root.canonicalize().unwrap_or_else(|_| library_root.to_path_buf());
+    let mut cur = notebook_dir.canonicalize().unwrap_or_else(|_| notebook_dir.to_path_buf());
+
+    if !cur.starts_with(&root) {
+        return None;
+    }
+
+    loop {
+        for name in VENV_DIR_NAMES {
+            let candidate = cur.join(name);
+            if candidate.join("pyvenv.cfg").is_file() {
+                let python = venv_python_path(&candidate);
+                if python.is_file() {
+                    let rel_dir = cur
+                        .strip_prefix(&root)
+                        .ok()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.join(name))
+                        .unwrap_or_else(|| PathBuf::from(name));
+                    let label = rel_dir.to_string_lossy().replace('\\', "/");
+                    let has_ipykernel = has_ipykernel(&python);
+                    return Some(VenvInfo {
+                        env_dir: candidate,
+                        python,
+                        label,
+                        has_ipykernel,
+                    });
+                }
+            }
+        }
+        if cur == root {
+            break;
+        }
+        cur = cur.parent()?.to_path_buf();
+    }
+    None
+}
+
+/// Cached check for whether `python` can `import ipykernel`.
+/// Keyed by canonical path + file mtime so replacing a venv invalidates the cache.
+pub fn has_ipykernel(python: &Path) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u64), bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let canonical = python.canonicalize().unwrap_or_else(|_| python.to_path_buf());
+    let mtime = fs::metadata(&canonical)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = (canonical, mtime);
+
+    if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cached;
+    }
+
+    let ok = Command::new(python)
+        .args(["-c", "import ipykernel"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, ok);
+    ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("notedeck-nb-test-{tag}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn v4_notebook_json() -> &'static str {
+        r##"{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "id": "md-1",
+   "metadata": {},
+   "source": ["# Hello\n", "World"]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 1,
+   "id": "code-1",
+   "metadata": {"custom_cell_key": "keep-me"},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": ["hi stdout\n"]
+    },
+    {
+     "data": {
+      "image/png": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "text/plain": ["<Figure size 640x480>"]
+     },
+     "metadata": {},
+     "output_type": "display_data"
+    }
+   ],
+   "source": ["print('hi stdout')"]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "name": "python",
+   "version": "3.11"
+  },
+  "notedeck_preserve_test": {"nested": [1, 2, 3]}
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
+"##
+    }
+
+    fn v3_notebook_json() -> &'static str {
+        r#"{
+ "metadata": {
+  "name": "legacy-v3"
+ },
+ "nbformat": 3,
+ "nbformat_minor": 0,
+ "worksheets": [
+  {
+   "cells": [
+    {
+     "cell_type": "heading",
+     "level": 1,
+     "metadata": {},
+     "source": ["Old Title"]
+    },
+    {
+     "cell_type": "code",
+     "collapsed": false,
+     "input": ["x = 1 + 1\n", "x"],
+     "language": "python",
+     "metadata": {},
+     "outputs": [
+      {
+       "output_type": "stream",
+       "stream": "stdout",
+       "text": ["2\n"]
+      }
+     ],
+     "prompt_number": 1
+    }
+   ],
+   "metadata": {}
+  }
+ ]
+}"#
+    }
+
+    #[test]
+    fn load_v4_v3_and_broken_notebooks() {
+        let v4 = load_str(v4_notebook_json()).expect("v4 should load");
+        assert_eq!(v4["nbformat"], 4);
+        assert_eq!(v4["nbformat_minor"], 5);
+        assert_eq!(v4["cells"].as_array().unwrap().len(), 2);
+
+        let v3 = load_str(v3_notebook_json()).expect("v3 should upgrade to v4");
+        assert_eq!(v3["nbformat"], 4);
+        assert_eq!(v3["nbformat_minor"], 5);
+        assert_eq!(v3["cells"].as_array().unwrap().len(), 2);
+
+        assert!(load_str("not json at all").is_err());
+        assert!(load_str(r#"{"nbformat": 99, "nbformat_minor": 0}"#).is_err());
+        assert!(load_str(r#"{"nbformat": 4, "nbformat_minor": 5}"#).is_err());
+    }
+
+    #[test]
+    fn save_then_load_preserves_unknown_metadata_and_format() {
+        let dir = temp_dir("save-load");
+        let path = dir.join("roundtrip.ipynb");
+        let loaded = load_str(v4_notebook_json()).unwrap();
+        save(&path, loaded).expect("save should succeed");
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.ends_with('\n'), "Jupyter style requires trailing newline");
+        assert!(raw.contains("\n \"cells\":"), "Jupyter style uses 1-space indent");
+
+        let reloaded = load(&path).expect("reload should succeed");
+        assert_eq!(
+            reloaded["metadata"]["notedeck_preserve_test"]["nested"],
+            serde_json::json!([1, 2, 3])
+        );
+        assert_eq!(
+            reloaded["cells"][1]["metadata"]["custom_cell_key"],
+            serde_json::json!("keep-me")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_text_skips_base64_images() {
+        let text = extract_text_str(v4_notebook_json());
+        assert!(text.contains("# Hello"));
+        assert!(text.contains("print('hi stdout')"));
+        assert!(text.contains("hi stdout"));
+        assert!(text.contains("<Figure size 640x480>"));
+        assert!(!text.contains("iVBORw0KGgo"));
+    }
+
+    #[test]
+    fn find_venv_walks_up_to_library_root() {
+        let root = temp_dir("venv");
+        let sub = root.join("course").join("week1");
+        fs::create_dir_all(&sub).unwrap();
+
+        let venv = root.join("course").join(".venv");
+        let py = venv_python_path(&venv);
+        fs::create_dir_all(py.parent().unwrap()).unwrap();
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(&py, "#!/bin/sh\nexit 1\n").unwrap();
+
+        let info = find_venv(&sub, &root).expect("should find venv in parent dir");
+        assert_eq!(info.env_dir, venv.canonicalize().unwrap());
+        assert_eq!(info.python, py.canonicalize().unwrap());
+        assert_eq!(info.label, "course/.venv");
+        assert!(!info.has_ipykernel);
+
+        // Notebook outside library root must not escape.
+        let outside = temp_dir("venv-outside");
+        assert!(find_venv(&outside, &root).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn windows_venv_python_path_helper() {
+        let base = Path::new("/proj/.venv");
+        assert_eq!(
+            venv_python_path_for(base, true),
+            PathBuf::from("/proj/.venv").join("Scripts").join("python.exe")
+        );
+        assert_eq!(
+            venv_python_path_for(base, false),
+            PathBuf::from("/proj/.venv").join("bin").join("python")
+        );
+    }
+
+    #[test]
+    fn note_template_ipynb_parses_with_nbformat() {
+        let (ext, content) = crate::library::note_template("ipynb", "My Experiment");
+        assert_eq!(ext, "ipynb");
+        let val = load_str(&content).expect("ipynb template should parse with nbformat");
+        assert_eq!(val["nbformat"], 4);
+        assert_eq!(val["nbformat_minor"], 5);
+        assert_eq!(val["cells"].as_array().unwrap().len(), 1);
+        assert_eq!(val["cells"][0]["cell_type"], "code");
+        assert_eq!(val["metadata"]["kernelspec"]["name"], "python3");
+    }
+}

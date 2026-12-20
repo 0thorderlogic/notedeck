@@ -484,6 +484,63 @@ pub struct SourceLoc {
     pub line: u32,
 }
 
+// ------------------------------------------------------------------ notebooks
+
+/// Event emitted over Tauri channel/event (`nb-event`) from a running Jupyter kernel.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct NbEvent {
+    pub kernel: String,
+    pub parent_msg_id: String,
+    pub kind: String,
+    pub data: serde_json::Value,
+}
+
+/// One selectable Python environment or Jupyter kernelspec for running a notebook.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct NbKernelChoice {
+    pub id: String,
+    pub label: String,
+    /// "venv" | "notedeck" | "kernelspec"
+    pub kind: String,
+    pub python: Option<String>,
+    pub spec_name: Option<String>,
+    pub language: Option<String>,
+    pub has_ipykernel: bool,
+    pub is_default: bool,
+}
+
+/// Return value when starting a Jupyter kernel.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct NbKernelStartResult {
+    pub kernel_id: String,
+    pub label: String,
+    pub language: Option<String>,
+}
+
+/// Status of `uv` and NoteDeck's managed Jupyter Python environment (`<cache>/jupyter/env`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct NbEnvStatus {
+    pub uv_path: Option<String>,
+    pub env_path: String,
+    pub env_ready: bool,
+    pub env_python: Option<String>,
+    pub running: bool,
+}
+
+/// Progress line emitted on the `nb-setup` event while setting up the managed Python env.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct NbSetupEvent {
+    pub line: String,
+    pub done: bool,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,5 +721,39 @@ mod tests {
         assert_eq!(r.sheet, None);
         assert_eq!(r.line, None);
         assert_eq!(serde_json::to_string(&r).unwrap(), json);
+    }
+
+    #[test]
+    fn notebook_types_round_trip() {
+        let ev: NbEvent = serde_json::from_str(
+            r#"{"kernel":"k1","parent_msg_id":"m1","kind":"stream","data":{"name":"stdout","text":"hi"}}"#,
+        )
+        .unwrap();
+        assert_eq!(ev.kernel, "k1");
+        assert_eq!(ev.kind, "stream");
+
+        let ch: NbKernelChoice = serde_json::from_str(
+            r#"{"id":"venv:/a","label":"venv","kind":"venv","python":"/a/bin/python","spec_name":null,"language":"python","has_ipykernel":true,"is_default":true}"#,
+        )
+        .unwrap();
+        assert!(ch.has_ipykernel && ch.is_default);
+
+        let sr: NbKernelStartResult = serde_json::from_str(
+            r#"{"kernel_id":"k1","label":"Python 3","language":"python"}"#,
+        )
+        .unwrap();
+        assert_eq!(sr.kernel_id, "k1");
+
+        let env: NbEnvStatus = serde_json::from_str(
+            r#"{"uv_path":"/usr/bin/uv","env_path":"/cache/jupyter/env","env_ready":true,"env_python":"/cache/jupyter/env/bin/python","running":false}"#,
+        )
+        .unwrap();
+        assert!(env.env_ready && !env.running);
+
+        let se: NbSetupEvent = serde_json::from_str(
+            r#"{"line":"Installing ipykernel...","done":false,"ok":false,"error":null}"#,
+        )
+        .unwrap();
+        assert_eq!(se.line, "Installing ipykernel...");
     }
 }

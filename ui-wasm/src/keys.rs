@@ -55,6 +55,12 @@ fn on_key(store: Store, e: web_sys::KeyboardEvent) {
     if ctrl && k == "k" && !in_editor {
         e.prevent_default();
         store.open_search();
+    } else if ctrl && k == "o" && e.shift_key() {
+        e.prevent_default();
+        spawn(async move { store.add_root().await });
+    } else if ctrl && k == "o" {
+        e.prevent_default();
+        spawn(async move { store.open_file().await });
     } else if ctrl && k == "p" {
         e.prevent_default();
         store.open_search();

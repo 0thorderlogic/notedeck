@@ -29,6 +29,7 @@ pub mod latex;
 mod latex_keys;
 mod latex_ui;
 pub mod markdown;
+pub mod notebook;
 pub mod office;
 pub mod pdf;
 pub mod pptx;
@@ -40,7 +41,7 @@ pub mod text_util;
 pub type LocalFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 
 /// Kinds that have an editor (`EDITABLE` in viewers.js).
-pub const EDITABLE: &[&str] = &["markdown", "html", "text", "sheet", "latex"];
+pub const EDITABLE: &[&str] = &["markdown", "html", "text", "sheet", "latex", "notebook"];
 
 /// Find result shown in the find bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -108,6 +109,7 @@ pub fn Viewer(ctx: ViewerCtx) -> impl IntoView {
         ("latex", true) => latex::LatexEditor(latex::LatexEditorProps { ctx }).into_any(),
         ("docx", _) => docx::DocxView(docx::DocxViewProps { ctx }).into_any(),
         ("sheet", _) => sheet::SheetView(sheet::SheetViewProps { ctx }).into_any(),
+        ("notebook", _) => notebook::NotebookViewer(notebook::NotebookViewerProps { ctx }).into_any(),
         ("pptx", _) => pptx::PptxView(pptx::PptxViewProps { ctx }).into_any(),
         ("office", _) => office::OfficeView(office::OfficeViewProps { ctx }).into_any(),
         _ => basic::OtherView(basic::OtherViewProps { ctx, message: String::new() }).into_any(),

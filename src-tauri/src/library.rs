@@ -19,6 +19,7 @@ pub fn kind_of(path: &Path) -> &'static str {
         "md" | "markdown" | "mdown" | "mkd" => "markdown",
         "pdf" => "pdf",
         "tex" | "ltx" | "latex" => "latex",
+        "ipynb" => "notebook",
         "docx" => "docx",
         "xlsx" | "xlsm" | "xls" | "ods" | "csv" | "tsv" => "sheet",
         "pptx" => "pptx",
@@ -269,6 +270,35 @@ pub fn note_template(kind: &str, title: &str) -> (&'static str, String) {
             ),
         ),
         "txt" => ("txt", String::new()),
+        "ipynb" => (
+            "ipynb",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "cells": [
+                    {
+                        "cell_type": "code",
+                        "execution_count": null,
+                        "id": uuid::Uuid::new_v4().to_string(),
+                        "metadata": {},
+                        "outputs": [],
+                        "source": []
+                    }
+                ],
+                "metadata": {
+                    "kernelspec": {
+                        "display_name": "Python 3",
+                        "language": "python",
+                        "name": "python3"
+                    },
+                    "language_info": {
+                        "name": "python"
+                    }
+                },
+                "nbformat": 4,
+                "nbformat_minor": 5
+            }))
+            .unwrap_or_default()
+                + "\n",
+        ),
         k if k == "tex" || k.starts_with("tex-") => ("tex", latex_template(k, &escape_latex(title))),
         _ => ("md", format!("# {title}\n\n")),
     }
@@ -413,6 +443,12 @@ mod tests {
         assert_eq!(kind_of(Path::new("x.ltx")), "latex");
         assert_eq!(kind_of(Path::new("refs.bib")), "text");
         assert_eq!(kind_of(Path::new("style.sty")), "text");
+    }
+
+    #[test]
+    fn ipynb_files_have_notebook_kind() {
+        assert_eq!(kind_of(Path::new("x.ipynb")), "notebook");
+        assert_eq!(kind_of(Path::new("dir/Demo.IPYNB")), "notebook");
     }
 
     #[test]

@@ -167,6 +167,18 @@ impl Store {
         }
     }
 
+    pub async fn open_file(self) {
+        let Ok(Some(path)) = invoke::<_, Option<String>>("pick_file", &crate::tauri::NoArgs {}).await else { return };
+        match invoke::<_, (Root, String)>("open_file_path", &json!({"path": path})).await {
+            Ok((r, rel_path)) => {
+                self.refresh_all().await;
+                self.reveal_in_tree(r.id, &rel_path);
+                self.open_entry(r.id, &rel_path, None).await;
+            }
+            Err(e) => toast_err(e),
+        }
+    }
+
     pub async fn remove_root(self, id: u32) {
         let name = self.root_name(id);
         if !confirm_box(
@@ -213,6 +225,7 @@ impl Store {
             ("tex-notes", "LaTeX \u{2014} lecture notes with theorems (.tex)"),
             ("tex-beamer", "LaTeX \u{2014} Beamer slides (.tex)"),
             ("tex-letter", "LaTeX \u{2014} letter (.tex)"),
+            ("ipynb", "Jupyter notebook (.ipynb)"),
         ];
         spec.fields = vec![
             Field::text("name", "Name", "Untitled"),

@@ -13,11 +13,11 @@ use crate::library::{self, check_name, move_path, unique_path};
 use crate::state::{to_rel, AppState};
 use notedeck_types::{
     Backlink, BookInfo, CompileResult, Config, CustomTheme, DocxPreview, EmbedContent, EngineInfo, Entry,
-    ExportResult, FolderViewResult, GraphData, LatexTableRefreshResult, LinkTarget, Meta, Node, Overview,
-    PdfAnnotation, PdfLoc, PptxPreview, RenameResult, Rendered, ResolvedLink, Root, SearchResult, SheetCell,
-    SheetEdit, SourceLoc, TabRef, WordStats,
+    ExportResult, FolderViewResult, GraphData, LatexTableRefreshResult, LinkTarget, Meta, NbEnvStatus,
+    NbKernelChoice, NbKernelStartResult, Node, Overview, PdfAnnotation, PdfLoc, PptxPreview, RenameResult,
+    Rendered, ResolvedLink, Root, SearchResult, SheetCell, SheetEdit, SourceLoc, TabRef, WordStats,
 };
-use crate::{convert, db, docx, embeds, indexer, latex, links, markdown, meta_sync, pptx, protocol, sheets, synctex, theme, views, watcher};
+use crate::{convert, db, docx, embeds, indexer, kernel, latex, links, markdown, meta_sync, notebook, pptx, protocol, pyenv, sheets, synctex, theme, views, watcher};
 
 type R<T> = Result<T, String>;
 
@@ -201,6 +201,21 @@ pub async fn pick_folder(app: AppHandle) -> Option<String> {
 }
 
 #[tauri::command]
+pub async fn pick_file(app: AppHandle) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Open file")
+            .blocking_pick_file()
+            .and_then(|p| p.into_path().ok())
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
 pub async fn pick_files(app: AppHandle) -> Vec<String> {
     tauri::async_runtime::spawn_blocking(move || {
         app.dialog()
@@ -217,10 +232,24 @@ pub async fn pick_files(app: AppHandle) -> Vec<String> {
     .unwrap_or_default()
 }
 
-#[tauri::command]
-pub fn add_root(app: AppHandle, state: State<AppState>, path: String) -> R<Root> {
-    let path = PathBuf::from(&path);
-    let path = fs::canonicalize(&path).map_err(|_| "Folder not found".to_string())?;
+fn find_containing_root(roots: &[Root], file_abs: &std::path::Path) -> Option<(Root, String)> {
+    let mut best: Option<(usize, Root, String)> = None;
+    for root in roots {
+        let root_path = std::path::Path::new(&root.path);
+        if let Some(rel) = to_rel(root_path, file_abs) {
+            if !rel.is_empty() {
+                let len = root.path.len();
+                if best.as_ref().map(|(b, _, _)| len > *b).unwrap_or(true) {
+                    best = Some((len, root.clone(), rel));
+                }
+            }
+        }
+    }
+    best.map(|(_, root, rel)| (root, rel))
+}
+
+fn add_root_path(app: &AppHandle, state: &AppState, path: &std::path::Path) -> R<Root> {
+    let path = fs::canonicalize(path).map_err(|_| "Folder not found".to_string())?;
     if !path.is_dir() {
         return Err("Not a folder".into());
     }
@@ -240,8 +269,35 @@ pub fn add_root(app: AppHandle, state: State<AppState>, path: String) -> R<Root>
         root
     };
     state.save_config()?;
-    activate_root(&app, &root);
+    activate_root(app, &root);
     Ok(root)
+}
+
+#[tauri::command]
+pub fn add_root(app: AppHandle, state: State<AppState>, path: String) -> R<Root> {
+    add_root_path(&app, &state, std::path::Path::new(&path))
+}
+
+#[tauri::command]
+pub fn open_file_path(app: AppHandle, state: State<AppState>, path: String) -> R<(Root, String)> {
+    let file_abs = fs::canonicalize(&path).map_err(|_| "File not found".to_string())?;
+    if !file_abs.is_file() {
+        return Err("Not a file".into());
+    }
+    let roots = state.roots();
+    if let Some(found) = find_containing_root(&roots, &file_abs) {
+        return Ok(found);
+    }
+    let parent = file_abs
+        .parent()
+        .filter(|p| p.parent().is_some())
+        .ok_or_else(|| "Cannot open a file directly in the filesystem root".to_string())?;
+    let file_name = file_abs
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| "Invalid file name".to_string())?;
+    let root = add_root_path(&app, &state, parent)?;
+    Ok((root, file_name))
 }
 
 #[tauri::command]
@@ -1176,6 +1232,165 @@ pub fn refresh_latex_tables(
     sheets::refresh_latex_tables(&root_path, &path)
 }
 
+// ------------------------------------------------------------------ Jupyter notebooks
+
+#[tauri::command]
+pub async fn nb_read(state: State<'_, AppState>, root: u32, path: String) -> R<serde_json::Value> {
+    let abs = state.resolve(root, &path)?;
+    blocking(move || notebook::load(&abs)).await
+}
+
+#[tauri::command]
+pub async fn nb_write(
+    state: State<'_, AppState>,
+    root: u32,
+    path: String,
+    notebook: serde_json::Value,
+) -> R<()> {
+    let abs = state.resolve(root, &path)?;
+    blocking(move || notebook::save(&abs, notebook)).await
+}
+
+#[tauri::command]
+pub async fn nb_kernels(
+    state: State<'_, AppState>,
+    root: u32,
+    path: String,
+) -> R<Vec<NbKernelChoice>> {
+    let abs = state.resolve(root, &path)?;
+    let lib_root = state.root_path(root)?;
+    let cache_dir = state.cache_dir.clone();
+    Ok(kernel::kernel_choices(&abs, &lib_root, &cache_dir).await)
+}
+
+#[tauri::command]
+pub async fn nb_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kernels: State<'_, kernel::KernelManager>,
+    root: u32,
+    path: String,
+    choice_id: String,
+) -> R<NbKernelStartResult> {
+    let abs = state.resolve(root, &path)?;
+    let lib_root = state.root_path(root)?;
+    let cache_dir = state.cache_dir.clone();
+    kernels
+        .start(app, &choice_id, &abs, &lib_root, &cache_dir)
+        .await
+}
+
+#[tauri::command]
+pub async fn nb_execute(
+    kernels: State<'_, kernel::KernelManager>,
+    kernel_id: String,
+    code: String,
+) -> R<String> {
+    kernels.execute(&kernel_id, code).await
+}
+
+#[tauri::command]
+pub async fn nb_interrupt(
+    kernels: State<'_, kernel::KernelManager>,
+    kernel_id: String,
+) -> R<()> {
+    kernels.interrupt(&kernel_id).await
+}
+
+#[tauri::command]
+pub async fn nb_restart(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kernels: State<'_, kernel::KernelManager>,
+    kernel_id: String,
+) -> R<()> {
+    let cache_dir = state.cache_dir.clone();
+    kernels.restart(app, &kernel_id, &cache_dir).await
+}
+
+#[tauri::command]
+pub async fn nb_shutdown(
+    kernels: State<'_, kernel::KernelManager>,
+    kernel_id: String,
+) -> R<()> {
+    kernels.shutdown(&kernel_id).await
+}
+
+#[tauri::command]
+pub async fn nb_env_status(
+    state: State<'_, AppState>,
+    env_state: State<'_, pyenv::PyEnvState>,
+) -> R<NbEnvStatus> {
+    let cache_dir = state.cache_dir.clone();
+    let running = env_state.is_running();
+    blocking(move || Ok(pyenv::status_with_running(&cache_dir, running))).await
+}
+
+#[tauri::command]
+pub async fn nb_env_setup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    env_state: State<'_, pyenv::PyEnvState>,
+) -> R<()> {
+    let cache_dir = state.cache_dir.clone();
+    let env_state = env_state.inner().clone();
+    blocking(move || pyenv::setup(&env_state, app, cache_dir)).await
+}
+
+#[tauri::command]
+pub fn nb_env_cancel(env_state: State<'_, pyenv::PyEnvState>) -> R<()> {
+    pyenv::cancel(&env_state);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn nb_install(
+    state: State<'_, AppState>,
+    packages: Vec<String>,
+    target: String,
+) -> R<()> {
+    let target_python = if target == "notedeck" {
+        let status = pyenv::status(&state.cache_dir);
+        status
+            .env_python
+            .filter(|_| status.env_ready)
+            .map(PathBuf::from)
+            .ok_or_else(|| "NoteDeck Python environment is not set up yet".to_string())?
+    } else {
+        let candidate = fs::canonicalize(&target)
+            .map_err(|_| "Target environment path not found".to_string())?;
+        let allowed = state.roots().into_iter().any(|r| {
+            fs::canonicalize(&r.path)
+                .map(|root| candidate.starts_with(&root))
+                .unwrap_or(false)
+        });
+        if !allowed {
+            return Err("Target environment must be inside a configured library root".into());
+        }
+        // Accept either a venv directory (containing pyvenv.cfg) or its python executable.
+        if candidate.is_dir() && candidate.join("pyvenv.cfg").is_file() {
+            if cfg!(windows) {
+                candidate.join("Scripts").join("python.exe")
+            } else {
+                candidate.join("bin").join("python")
+            }
+        } else if candidate.is_file() {
+            let parent_is_venv = candidate
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|dir| dir.join("pyvenv.cfg").is_file())
+                .unwrap_or(false);
+            if !parent_is_venv {
+                return Err("Target executable is not inside a Python virtual environment".into());
+            }
+            candidate
+        } else {
+            return Err("Target path is not a Python virtual environment".into());
+        }
+    };
+    blocking(move || pyenv::install(packages, target_python)).await
+}
+
 #[tauri::command]
 pub fn reindex(app: AppHandle, state: State<AppState>, root: u32) -> R<()> {
     let path = state.root_path(root)?;
@@ -1286,6 +1501,33 @@ mod tests {
         assert_eq!(file_name, "Q&A <Draft>.html");
         assert!(content.contains("<title>Q&amp;A &lt;Draft&gt;</title>"));
         assert!(content.contains("<h1>Q&amp;A &lt;Draft&gt;</h1>"));
+    }
+
+    #[test]
+    fn find_containing_root_reuses_most_specific_existing_root() {
+        let base = std::env::temp_dir().join(format!("nd-open-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let nested = base.join("sub");
+        let outside = std::env::temp_dir().join(format!("nd-open-file-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let file = nested.join("note.md");
+        let other = outside.join("other.md");
+        fs::write(&file, "hi").unwrap();
+        fs::write(&other, "no").unwrap();
+
+        let roots = vec![
+            Root { id: 1, path: base.to_string_lossy().into_owned(), name: "base".into() },
+            Root { id: 2, path: nested.to_string_lossy().into_owned(), name: "sub".into() },
+        ];
+        let (root, rel) = find_containing_root(&roots, &file).unwrap();
+        assert_eq!(root.id, 2);
+        assert_eq!(rel, "note.md");
+        assert!(find_containing_root(&roots, &other).is_none());
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]

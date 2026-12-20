@@ -120,6 +120,7 @@ pub fn extract_text(path: &Path) -> String {
         "markdown" | "text" | "latex" => read_string(path),
         "html" => strip_html(&read_string(path)),
         "pdf" => pdf_text(path),
+        "notebook" => crate::notebook::extract_text(path),
         "docx" => zip_xml_text(path, is_docx_text_part),
         "pptx" => zip_xml_text(path, is_pptx_text_part),
         "office" => {

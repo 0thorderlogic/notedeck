@@ -175,6 +175,31 @@
     clearTimeout(suppressTimer);
     suppressTimer = setTimeout(function(){ suppressScroll = false; }, 100);
   }
+  var lastPostedHeight = -1;
+  var sizeRaf = null;
+  function postSize() {
+    if (sizeRaf) return;
+    sizeRaf = requestAnimationFrame(function() {
+      sizeRaf = null;
+      var de = document.documentElement;
+      var body = document.body;
+      var h = Math.ceil(Math.max(de ? de.scrollHeight : 0, body ? body.scrollHeight : 0));
+      if (h === lastPostedHeight || h <= 0) return;
+      lastPostedHeight = h;
+      try {
+        window.parent.postMessage({ nd: true, type: "size", token: TOKEN, height: h }, "*");
+      } catch (e) {}
+    });
+  }
+  if (typeof ResizeObserver !== "undefined" && document.documentElement) {
+    try {
+      var ro = new ResizeObserver(function() { postSize(); });
+      ro.observe(document.documentElement);
+    } catch (e) {}
+  }
+  window.addEventListener("load", postSize);
+  postSize();
+
   window.addEventListener("scroll", function() {
     if (suppressScroll || scrollRaf) return;
     scrollRaf = requestAnimationFrame(function() {
@@ -202,6 +227,7 @@
           window.scrollTo(0, prevY);
         }
         if (lastQuery) runFind(lastQuery, true, false, true);
+        postSize();
       };
       restore();
       // Math changes heights, so restore the scroll position again once it is typeset.

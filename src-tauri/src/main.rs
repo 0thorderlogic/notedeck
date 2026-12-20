@@ -6,12 +6,15 @@ mod convert;
 mod db;
 mod embeds;
 mod indexer;
+mod kernel;
 mod latex;
 mod library;
 mod links;
 mod markdown;
 mod meta_sync;
+mod notebook;
 mod protocol;
+mod pyenv;
 mod docx;
 mod pptx;
 mod sheets;
@@ -39,6 +42,8 @@ fn main() {
             app.manage(protocol::DocMediaStore::default());
             app.manage(std::sync::Arc::new(sheets::SheetCache::default()));
             app.manage(std::sync::Arc::new(latex::LatexJobs::default()));
+            app.manage(kernel::KernelManager::default());
+            app.manage(pyenv::PyEnvState::default());
             for root in roots {
                 if std::path::Path::new(&root.path).is_dir() {
                     commands::activate_root(app.handle(), &root);
@@ -54,10 +59,12 @@ fn main() {
         commands::get_config,
         commands::set_settings,
         commands::pick_folder,
+        commands::pick_file,
         commands::import_theme,
         commands::remove_theme,
         commands::pick_files,
         commands::add_root,
+        commands::open_file_path,
         commands::remove_root,
         commands::rename_root,
         commands::list_tree,
@@ -118,6 +125,18 @@ fn main() {
         commands::delete_pdf_annotation,
         commands::sheet_range_to_latex,
         commands::refresh_latex_tables,
+        commands::nb_read,
+        commands::nb_write,
+        commands::nb_kernels,
+        commands::nb_start,
+        commands::nb_execute,
+        commands::nb_interrupt,
+        commands::nb_restart,
+        commands::nb_shutdown,
+        commands::nb_env_status,
+        commands::nb_env_setup,
+        commands::nb_env_cancel,
+        commands::nb_install,
         commands::reindex,
         debug_log,
     ]);
@@ -127,10 +146,12 @@ fn main() {
         commands::get_config,
         commands::set_settings,
         commands::pick_folder,
+        commands::pick_file,
         commands::import_theme,
         commands::remove_theme,
         commands::pick_files,
         commands::add_root,
+        commands::open_file_path,
         commands::remove_root,
         commands::rename_root,
         commands::list_tree,
@@ -191,12 +212,29 @@ fn main() {
         commands::delete_pdf_annotation,
         commands::sheet_range_to_latex,
         commands::refresh_latex_tables,
+        commands::nb_read,
+        commands::nb_write,
+        commands::nb_kernels,
+        commands::nb_start,
+        commands::nb_execute,
+        commands::nb_interrupt,
+        commands::nb_restart,
+        commands::nb_shutdown,
+        commands::nb_env_status,
+        commands::nb_env_setup,
+        commands::nb_env_cancel,
+        commands::nb_install,
         commands::reindex,
     ]);
 
-    builder
-        .run(tauri::generate_context!())
-        .expect("error while running NoteDeck");
+    let app = builder
+        .build(tauri::generate_context!())
+        .expect("error while building NoteDeck");
+    app.run(|handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            handle.state::<kernel::KernelManager>().shutdown_all();
+        }
+    });
 }
 
 /// Prints a message from the UI to stdout (used by the dev test hook).
