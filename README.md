@@ -235,6 +235,11 @@ ui/             static assets the UI shares: app.css, frame-bridge.js, icon, ven
 * [pdf.js](https://github.com/mozilla/pdf.js) 4.10.38, Apache-2.0
 * [KaTeX](https://katex.org) 0.19.1, MIT (math in Markdown notes)
 
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup,
+tests, project rules and the pull request checklist.
+
 ## License
 
 NoteDeck is released under the [MIT License](LICENSE). The bundled third-party libraries keep their
