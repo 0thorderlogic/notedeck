@@ -29,32 +29,28 @@ WebView2 on Windows), so it doesn't ship its own browser.
 
 ## Download
 
-> **The 0.2.0 installers are older than this page.** The live-preview editor, links and graph,
-> folder views, embeds, PDF highlights, search filters, notebooks and the new interface are on
-> `main` and not in a release yet. To use them now, [build from source](#building-from-source).
-
-**Latest version: [0.2.0](https://github.com/snehangshu2002/notedeck/releases/latest)** · [Release notes](https://github.com/snehangshu2002/notedeck/releases/tag/v0.2.0) · [All releases](https://github.com/snehangshu2002/notedeck/releases)
+**Latest version: [0.3.0](https://github.com/snehangshu2002/notedeck/releases/latest)** · [Release notes](https://github.com/snehangshu2002/notedeck/releases/tag/v0.3.0) · [All releases](https://github.com/snehangshu2002/notedeck/releases)
 
 | Platform | Installer | Notes |
 |---|---|---|
-| **Linux** (Debian, Ubuntu, Mint) | [NoteDeck_0.2.0_amd64.deb](https://github.com/snehangshu2002/notedeck/releases/download/v0.2.0/NoteDeck_0.2.0_amd64.deb) | Recommended for Debian-based systems |
-| **Linux** (any distribution) | [NoteDeck_0.2.0_amd64.AppImage](https://github.com/snehangshu2002/notedeck/releases/download/v0.2.0/NoteDeck_0.2.0_amd64.AppImage) | Portable, no installation |
-| **Windows 10/11** | [NoteDeck_0.2.0_x64-setup.exe](https://github.com/snehangshu2002/notedeck/releases/download/v0.2.0/NoteDeck_0.2.0_x64-setup.exe) | Recommended installer |
-| **Windows 10/11** | [NoteDeck_0.2.0_x64_en-US.msi](https://github.com/snehangshu2002/notedeck/releases/download/v0.2.0/NoteDeck_0.2.0_x64_en-US.msi) | For managed / silent installs |
+| **Linux** (Debian, Ubuntu, Mint) | [NoteDeck_0.3.0_amd64.deb](https://github.com/snehangshu2002/notedeck/releases/download/v0.3.0/NoteDeck_0.3.0_amd64.deb) | Recommended for Debian-based systems |
+| **Linux** (any distribution) | [NoteDeck_0.3.0_amd64.AppImage](https://github.com/snehangshu2002/notedeck/releases/download/v0.3.0/NoteDeck_0.3.0_amd64.AppImage) | Portable, no installation |
+| **Windows 10/11** | [NoteDeck_0.3.0_x64-setup.exe](https://github.com/snehangshu2002/notedeck/releases/download/v0.3.0/NoteDeck_0.3.0_x64-setup.exe) | Recommended installer |
+| **Windows 10/11** | [NoteDeck_0.3.0_x64_en-US.msi](https://github.com/snehangshu2002/notedeck/releases/download/v0.3.0/NoteDeck_0.3.0_x64_en-US.msi) | For managed / silent installs |
 
 ### Installing
 
 **Debian / Ubuntu / Mint**
 
 ```bash
-sudo apt install ./NoteDeck_0.2.0_amd64.deb
+sudo apt install ./NoteDeck_0.3.0_amd64.deb
 ```
 
 **AppImage**
 
 ```bash
-chmod +x NoteDeck_0.2.0_amd64.AppImage
-./NoteDeck_0.2.0_amd64.AppImage
+chmod +x NoteDeck_0.3.0_amd64.AppImage
+./NoteDeck_0.3.0_amd64.AppImage
 ```
 
 **Windows:** run the `-setup.exe` (or the `.msi`). The installers are not code-signed yet, so
