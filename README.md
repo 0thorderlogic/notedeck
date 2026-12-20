@@ -1,13 +1,63 @@
+<div align="center">
+
+<img src="ui/icon.png" width="96" height="96" alt="NoteDeck icon">
+
 # NoteDeck
 
-A lightweight desktop app (Linux and Windows) that keeps all your notes in one place:
-**HTML, Markdown, LaTeX, PDF, Word, Excel, PowerPoint, OpenDocument, text and images**. Notes are
-organized as real folders on disk, with tags, favorites and full-text search.
+**All your notes in one window: Markdown, HTML, LaTeX, PDF, Word, Excel and PowerPoint.**
+Offline, open-format and fast. For Linux and Windows.
 
-Built with Rust and [Tauri 2](https://tauri.app). It uses the web engine already on your
-system (WebKitGTK on Linux, WebView2 on Windows), so it doesn't ship its own browser.
+[![Latest release](https://img.shields.io/github/v/release/snehangshu2002/notedeck?label=release)](https://github.com/snehangshu2002/notedeck/releases/latest)
+[![Build installers](https://github.com/snehangshu2002/notedeck/actions/workflows/build.yml/badge.svg)](https://github.com/snehangshu2002/notedeck/actions/workflows/build.yml)
+![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-informational)
+![Built with Rust](https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri%202-orange)
+
+[**Download**](#download) · [Features](#features) · [Screenshots](#screenshots) · [Shortcuts](#keyboard-shortcuts) · [Build from source](#building-from-source)
+
+</div>
 
 ![Markdown note with split editor, live preview and math](docs/screenshots/markdown.png)
+
+NoteDeck is a lightweight desktop notes library. It opens **HTML, Markdown, LaTeX, PDF, Word, Excel,
+PowerPoint, OpenDocument, text and images** side by side, organized as real folders on disk, with
+tags, favorites and full-text search across every format.
+
+It is written in Rust with [Tauri 2](https://tauri.app) and a [Leptos](https://leptos.dev)
+(WebAssembly) interface, and uses the web engine already on your system (WebKitGTK on Linux,
+WebView2 on Windows), so it doesn't ship its own browser.
+
+## Download
+
+**Latest version: [0.2.0](https://github.com/snehangshu2002/notedeck/releases/latest)** · [Release notes](https://github.com/snehangshu2002/notedeck/releases/tag/v0.2.0) · [All releases](https://github.com/snehangshu2002/notedeck/releases)
+
+| Platform | Installer | Notes |
+|---|---|---|
+| **Linux** (Debian, Ubuntu, Mint) | [NoteDeck_0.2.0_amd64.deb](https://github.com/snehangshu2002/notedeck/releases/download/v0.2.0/NoteDeck_0.2.0_amd64.deb) | Recommended for Debian-based systems |
+| **Linux** (any distribution) | [NoteDeck_0.2.0_amd64.AppImage](https://github.com/snehangshu2002/notedeck/releases/download/v0.2.0/NoteDeck_0.2.0_amd64.AppImage) | Portable, no installation |
+| **Windows 10/11** | [NoteDeck_0.2.0_x64-setup.exe](https://github.com/snehangshu2002/notedeck/releases/download/v0.2.0/NoteDeck_0.2.0_x64-setup.exe) | Recommended installer |
+| **Windows 10/11** | [NoteDeck_0.2.0_x64_en-US.msi](https://github.com/snehangshu2002/notedeck/releases/download/v0.2.0/NoteDeck_0.2.0_x64_en-US.msi) | For managed / silent installs |
+
+### Installing
+
+**Debian / Ubuntu / Mint**
+
+```bash
+sudo apt install ./NoteDeck_0.2.0_amd64.deb
+```
+
+**AppImage**
+
+```bash
+chmod +x NoteDeck_0.2.0_amd64.AppImage
+./NoteDeck_0.2.0_amd64.AppImage
+```
+
+**Windows:** run the `-setup.exe` (or the `.msi`). The installers are not code-signed yet, so
+Windows SmartScreen may warn about an unknown publisher: choose *More info → Run anyway*.
+
+**Optional extras:** [LibreOffice](https://www.libreoffice.org) for `.doc`, `.odt`, `.rtf`, `.ppt`,
+`.odp` and the high-fidelity PowerPoint preview. LaTeX works out of the box through the bundled
+Tectonic engine; an installed TeX Live or MiKTeX is used if you prefer it.
 
 ## Why NoteDeck?
 
@@ -87,17 +137,24 @@ JSON themes are built in.
 | **Live sync** | Changes made outside the app (other editors, sync tools) show up automatically. |
 | **Themes** | Light, dark, follow-the-system, or your own JSON themes. |
 
-### Keyboard shortcuts
+## Keyboard shortcuts
 
 | Keys | Action |
 |---|---|
-| Ctrl+K / Ctrl+P | Search |
+| Ctrl+K / Ctrl+P | Search everything |
+| Ctrl+F | Find in the open document |
 | Ctrl+E | Toggle view / edit |
 | Ctrl+S | Save |
 | Ctrl+N | New note in the current folder |
 | F2 | Rename the open file |
-| Ctrl+F | Find in PDF |
+| Ctrl+W | Close tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Alt+Left / Alt+Right | Back / forward |
+| Ctrl+\\ | Toggle sidebar |
+| Alt+N | Toggle the companion note |
 | Ctrl+B / Ctrl+I | Bold / italic (Markdown editor) |
+| Ctrl+Enter | Full LaTeX compile |
+| Ctrl+J | Jump from LaTeX source to the PDF |
 
 ## Where data lives
 
@@ -107,7 +164,7 @@ JSON themes are built in.
   the search index is rebuilt automatically, but tags, favorites and companion notes are lost.
 * **Settings**: `~/.config/dev.notedeck.app/config.json` (Linux), `%APPDATA%\dev.notedeck.app\` (Windows).
 
-## Building
+## Building from source
 
 ### Linux (Debian / Ubuntu / Mint)
 
@@ -137,8 +194,11 @@ already part of Windows 10/11. Then run `rustup target add wasm32-unknown-unknow
 and `cargo tauri build` inside `src-tauri`. The `.msi` and `.exe` installers are in
 `src-tauri\target\release\bundle\`.
 
-Or push this project to GitHub: `.github/workflows/build.yml` builds the Linux and Windows
-installers automatically.
+### Releases
+
+`.github/workflows/build.yml` builds the Linux and Windows installers on GitHub Actions. Pushing a
+`v*` tag (for example `git tag v0.3.0 && git push origin v0.3.0`) also publishes a GitHub Release with
+all four installers attached; a manual run from the *Actions* tab only builds them.
 
 LibreOffice is optional. It's only used for the old/OpenDocument formats and the
 high-fidelity PowerPoint preview.
