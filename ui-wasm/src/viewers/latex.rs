@@ -410,6 +410,24 @@ impl Ed {
         }
     }
 
+    /// "Clean": remove the build cache and the .aux/.log/... files next to the source.
+    fn purge(self: &Rc<Self>) {
+        let me = self.clone();
+        spawn_local(async move {
+            let path = me.st.borrow().path.clone();
+            let (job, main) = {
+                let j = me.job.borrow();
+                (j.job.clone(), j.main.clone())
+            };
+            let main = (!main.is_empty()).then_some(main);
+            match invoke::<_, u32>("latex_purge", &json!({ "root": me.ctx.root, "path": path, "main": main, "job": job })).await {
+                Ok(0) => toast("Nothing to clean", "info"),
+                Ok(n) => toast(&format!("Removed {n} temporary file{}", if n == 1 { "" } else { "s" }), "info"),
+                Err(e) => toast(&format!("Clean failed: {e}"), "error"),
+            }
+        });
+    }
+
     fn refresh_tables(self: &Rc<Self>) {
         let me = self.clone();
         spawn_local(async move {
@@ -807,6 +825,7 @@ fn LatexEditorBody(ctx: ViewerCtx, text: String) -> impl IntoView {
 
     let (e_comp, e_sync, e_wrap, e_drag, e_key, e_tbl) =
         (ed.clone(), ed.clone(), ed.clone(), ed.clone(), ed.clone(), ed.clone());
+    let e_purge = ed.clone();
     let wrap_on = ed.wrap_on;
     let chip_view = ed.chip.view();
 
@@ -853,6 +872,11 @@ fn LatexEditorBody(ctx: ViewerCtx, text: String) -> impl IntoView {
                         title="Refresh linked % notedeck:table blocks from Excel/CSV"
                         on:click=move |_| e_tbl.refresh_tables()
                     >"Tables"</button>
+                    <button
+                        class="icon-btn tex-btn"
+                        title="Delete temporary files: NoteDeck's build cache and .aux, .log, .synctex.gz, .bbl… next to this file (sources and PDFs are kept)"
+                        on:click=move |_| e_purge.purge()
+                    >"Clean"</button>
                     <button class="icon-btn" title="Show this line in the PDF (Ctrl+J)" inner_html=icon("arrowRight", "") on:click=move |_| e_sync.sync_to_pdf()></button>
                     <button
                         class="btn small primary"

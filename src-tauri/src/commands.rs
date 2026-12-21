@@ -957,6 +957,60 @@ fn stage_latex_project(lib: &crate::remote::RemoteLib, rel: &str, content: &str)
     Ok(())
 }
 
+/// "Clean": drop NoteDeck's build folder of `job` and the auxiliary files (`.aux`, `.log`,
+/// `.synctex.gz`, …) next to the `.tex` file and its root file. Sources and PDFs are kept.
+/// Returns how many files were removed.
+#[tauri::command]
+pub async fn latex_purge(
+    state: State<'_, AppState>,
+    jobs: State<'_, std::sync::Arc<latex::LatexJobs>>,
+    root: u32,
+    path: String,
+    main: Option<String>,
+    job: Option<String>,
+) -> R<u32> {
+    if let Some(j) = &job {
+        jobs.cancel(j);
+    }
+    let loc = state.loc(root)?;
+    let cache = state.cache_dir.clone();
+    blocking(move || {
+        let mut removed = 0u32;
+        if let Some(j) = job.filter(|j| latex::valid_job(j)) {
+            let dir = latex::build_dir(&cache, &j);
+            if dir.is_dir() {
+                removed += walkdir::WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()).count() as u32;
+                fs::remove_dir_all(&dir).map_err(e)?;
+            }
+        }
+        let mut sources = vec![path];
+        if let Some(m) = main.filter(|m| !sources.contains(m)) {
+            sources.push(m);
+        }
+        for src in sources {
+            for aux in latex::aux_files(&src) {
+                let gone = match &loc {
+                    Loc::Local(_) => match state_free_resolve(&loc, &aux) {
+                        Some(p) if p.is_file() => fs::remove_file(&p).is_ok(),
+                        _ => false,
+                    },
+                    Loc::Remote(lib) => lib.stat(&aux).ok().flatten().is_some_and(|a| !a.is_dir()) && lib.remove_file(&aux).is_ok(),
+                };
+                removed += gone as u32;
+            }
+        }
+        Ok(removed)
+    })
+    .await
+}
+
+fn state_free_resolve(loc: &Loc, rel: &str) -> Option<PathBuf> {
+    match loc {
+        Loc::Local(root) => crate::state::safe_join(root, rel).ok(),
+        Loc::Remote(_) => None,
+    }
+}
+
 #[tauri::command]
 pub async fn latex_pdf(state: State<'_, AppState>, job: String) -> R<Response> {
     let pdf = latex::output_pdf(&state.cache_dir, &job)?;

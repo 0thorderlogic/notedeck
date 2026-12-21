@@ -317,6 +317,17 @@ impl RemoteLib {
         self.with(|c| c.exists(&p))
     }
 
+    /// Delete a file for good (used for build leftovers, not for user files).
+    pub fn remove_file(&self, rel: &str) -> Result<(), String> {
+        if rel_parts(rel)?.is_empty() {
+            return Err("Invalid path".into());
+        }
+        let p = self.abs(rel)?;
+        self.with(|c| c.remove(&p))?;
+        self.forget_tree();
+        Ok(())
+    }
+
     pub fn mkdir(&self, rel: &str) -> Result<(), String> {
         let p = self.abs(rel)?;
         self.with(|c| c.mkdir_all(&p))?;

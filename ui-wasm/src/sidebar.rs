@@ -253,7 +253,7 @@ pub fn Sidebar() -> impl IntoView {
                             <button id="btn-add-root" class="icon-btn small" title="Open folder (Ctrl+Shift+O)" on:click=move |_| spawn(async move { store.add_root().await })>
                                 {icon_view("folderOpen", "")}
                             </button>
-                            <button id="btn-add-remote" class="icon-btn small" title="Open folder over SSH" on:click=move |_| spawn(async move { store.add_remote_root().await })>
+                            <button id="btn-add-remote" class="icon-btn small" title="Go to over SSH (recent destinations)" on:click=move |_| spawn(async move { store.add_remote_root().await })>
                                 {icon_view("server", "")}
                             </button>
                         </span>

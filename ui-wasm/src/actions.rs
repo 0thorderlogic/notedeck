@@ -173,10 +173,44 @@ impl Store {
         }
     }
 
-    /// Add a folder on another computer over SSH (`user@host:/path`).
+    /// Open a folder (or file) on another computer over SSH. Recent destinations are offered
+    /// first: picking one asks only for the password (if it used one) and goes straight there.
     pub async fn add_remote_root(self) {
-        let mut spec = ModalSpec::new("Open folder over SSH");
-        spec.message = "Enter the folder as <code>user@host:/path/to/folder</code> (or <code>ssh://user@host:port/path</code>). \
+        let recents = ssh_recents();
+        if !recents.is_empty() {
+            let mut spec = ModalSpec::new("Go to over SSH");
+            spec.message = "Recent destinations (passwords are never saved):".into();
+            let mut buttons: Vec<Btn> = recents
+                .iter()
+                .enumerate()
+                .map(|(i, r)| Btn::plain(&format!("{}{}", r.spec, if r.password { " \u{1f512}" } else { "" }), &i.to_string()))
+                .collect();
+            buttons.insert(0, Btn::cancel());
+            buttons.push(Btn::primary("New location\u{2026}", "new"));
+            spec.buttons = buttons;
+            let Some(res) = modal(spec).await else { return };
+            if let Ok(i) = res.button.parse::<usize>() {
+                let r = recents[i].clone();
+                let password = if r.password {
+                    let mut spec = ModalSpec::new("SSH password");
+                    spec.message = format!("Password for <code>{}</code>", crate::util::esc(&r.spec));
+                    spec.fields = vec![Field::password("password", "Password")];
+                    spec.buttons = vec![Btn::cancel(), Btn::primary("Go", "ok")];
+                    let Some(res) = modal(spec).await else { return };
+                    let p = res.text("password");
+                    if p.is_empty() {
+                        return;
+                    }
+                    Some(p)
+                } else {
+                    None
+                };
+                self.connect_remote(r.spec, password).await;
+                return;
+            }
+        }
+        let mut spec = ModalSpec::new("Open over SSH");
+        spec.message = "Enter a folder or file as <code>user@host:/path/to/folder</code> (or <code>ssh://user@host:port/path</code>). \
             NoteDeck uses your <code>ssh</code> setup: keys, ssh-agent and <code>~/.ssh/config</code> hosts. \
             Leave the password empty to log in with keys; a password is kept only until NoteDeck quits. \
             Files stay on the server, and everyone who opens the same folder edits Markdown, LaTeX and text files together live."
@@ -189,13 +223,37 @@ impl Store {
             return;
         }
         let password = res.text("password");
-        let password = (!password.is_empty()).then_some(password);
+        self.connect_remote(loc, (!password.is_empty()).then_some(password)).await;
+    }
+
+    /// Connect to `loc` (a folder, or a file whose folder becomes the library), remember it
+    /// among the recent destinations and open it.
+    async fn connect_remote(self, loc: String, password: Option<String>) {
         toast(format!("Connecting to {loc}\u{2026}"), "info");
-        match invoke::<_, Root>("add_remote_root", &json!({"spec": loc, "password": password})).await {
+        let mut file = None;
+        let mut res = invoke::<_, Root>("add_remote_root", &json!({"spec": loc, "password": password})).await;
+        if matches!(&res, Err(e) if e.contains("is not a folder")) {
+            // A file: open its folder as the library, then the file.
+            if let Some((dir, name)) = loc.trim_end_matches('/').rsplit_once('/') {
+                let dir = if dir.ends_with(':') || dir.ends_with("//") || dir.is_empty() { format!("{dir}/") } else { dir.to_string() };
+                file = Some(name.to_string());
+                res = invoke::<_, Root>("add_remote_root", &json!({"spec": dir, "password": password})).await;
+            }
+        }
+        match res {
             Ok(r) => {
+                remember_ssh(&loc, password.is_some());
                 self.refresh_all().await;
-                toast(format!("Added \u{201c}{}\u{201d}", r.name), "info");
-                self.open_entry(r.id, "", None).await;
+                match file {
+                    Some(f) => {
+                        self.reveal_in_tree(r.id, &f);
+                        self.open_entry(r.id, &f, None).await;
+                    }
+                    None => {
+                        toast(format!("Opened \u{201c}{}\u{201d}", r.name), "info");
+                        self.open_entry(r.id, "", None).await;
+                    }
+                }
             }
             Err(e) => toast_err(e),
         }
@@ -577,5 +635,29 @@ impl Store {
             self.open_entry(root, parent_path(path), None).await;
         }
         toast("Moved to trash", "info");
+    }
+}
+
+/// A recent SSH destination (never its password).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+struct SshRecent {
+    spec: String,
+    /// It was opened with a password (so ask for one when going back).
+    password: bool,
+}
+
+const SSH_RECENTS: usize = 6;
+
+fn ssh_recents() -> Vec<SshRecent> {
+    storage_get("ndSshRecent").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn remember_ssh(spec: &str, password: bool) {
+    let mut list = ssh_recents();
+    list.retain(|r| r.spec != spec);
+    list.insert(0, SshRecent { spec: spec.to_string(), password });
+    list.truncate(SSH_RECENTS);
+    if let Ok(s) = serde_json::to_string(&list) {
+        storage_set("ndSshRecent", &s);
     }
 }

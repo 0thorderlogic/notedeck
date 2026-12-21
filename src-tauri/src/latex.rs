@@ -231,6 +231,20 @@ pub fn valid_job(job: &str) -> bool {
     job.len() == 16 && job.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Auxiliary files TeX tools leave next to `name.tex` (purged by the "Clean" button).
+pub const AUX_EXTS: &[&str] = &[
+    "aux", "log", "out", "toc", "lof", "lot", "loa", "fls", "fdb_latexmk", "synctex.gz", "synctex", "synctex(busy)",
+    "bbl", "blg", "bcf", "run.xml", "nav", "snm", "vrb", "idx", "ilg", "ind", "glo", "gls", "glg", "ist", "acn", "acr",
+    "alg", "xdv", "dvi", "thm", "spl", "brf", "nlo", "nls", "loe", "lol", "maf", "mtc", "upa", "upb", "auxlock",
+];
+
+/// `dir/stem.ext` paths ('/'-separated) of the auxiliary files of `tex_rel`.
+pub fn aux_files(tex_rel: &str) -> Vec<String> {
+    let (dir, file) = tex_rel.rsplit_once('/').map(|(d, f)| (format!("{d}/"), f)).unwrap_or((String::new(), tex_rel));
+    let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+    AUX_EXTS.iter().map(|e| format!("{dir}{stem}.{e}")).collect()
+}
+
 pub fn build_dir(cache_dir: &Path, job: &str) -> PathBuf {
     cache_dir.join("latex").join(job)
 }
@@ -989,6 +1003,15 @@ pub fn job_meta(cache_dir: &Path, job: &str) -> Option<(String, PathBuf, PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aux_files_sit_next_to_the_source() {
+        let f = aux_files("thesis/main.tex");
+        assert!(f.contains(&"thesis/main.aux".to_string()));
+        assert!(f.contains(&"thesis/main.synctex.gz".to_string()));
+        assert!(f.iter().all(|p| p.starts_with("thesis/main.") && !p.ends_with(".tex") && !p.ends_with(".pdf")));
+        assert!(aux_files("a.tex").contains(&"a.log".to_string()));
+    }
 
     #[test]
     fn magic_comments() {
