@@ -390,18 +390,16 @@ impl Ed {
     fn on_change(self: &Rc<Self>, value: &str) {
         (self.ctx.on_dirty)(value != self.st.borrow().original);
         self.clear_timer();
-        // A chapter compiled through its root only changes the PDF once saved.
-        if !self.job.borrow().redirected {
-            let me = self.clone();
-            let t = set_timeout_with_handle(
-                move || {
-                    spawn_local(async move { me.compile(false).await });
-                },
-                Duration::from_millis(QUICK_DELAY),
-            )
-            .ok();
-            *self.timer.borrow_mut() = t;
-        }
+        // Chapters too: their compile builds the whole document with this unsaved text.
+        let me = self.clone();
+        let t = set_timeout_with_handle(
+            move || {
+                spawn_local(async move { me.compile(false).await });
+            },
+            Duration::from_millis(QUICK_DELAY),
+        )
+        .ok();
+        *self.timer.borrow_mut() = t;
     }
 
     fn clear_timer(&self) {
@@ -546,7 +544,7 @@ impl Ed {
         let where_ = if r.redirected { format!(" · {}", base_name(&r.main)) } else { String::new() };
         self.chip.set(if r.ok { "ok" } else { "fail" }, &format!("{}{where_} · {secs}", r.engine));
         self.chip.title.try_set(if r.redirected {
-            format!("Compiled the root file {} (saved version). Changes here are compiled when you save.", r.main)
+            format!("This file is part of {}: the whole document is compiled, with your unsaved changes here included.", r.main)
         } else {
             String::new()
         });

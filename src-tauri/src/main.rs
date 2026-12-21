@@ -24,6 +24,7 @@ mod docx;
 mod pptx;
 mod sheets;
 mod synctex;
+mod texroot;
 mod theme;
 mod state;
 mod views;

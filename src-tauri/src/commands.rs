@@ -949,6 +949,24 @@ fn stage_latex_project(lib: &crate::remote::RemoteLib, rel: &str, content: &str)
     const MAX_FILE: u64 = 64 * 1024 * 1024;
     const MAX_TOTAL: u64 = 512 * 1024 * 1024;
     lib.stage_dir(&parent_rel(rel), MAX_FILE, MAX_TOTAL)?;
+    if !latex::has_documentclass(content) {
+        // Fetch every LaTeX source so the main file that includes this one can be found.
+        let tree = lib.tree()?;
+        let mut flat = Vec::new();
+        crate::remote::flatten(&tree, &mut flat);
+        for n in flat.iter().filter(|n| !n.is_dir && n.size <= MAX_FILE) {
+            let ext = n.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+            if matches!(ext.as_str(), "tex" | "bib" | "sty" | "cls" | "bst") {
+                lib.stage(&n.path)?;
+            }
+        }
+        if let Some(main) = crate::texroot::find_root_in_dir(&lib.files_dir(), rel) {
+            let dir = parent_rel(&main);
+            if dir != parent_rel(rel) {
+                lib.stage_dir(&dir, MAX_FILE, MAX_TOTAL)?;
+            }
+        }
+    }
     if let Some(r) = latex::parse_magic(content).root.as_deref() {
         if let Some(main) = latex::resolve_root_rel(rel, r) {
             let dir = parent_rel(&main);
@@ -1087,8 +1105,11 @@ pub async fn latex_forward(state: State<'_, AppState>, root: u32, job: String, p
     blocking(move || {
         let (main_rel, build_tex, src_dir) = latex::job_meta(&cache, &job).ok_or("Compile the document first")?;
         let sync = synctex::load(&latex::output_synctex(&cache, &job)?)?;
-        let alias = (main_rel == path).then_some(build_tex.as_path());
-        Ok(sync.forward(&file, alias, &src_dir, line))
+        // The main file is compiled from a build copy, and an included file being edited from
+        // its unsaved copy in the build folder: SyncTeX knows them by those names.
+        let overlay = build_tex.parent().zip(file.strip_prefix(&src_dir).ok()).map(|(b, sub)| b.join(sub));
+        let alias = if main_rel == path { Some(build_tex.clone()) } else { overlay.filter(|o| o.is_file()) };
+        Ok(sync.forward(&file, alias.as_deref(), &src_dir, line))
     })
     .await
 }
@@ -1103,6 +1124,7 @@ pub async fn latex_inverse(state: State<'_, AppState>, root: u32, job: String, p
         let main_abs = crate::state::safe_join(&library_root, &main_rel)?;
         let sync = synctex::load(&latex::output_synctex(&cache, &job)?)?;
         let Some((abs, line)) = sync.inverse(page, x, y, &src_dir, &build_tex, &main_abs) else { return Ok(None) };
+        let abs = build_tex.parent().and_then(|b| latex::from_build(&abs, b, &src_dir)).unwrap_or(abs);
         Ok(to_rel(&library_root, &abs).filter(|r| !r.is_empty() && abs.is_file()).map(|path| SourceLoc { path, line }))
     })
     .await

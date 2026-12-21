@@ -444,7 +444,8 @@ impl Store {
         };
         self.destroy_view();
         let cfg_edit = self.config.with_untracked(|c| c.default_editor_mode == "edit");
-        let wants_edit = edit.unwrap_or(!node.is_dir && is_editable(&node.kind) && cfg_edit);
+        // LaTeX opens as source + PDF side by side: the preview is what you work against.
+        let wants_edit = edit.unwrap_or(!node.is_dir && is_editable(&node.kind) && (cfg_edit || node.kind == "latex"));
         self.current.set(Some(Current::Entry { root, path: path.to_string(), kind: node.kind.clone(), is_dir: node.is_dir }));
         self.edit.set(wants_edit && is_editable(&node.kind));
         self.modified.set_value(node.modified);
