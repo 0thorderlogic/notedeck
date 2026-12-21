@@ -15,7 +15,7 @@ use serde::Deserialize;
 use wasm_bindgen::JsCast;
 
 use crate::state::{key, Current, MainView, Store, Target};
-use crate::tauri::listen;
+use crate::tauri::listen_here;
 use crate::util::{
     add_listener, attr, base_name, body_class, closest, document, icon_view, kind_icon, kind_icon_view,
     kind_icon_static, parent_path, scroll_nearest, set_root_var, spawn, storage_get, storage_set, timeout, toast_err,
@@ -621,15 +621,15 @@ impl Store {
             Some((root, path)) => format!("{}{}", s.root_name(root), if path.is_empty() { String::new() } else { format!(" / {path}") }),
             None => "a new library".to_string(),
         };
-        let _ = listen("tauri://drag-enter", move |_| self.drop_overlay.set(Some(label(self)))).await;
-        let _ = listen("tauri://drag-over", move |_| {
+        let _ = listen_here("tauri://drag-enter", move |_| self.drop_overlay.set(Some(label(self)))).await;
+        let _ = listen_here("tauri://drag-over", move |_| {
             if self.drop_overlay.get_untracked().is_none() {
                 self.drop_overlay.set(Some(label(self)));
             }
         })
         .await;
-        let _ = listen("tauri://drag-leave", move |_| self.drop_overlay.set(None)).await;
-        let _ = listen("tauri://drag-drop", move |p| {
+        let _ = listen_here("tauri://drag-leave", move |_| self.drop_overlay.set(None)).await;
+        let _ = listen_here("tauri://drag-drop", move |p| {
             self.drop_overlay.set(None);
             let paths = serde_wasm_bindgen::from_value::<DropPayload>(p).unwrap_or_default().paths;
             if paths.is_empty() {

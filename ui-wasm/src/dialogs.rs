@@ -109,11 +109,13 @@ pub struct CtxItem {
     pub danger: bool,
     pub action: Rc<dyn Fn()>,
     pub sep: bool,
+    /// Items of a submenu, shown on hover or focus.
+    pub sub: Vec<CtxItem>,
 }
 
 impl CtxItem {
     pub fn new(label: &str, icon: &'static str, action: impl Fn() + 'static) -> Self {
-        CtxItem { label: label.into(), icon, hint: "", danger: false, action: Rc::new(action), sep: false }
+        CtxItem { label: label.into(), icon, hint: "", danger: false, action: Rc::new(action), sep: false, sub: Vec::new() }
     }
     pub fn hint(mut self, h: &'static str) -> Self {
         self.hint = h;
@@ -124,7 +126,10 @@ impl CtxItem {
         self
     }
     pub fn sep() -> Self {
-        CtxItem { label: String::new(), icon: "", hint: "", danger: false, action: Rc::new(|| {}), sep: true }
+        CtxItem { label: String::new(), icon: "", hint: "", danger: false, action: Rc::new(|| {}), sep: true, sub: Vec::new() }
+    }
+    pub fn submenu(label: &str, icon: &'static str, sub: Vec<CtxItem>) -> Self {
+        CtxItem { sub, ..CtxItem::new(label, icon, || {}) }
     }
 }
 
@@ -273,7 +278,10 @@ pub fn context_menu(x: f64, y: f64, items: Vec<CtxItem>) {
             win.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(0.0),
             win.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0),
         );
-        let _ = el.style().set_property("left", &format!("{}px", x.min(iw - r.width() - 6.0)));
+        let left = x.min(iw - r.width() - 6.0);
+        let _ = el.style().set_property("left", &format!("{left}px"));
+        // No room for a submenu on the right: open it on the left.
+        let _ = el.class_list().toggle_with_force("sub-left", left + r.width() + 190.0 > iw);
         let _ = el.style().set_property("top", &format!("{}px", y.min(ih - r.height() - 6.0)));
     });
 }
@@ -395,8 +403,13 @@ fn ModalView(state: ModalState) -> impl IntoView {
 
 #[component]
 fn MenuView(state: MenuState) -> impl IntoView {
-    let items = state
-        .items
+    view! {
+        <div class="ctx-menu" id="ctx-menu" style=format!("left:{}px;top:{}px", state.x, state.y)>{menu_items(state.items)}</div>
+    }
+}
+
+fn menu_items(items: Vec<CtxItem>) -> Vec<AnyView> {
+    items
         .into_iter()
         .map(|it| {
             if it.sep {
@@ -409,6 +422,17 @@ fn MenuView(state: MenuState) -> impl IntoView {
                 icon_view(it.icon, "").into_any()
             };
             let hint = it.hint;
+            if !it.sub.is_empty() {
+                return view! {
+                    <div class="ctx-sub">
+                        <button class="ctx-item" aria-haspopup="menu">
+                            {icon}<span>{it.label.clone()}</span>{icon_view("chevron", "")}
+                        </button>
+                        <div class="ctx-menu ctx-flyout">{menu_items(it.sub)}</div>
+                    </div>
+                }
+                .into_any();
+            }
             view! {
                 <button class="ctx-item" class:danger=it.danger on:click=move |_| { close_menu(); action(); }>
                     {icon}<span>{it.label.clone()}</span>
@@ -417,6 +441,5 @@ fn MenuView(state: MenuState) -> impl IntoView {
             }
             .into_any()
         })
-        .collect_view();
-    view! { <div class="ctx-menu" id="ctx-menu" style=format!("left:{}px;top:{}px", state.x, state.y)>{items}</div> }
+        .collect()
 }

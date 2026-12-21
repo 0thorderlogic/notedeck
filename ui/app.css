@@ -1667,13 +1667,18 @@ mark.nd-find-hit.nd-find-active,
   font-size: 13px;
   color: var(--fg);
 }
-.ctx-item span { flex: 1; }
-.ctx-item .ic { width: 14px; height: 14px; color: var(--fg-muted); }
+.ctx-item span { flex: 1; white-space: nowrap; }
+.ctx-item .ic { flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
 .ctx-item:hover { background: var(--accent-soft); color: var(--fg); }
 .ctx-item:hover .ic { color: var(--accent); }
 .ctx-item.danger, .ctx-item.danger .ic { color: var(--danger); }
 .ctx-item.danger:hover { background: var(--danger-soft); }
 .ctx-item kbd { font-size: 11px; border-color: var(--border); padding: 1px 4px; }
+.ctx-sub { position: relative; }
+/* Overlaps the item by its padding so the pointer never leaves the submenu on the way over. */
+.ctx-flyout { display: none; position: absolute; left: calc(100% - 2px); top: -5px; min-width: 168px; }
+.sub-left .ctx-flyout { left: auto; right: calc(100% - 2px); }
+.ctx-sub:hover > .ctx-flyout, .ctx-sub:focus-within > .ctx-flyout { display: block; }
 .ctx-sep { height: 1px; background: var(--border); margin: 4px 6px; }
 
 #toast {
@@ -1848,13 +1853,13 @@ html[data-theme="dark"] {
 .tex-err-n { color: var(--danger); font-weight: 500; display: inline-flex; align-items: center; gap: 3px; }
 .tex-err-n .ic { width: 12px; height: 12px; }
 .tex-warn-n { color: var(--warn); font-weight: 500; }
+.tex-problems-toggle::before { content: "▾"; color: var(--fg-muted); }
+.tex-problems.collapsed .tex-problems-toggle::before { content: "▸"; }
 .tex-problems-list { list-style: none; margin: 0; padding: 0 0 4px; overflow: auto; min-height: 0; }
 .tex-problems-list li { display: flex; gap: 8px; padding: 3px 12px; align-items: baseline; }
 .tex-problems-list li.go { cursor: pointer; }
 .tex-problems-list li.go:hover { background: var(--bg-hover); }
 .tex-problems-list .sev { flex: none; width: 12px; text-align: center; font-weight: 600; }
-.tex-problems-toggle::before { content: "▾"; color: var(--fg-muted); }
-.tex-problems.collapsed .tex-problems-toggle::before { content: "▸"; }
 .tex-problems-list li.error .sev { color: var(--danger); }
 .tex-problems-list li.warning .sev { color: var(--warn); }
 .tex-problems-list .msg { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }

@@ -135,6 +135,7 @@ fn main() {
         commands::nb_write,
         commands::nb_kernels,
         commands::nb_start,
+        commands::open_tab_window,
         commands::nb_execute,
         commands::nb_interrupt,
         commands::nb_restart,
@@ -223,6 +224,7 @@ fn main() {
         commands::nb_write,
         commands::nb_kernels,
         commands::nb_start,
+        commands::open_tab_window,
         commands::nb_execute,
         commands::nb_interrupt,
         commands::nb_restart,
@@ -238,8 +240,12 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building NoteDeck");
     app.run(|handle, event| {
-        if matches!(event, tauri::RunEvent::Exit) {
-            handle.state::<kernel::KernelManager>().shutdown_all();
+        match event {
+            tauri::RunEvent::Exit => handle.state::<kernel::KernelManager>().shutdown_all(),
+            tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } => {
+                handle.state::<kernel::KernelManager>().shutdown_window(&label);
+            }
+            _ => {}
         }
     });
 }
@@ -267,7 +273,7 @@ fn debug_log(msg: String) {
 }
 
 /// Development only: when NOTEDECK_EVAL_FILE is set, run its contents in the
-/// main window every time the file changes. Compiled out of release builds.
+/// every open window each time the file changes. Compiled out of release builds.
 #[cfg(debug_assertions)]
 fn debug_eval_hook(app: tauri::AppHandle) {
     let Ok(path) = std::env::var("NOTEDECK_EVAL_FILE") else { return };
@@ -280,8 +286,10 @@ fn debug_eval_hook(app: tauri::AppHandle) {
                 continue;
             }
             last = modified;
-            if let (Ok(js), Some(w)) = (std::fs::read_to_string(&path), app.get_webview_window("main")) {
-                let _ = w.eval(&js);
+            if let Ok(js) = std::fs::read_to_string(&path) {
+                for w in app.webview_windows().values() {
+                    let _ = w.eval(&js);
+                }
             }
         }
     });

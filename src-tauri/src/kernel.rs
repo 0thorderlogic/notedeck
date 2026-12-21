@@ -79,6 +79,8 @@ impl Drop for RunningKernel {
 #[derive(Clone, Default)]
 pub struct KernelManager {
     kernels: Arc<Mutex<HashMap<String, Arc<RunningKernel>>>>,
+    /// Kernel id -> label of the window whose notebook started it.
+    windows: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl KernelManager {
@@ -164,10 +166,30 @@ impl KernelManager {
     }
 
     pub async fn shutdown(&self, kernel_id: &str) -> Result<(), String> {
+        self.windows.lock().unwrap_or_else(|e| e.into_inner()).remove(kernel_id);
         if let Some(kernel) = self.remove(kernel_id) {
             graceful_shutdown(&kernel).await;
         }
         Ok(())
+    }
+
+    pub fn set_window(&self, kernel_id: &str, label: &str) {
+        self.windows.lock().unwrap_or_else(|e| e.into_inner()).insert(kernel_id.into(), label.into());
+    }
+
+    /// Kill the kernels of a window that was closed: its page is gone and can't do it.
+    pub fn shutdown_window(&self, label: &str) {
+        let ids: Vec<String> = {
+            let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+            let ids = map.iter().filter(|(_, l)| *l == label).map(|(id, _)| id.clone()).collect();
+            map.retain(|_, l| l != label);
+            ids
+        };
+        for id in ids {
+            if let Some(k) = self.remove(&id) {
+                k.kill_and_cleanup();
+            }
+        }
     }
 
     /// Synchronously kill every running kernel and clean up connection files.

@@ -14,7 +14,7 @@ extern "C" {
     async fn invoke_raw(cmd: &str, args: JsValue) -> Result<JsValue, JsValue>;
 
     #[wasm_bindgen(js_namespace = ["__TAURI__", "event"], js_name = listen, catch)]
-    async fn listen_raw(event: &str, handler: &Closure<dyn FnMut(JsValue)>) -> Result<JsValue, JsValue>;
+    async fn listen_raw(event: &str, handler: &Closure<dyn FnMut(JsValue)>, options: &JsValue) -> Result<JsValue, JsValue>;
 }
 
 fn to_js<A: Serialize>(args: &A) -> Result<JsValue, String> {
@@ -45,12 +45,40 @@ pub async fn invoke_bytes<A: Serialize>(cmd: &str, args: &A) -> Result<js_sys::U
 
 /// Subscribe to a backend event; the handler gets the event's `payload`. The listener lives
 /// for the rest of the app (the closure is leaked on purpose, like the JS UI's listeners).
-pub async fn listen<F: FnMut(JsValue) + 'static>(event: &str, mut handler: F) -> Result<(), String> {
+pub async fn listen<F: FnMut(JsValue) + 'static>(event: &str, handler: F) -> Result<(), String> {
+    listen_with(event, handler, &JsValue::UNDEFINED).await
+}
+
+/// Like `listen`, but only for events aimed at this window (drag and drop): a plain
+/// listener also hears those of the other windows.
+pub async fn listen_here<F: FnMut(JsValue) + 'static>(event: &str, handler: F) -> Result<(), String> {
+    let label = window_target().map(|t| t.label).unwrap_or_else(|| "main".into());
+    listen_with(event, handler, &to_js(&serde_json::json!({ "target": { "kind": "Webview", "label": label } }))?).await
+}
+
+/// What a window opened by `open_tab_window` was created to show (`window.__ND_OPEN`).
+#[derive(serde::Deserialize, Clone)]
+pub struct WindowTarget {
+    pub label: String,
+    pub root: u32,
+    pub path: String,
+}
+
+/// None in the main window.
+pub fn window_target() -> Option<WindowTarget> {
+    let v = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("__ND_OPEN")).ok()?;
+    if v.is_undefined() {
+        return None;
+    }
+    serde_wasm_bindgen::from_value(v).ok()
+}
+
+async fn listen_with<F: FnMut(JsValue) + 'static>(event: &str, mut handler: F, options: &JsValue) -> Result<(), String> {
     let cb = Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
         let payload = js_sys::Reflect::get(&ev, &JsValue::from_str("payload")).unwrap_or(JsValue::NULL);
         handler(payload);
     });
-    listen_raw(event, &cb).await.map_err(err_text)?;
+    listen_raw(event, &cb, options).await.map_err(err_text)?;
     cb.forget();
     Ok(())
 }

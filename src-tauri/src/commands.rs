@@ -1294,6 +1294,7 @@ pub async fn nb_kernels(
 #[tauri::command]
 pub async fn nb_start(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     kernels: State<'_, kernel::KernelManager>,
     root: u32,
@@ -1303,9 +1304,36 @@ pub async fn nb_start(
     let abs = state.resolve(root, &path)?;
     let lib_root = state.root_path(root)?;
     let cache_dir = state.cache_dir.clone();
-    kernels
-        .start(app, &choice_id, &abs, &lib_root, &cache_dir)
-        .await
+    let started = kernels.start(app, &choice_id, &abs, &lib_root, &cache_dir).await?;
+    kernels.set_window(&started.kernel_id, window.label());
+    Ok(started)
+}
+
+/// Open a file or folder in a window of its own ("Move to New Window" on a tab). The page
+/// learns what to show from `window.__ND_OPEN`. Async: creating a window from a
+/// synchronous command deadlocks on Windows.
+#[tauri::command]
+pub async fn open_tab_window(app: AppHandle, state: State<'_, AppState>, root: u32, path: String) -> R<()> {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    state.resolve(root, &path)?;
+    let label = format!("tab-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let open = serde_json::json!({ "label": label, "root": root, "path": path });
+    let title = match path.rsplit('/').next() {
+        Some(name) if !name.is_empty() => format!("{name} \u{2014} NoteDeck"),
+        _ => "NoteDeck".into(),
+    };
+    let window = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::default())
+        .initialization_script(format!("window.__ND_OPEN = {open};"))
+        .title(title)
+        .inner_size(1100.0, 780.0)
+        .min_inner_size(720.0, 480.0)
+        .build()
+        .map_err(e)?;
+    #[cfg(target_os = "linux")]
+    let _ = window.with_webview(|webview| crate::tune_webkit(&webview.inner()));
+    #[cfg(not(target_os = "linux"))]
+    let _ = window;
+    Ok(())
 }
 
 #[tauri::command]
