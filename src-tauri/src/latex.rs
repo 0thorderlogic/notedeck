@@ -200,7 +200,12 @@ pub fn resolve_root_rel(file_rel: &str, root_value: &str) -> Option<String> {
 #[derive(Default)]
 pub struct LatexJobs {
     jobs: Mutex<HashMap<String, Arc<JobSlot>>>,
+    /// Main files found for included files (see `texroot`).
+    pub roots: crate::texroot::RootCache,
 }
+
+/// Build-folder file listing the unsaved-buffer copies written for the last compile.
+const OVERLAY_LIST: &str = "nd-overlays.txt";
 
 #[derive(Default)]
 struct JobSlot {
@@ -229,6 +234,39 @@ pub fn job_id(main_abs: &Path, engine: &str) -> String {
 
 pub fn valid_job(job: &str) -> bool {
     job.len() == 16 && job.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Auxiliary files TeX tools leave next to `name.tex` (purged by the "Clean" button).
+/// Not listed, because people write or keep them: `.bbl`, `.ind`, `.gls`, `.acr`, `.nls`
+/// (submitted with the sources, e.g. to arXiv), `.ist` (index styles), `.thm` and `.spl`
+/// (also hand-made formats) and `.dvi` (a finished document, like the PDF).
+pub const AUX_EXTS: &[&str] = &[
+    "aux", "log", "out", "toc", "lof", "lot", "loa", "fls", "fdb_latexmk", "synctex.gz", "synctex", "synctex(busy)",
+    "blg", "bcf", "run.xml", "nav", "snm", "vrb", "idx", "ilg", "glo", "glg", "acn",
+    "alg", "xdv", "brf", "nlo", "loe", "lol", "maf", "mtc", "upa", "upb", "auxlock",
+];
+
+/// `dir/stem.ext` paths ('/'-separated) of the auxiliary files of `tex_rel`.
+pub fn aux_files(tex_rel: &str) -> Vec<String> {
+    let (dir, file) = tex_rel.rsplit_once('/').map(|(d, f)| (format!("{d}/"), f)).unwrap_or((String::new(), tex_rel));
+    let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+    AUX_EXTS.iter().map(|e| format!("{dir}{stem}.{e}")).collect()
+}
+
+/// The auxiliary files of `tex_rel` and of its root file `main`, each once.
+pub fn aux_candidates(tex_rel: &str, main: Option<&str>) -> Vec<String> {
+    let mut out = aux_files(tex_rel);
+    for f in main.map(aux_files).unwrap_or_default() {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// The `candidates` the user was shown. Paths in `shown` are only compared, never used.
+pub fn confirmed_aux(candidates: Vec<String>, shown: &[String]) -> Vec<String> {
+    candidates.into_iter().filter(|c| shown.contains(c)).collect()
 }
 
 pub fn build_dir(cache_dir: &Path, job: &str) -> PathBuf {
@@ -325,6 +363,20 @@ pub fn compile(jobs: &LatexJobs, req: CompileRequest) -> Result<CompileResult, S
                 (main_rel, main_abs, src, true)
             }
         }
+        // No `% !TEX root`: a file without \documentclass belongs to the document that
+        // includes it, found by following \input/\include/\subfile/\import.
+        None if !has_documentclass(req.content) => match jobs.roots.find(req.library_root, req.rel) {
+            Some(main_rel) => {
+                let main_abs = safe_join(req.library_root, &main_rel)?;
+                let src = std::fs::read_to_string(&main_abs).map_err(|_| format!("Can't read the main file “{main_rel}”"))?;
+                (main_rel, main_abs, src, true)
+            }
+            None => {
+                return Err("This file has no \\documentclass and no other .tex file in the library includes it. \
+                    Add it to your main file with \\input{…}, or put “% !TEX root = main.tex” on its first line."
+                    .into())
+            }
+        },
         None => (req.rel.to_string(), file_abs.clone(), req.content.to_string(), false),
     };
     if !has_documentclass(&main_src) {
@@ -361,6 +413,7 @@ pub fn compile(jobs: &LatexJobs, req: CompileRequest) -> Result<CompileResult, S
     std::fs::create_dir_all(&build).map_err(|e| e.to_string())?;
     mirror_dirs(&src_dir, &build, 0);
     let build_tex = build.join(format!("{stem}.tex"));
+    write_overlay(&build, &build_tex, &src_dir, redirected.then_some((&file_abs, req.content)));
     let build_src = if matches!(engine, Engine::Tectonic { .. }) { with_pdftex_shim(&main_src) } else { main_src };
     std::fs::write(&build_tex, &build_src).map_err(|e| e.to_string())?;
     let first_tectonic = matches!(engine, Engine::Tectonic { .. }) && !tectonic_cache_exists(req.cache_dir);
@@ -533,7 +586,9 @@ fn intermediates(dir: &Path, build_tex: &Path, out: &mut Vec<PathBuf>) {
         }
         let name = e.file_name();
         let published = Some(dir) == build_tex.parent() && [OUTPUT_PDF, OUTPUT_SYNCTEX, META_FILE].iter().any(|k| name == *k);
-        if !published && p != build_tex && !p.extension().is_some_and(|x| x == "log") {
+        // Unsaved copies of included files (`write_overlay`) are inputs, not leftovers.
+        let overlay = p.extension().is_some_and(|x| x == "tex") || name == OVERLAY_LIST;
+        if !published && !overlay && p != build_tex && !p.extension().is_some_and(|x| x == "log") {
             out.push(p);
         }
     }
@@ -555,6 +610,37 @@ fn clear_intermediates(build: &Path, build_tex: &Path) {
 
 /// Mirror the source folder's sub-folders into the build dir so `\include{sub/x}`
 /// can write `sub/x.aux` there.
+/// The file being edited is part of a bigger document: put its unsaved text in the build
+/// folder, where TeX looks before the source folder, so the preview shows what is typed.
+/// Copies from the previous compile are removed first, so a saved file is never shadowed.
+fn write_overlay(build: &Path, build_tex: &Path, src_dir: &Path, edited: Option<(&Path, &str)>) {
+    let list = build.join(OVERLAY_LIST);
+    if let Ok(old) = std::fs::read_to_string(&list) {
+        for rel in old.lines().filter(|l| !l.is_empty() && !l.contains("..")) {
+            let _ = std::fs::remove_file(build.join(rel));
+        }
+    }
+    let _ = std::fs::remove_file(&list);
+    let Some((file, text)) = edited else { return };
+    let Ok(sub) = file.strip_prefix(src_dir) else { return }; // outside the main file's folder
+    let target = build.join(sub);
+    if target == build_tex || sub.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return;
+    }
+    if let Some(p) = target.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if std::fs::write(&target, text).is_ok() {
+        let _ = std::fs::write(&list, sub.to_string_lossy().replace('\\', "/"));
+    }
+}
+
+/// Map a path inside the build folder (an unsaved-buffer copy) to the source file it stands for.
+pub fn from_build(path: &Path, build: &Path, src_dir: &Path) -> Option<PathBuf> {
+    let sub = path.strip_prefix(build).ok()?;
+    Some(src_dir.join(sub))
+}
+
 fn mirror_dirs(src: &Path, dst: &Path, depth: usize) {
     if depth > 4 {
         return;
@@ -571,6 +657,16 @@ fn mirror_dirs(src: &Path, dst: &Path, depth: usize) {
             mirror_dirs(&e.path(), &d, depth + 1);
         }
     }
+}
+
+fn search_list(dirs: &[&Path]) -> std::ffi::OsString {
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let mut s = std::ffi::OsString::new();
+    for d in dirs {
+        s.push(d.as_os_str());
+        s.push(sep);
+    }
+    s
 }
 
 fn path_list(dir: &Path) -> std::ffi::OsString {
@@ -596,7 +692,8 @@ fn tex_cmd(bin: &Path, cwd: &Path, src_dir: &Path, build: &Path) -> Command {
         .env("half_error_line", "238")
         .env("BIBINPUTS", path_list(src_dir))
         .env("BSTINPUTS", path_list(src_dir))
-        .env("TEXINPUTS", path_list(src_dir));
+        // The build folder first: it holds the unsaved text of an included file being edited.
+        .env("TEXINPUTS", search_list(&[build, src_dir]));
     cmd
 }
 
@@ -814,7 +911,10 @@ impl MapCtx<'_> {
             let disp = self.main_rel.rsplit('/').next().unwrap_or(self.main_rel).to_string();
             return (Some(self.main_rel.to_string()), disp);
         }
-        let clean = normalize(&abs);
+        let mut clean = normalize(&abs);
+        if let Some(src) = from_build(&clean, self.build, self.src_dir) {
+            clean = src; // the unsaved copy of an included file
+        }
         let rel = if clean.is_file() { to_rel(self.library_root, &clean).filter(|r| !r.is_empty()) } else { None };
         let disp = Path::new(name).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_string());
         (rel, disp)
@@ -1071,6 +1171,80 @@ pub fn job_meta(cache_dir: &Path, job: &str) -> Option<(String, PathBuf, PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Editing an included file compiles the main file that includes it, with the unsaved
+    /// text of the edited file; a later compile doesn't keep using that unsaved copy.
+    #[test]
+    fn included_file_compiles_its_main_file_with_unsaved_text() {
+        if find_program("pdflatex").is_none() {
+            eprintln!("pdflatex not installed: skipped");
+            return;
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("nd-texroot-{}-{nanos}", std::process::id()));
+        let lib = base.join("lib");
+        let cache = base.join("cache");
+        std::fs::create_dir_all(lib.join("paper/sections")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(lib.join("paper/main.tex"), "\\documentclass{article}\\begin{document}\\input{sections/intro}\\end{document}\n").unwrap();
+        std::fs::write(lib.join("paper/sections/intro.tex"), "Savedword here.\n").unwrap();
+        let jobs = LatexJobs::default();
+        let req = |rel: &'static str, content: &'static str| CompileRequest {
+            library_root: &lib,
+            rel,
+            content,
+            full: true,
+            engine_setting: "pdflatex",
+            cache_dir: &cache,
+        };
+        let text = |job: &str| pdf_extract::extract_text(output_pdf(&cache, job).unwrap()).unwrap();
+
+        let r = compile(&jobs, req("paper/sections/intro.tex", "Unsavedword typed.\n")).unwrap();
+        assert!(r.ok, "{:?}\n{}", r.diagnostics, r.log);
+        assert!(r.redirected);
+        assert_eq!(r.main, "paper/main.tex");
+        let t = text(&r.job);
+        assert!(t.contains("Unsavedword") && !t.contains("Savedword"), "{t}");
+
+        // Compiling the main file itself uses the saved chapter again.
+        let main = std::fs::read_to_string(lib.join("paper/main.tex")).unwrap();
+        let main: &'static str = Box::leak(main.into_boxed_str());
+        let r2 = compile(&jobs, req("paper/main.tex", main)).unwrap();
+        assert!(r2.ok);
+        assert_eq!(r2.job, r.job);
+        assert!(text(&r2.job).contains("Savedword"));
+
+        // An error in the unsaved chapter points at the chapter, not the build folder.
+        let r3 = compile(&jobs, req("paper/sections/intro.tex", "\\undefinedcommandxyz\n")).unwrap();
+        assert!(!r3.ok, "{}", r3.log);
+        assert!(r3.diagnostics.iter().any(|d| d.path.as_deref() == Some("paper/sections/intro.tex")), "{:?}", r3.diagnostics);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn aux_files_sit_next_to_the_source() {
+        let f = aux_files("thesis/main.tex");
+        assert!(f.contains(&"thesis/main.aux".to_string()));
+        assert!(f.contains(&"thesis/main.synctex.gz".to_string()));
+        assert!(f.iter().all(|p| p.starts_with("thesis/main.") && !p.ends_with(".tex") && !p.ends_with(".pdf")));
+        assert!(aux_files("a.tex").contains(&"a.log".to_string()));
+    }
+
+    #[test]
+    fn clean_never_lists_sources_or_kept_files() {
+        for ext in ["tex", "bib", "sty", "cls", "bst", "pdf", "bbl", "ist", "ind", "gls", "acr", "nls", "thm", "spl", "dvi"] {
+            assert!(!AUX_EXTS.contains(&ext), "{ext}");
+        }
+    }
+
+    #[test]
+    fn clean_deletes_only_shown_candidates() {
+        let candidates = aux_candidates("t/ch1.tex", Some("t/main.tex"));
+        assert!(candidates.contains(&"t/main.aux".to_string()));
+        assert_eq!(aux_candidates("a.tex", Some("a.tex")), aux_files("a.tex"));
+        let shown = ["t/main.aux", "t/ch1.log", "t/main.tex", "t/main.bbl", "../x.aux", "other.aux"].map(String::from);
+        assert_eq!(confirmed_aux(candidates, &shown), ["t/ch1.log", "t/main.aux"]);
+    }
 
     #[test]
     fn magic_comments() {

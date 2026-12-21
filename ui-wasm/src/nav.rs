@@ -16,6 +16,11 @@ use crate::util::{
 };
 use crate::viewers::EDITABLE;
 
+thread_local! {
+    /// SSH libraries whose password was already asked for this session.
+    static ASKED_PASSWORD: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+}
+
 #[derive(Serialize)]
 struct RootArg {
     root: u32,
@@ -29,7 +34,19 @@ impl Store {
     // ============================================================== loading
 
     pub async fn load_tree(self, root: u32) {
-        let nodes = invoke::<_, Vec<Node>>("list_tree", &RootArg { root }).await.unwrap_or_default();
+        let nodes = match invoke::<_, Vec<Node>>("list_tree", &RootArg { root }).await {
+            Ok(n) => n,
+            Err(e) => {
+                // An SSH library that refused the login: ask for the password, once per session.
+                let remote = self.config.with_untracked(|c| c.roots.iter().any(|r| r.id == root && r.path.starts_with("ssh://")));
+                if remote && e.contains("Permission denied") && ASKED_PASSWORD.with(|s| s.borrow_mut().insert(root)) {
+                    leptos::task::spawn_local(self.ask_ssh_password(root, Some(e)));
+                } else if remote {
+                    self.status.set(e);
+                }
+                Vec::new()
+            }
+        };
         self.trees.update(|t| {
             t.insert(root, nodes);
         });
@@ -354,6 +371,19 @@ impl Store {
         }
     }
 
+    /// Rail button of a sidebar pane: switch to it, or hide the sidebar if it is already shown.
+    pub fn show_pane(self, pane: &str) {
+        if self.side_pane.get_untracked() == pane && !self.sidebar_collapsed.get_untracked() {
+            self.toggle_sidebar();
+            return;
+        }
+        self.side_pane.set(pane.to_string());
+        storage_set("ndSidePane", pane);
+        if self.sidebar_collapsed.get_untracked() {
+            self.toggle_sidebar();
+        }
+    }
+
     pub fn toggle_sidebar(self) {
         let on = !self.sidebar_collapsed.get_untracked();
         self.sidebar_collapsed.set(on);
@@ -414,7 +444,8 @@ impl Store {
         };
         self.destroy_view();
         let cfg_edit = self.config.with_untracked(|c| c.default_editor_mode == "edit");
-        let wants_edit = edit.unwrap_or(!node.is_dir && is_editable(&node.kind) && cfg_edit);
+        // LaTeX opens as source + PDF side by side: the preview is what you work against.
+        let wants_edit = edit.unwrap_or(!node.is_dir && is_editable(&node.kind) && (cfg_edit || node.kind == "latex"));
         self.current.set(Some(Current::Entry { root, path: path.to_string(), kind: node.kind.clone(), is_dir: node.is_dir }));
         self.edit.set(wants_edit && is_editable(&node.kind));
         self.modified.set_value(node.modified);

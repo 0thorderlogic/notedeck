@@ -390,24 +390,51 @@ impl Ed {
     fn on_change(self: &Rc<Self>, value: &str) {
         (self.ctx.on_dirty)(value != self.st.borrow().original);
         self.clear_timer();
-        // A chapter compiled through its root only changes the PDF once saved.
-        if !self.job.borrow().redirected {
-            let me = self.clone();
-            let t = set_timeout_with_handle(
-                move || {
-                    spawn_local(async move { me.compile(false).await });
-                },
-                Duration::from_millis(QUICK_DELAY),
-            )
-            .ok();
-            *self.timer.borrow_mut() = t;
-        }
+        // Chapters too: their compile builds the whole document with this unsaved text.
+        let me = self.clone();
+        let t = set_timeout_with_handle(
+            move || {
+                spawn_local(async move { me.compile(false).await });
+            },
+            Duration::from_millis(QUICK_DELAY),
+        )
+        .ok();
+        *self.timer.borrow_mut() = t;
     }
 
     fn clear_timer(&self) {
         if let Some(t) = self.timer.borrow_mut().take() {
             t.clear();
         }
+    }
+
+    /// "Clean": remove the build cache and the .aux/.log/... files next to the source.
+    fn purge(self: &Rc<Self>) {
+        let me = self.clone();
+        spawn_local(async move {
+            let path = me.st.borrow().path.clone();
+            let (job, main) = {
+                let j = me.job.borrow();
+                (j.job.clone(), j.main.clone())
+            };
+            let main = (!main.is_empty()).then_some(main);
+            let files = match invoke::<_, Vec<String>>("latex_aux_files", &json!({ "root": me.ctx.root, "path": path, "main": main })).await {
+                Ok(f) => f,
+                Err(e) => return toast(&format!("Clean failed: {e}"), "error"),
+            };
+            if !files.is_empty() {
+                let msg = format!("These files will be permanently deleted: {}", files.join(", "));
+                if !crate::dialogs::confirm_box("Delete temporary files?", &msg, "Delete", true).await {
+                    return;
+                }
+            }
+            let args = json!({ "root": me.ctx.root, "path": path, "main": main, "job": job, "files": files });
+            match invoke::<_, u32>("latex_purge", &args).await {
+                Ok(0) => toast("Nothing to clean", "info"),
+                Ok(n) => toast(&format!("Removed {n} temporary file{}", if n == 1 { "" } else { "s" }), "info"),
+                Err(e) => toast(&format!("Clean failed: {e}"), "error"),
+            }
+        });
     }
 
     fn refresh_tables(self: &Rc<Self>) {
@@ -528,7 +555,7 @@ impl Ed {
         let where_ = if r.redirected { format!(" · {}", base_name(&r.main)) } else { String::new() };
         self.chip.set(if r.ok { "ok" } else { "fail" }, &format!("{}{where_} · {secs}", r.engine));
         self.chip.title.try_set(if r.redirected {
-            format!("Compiled the root file {} (saved version). Changes here are compiled when you save.", r.main)
+            format!("This file is part of {}: the whole document is compiled, with your unsaved changes here included.", r.main)
         } else {
             String::new()
         });
@@ -580,6 +607,7 @@ impl Ed {
             wrap: initial_wrap,
             read_only: false,
             theme: self.ctx.theme.get_untracked(),
+            collab: self.ctx.remote.then(|| (self.ctx.root, self.st.borrow().path.clone())),
         };
 
         let me_chg = self.clone();
@@ -814,6 +842,7 @@ fn LatexEditorBody(ctx: ViewerCtx, text: String) -> impl IntoView {
 
     let (e_comp, e_sync, e_wrap, e_drag, e_key, e_tbl) =
         (ed.clone(), ed.clone(), ed.clone(), ed.clone(), ed.clone(), ed.clone());
+    let e_purge = ed.clone();
     let wrap_on = ed.wrap_on;
     let chip_view = ed.chip.view();
 
@@ -860,6 +889,11 @@ fn LatexEditorBody(ctx: ViewerCtx, text: String) -> impl IntoView {
                         title="Refresh linked % notedeck:table blocks from Excel/CSV"
                         on:click=move |_| e_tbl.refresh_tables()
                     >"Tables"</button>
+                    <button
+                        class="icon-btn tex-btn"
+                        title="Delete temporary files: NoteDeck's build cache and, after asking, .aux, .log, .synctex.gz… next to this file (sources, PDFs and .bbl are kept)"
+                        on:click=move |_| e_purge.purge()
+                    >"Clean"</button>
                     <button class="icon-btn" title="Show this line in the PDF (Ctrl+J)" inner_html=icon("arrowRight", "") on:click=move |_| e_sync.sync_to_pdf()></button>
                     <button
                         class="btn small primary"

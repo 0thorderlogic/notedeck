@@ -67,6 +67,10 @@ pub struct Config {
     pub custom_themes: Vec<CustomTheme>,
     /// Store companion `.notes.md` sidecars next to their source file instead of inside `.notedeck/sidecars/`.
     pub adjacent_sidecars: bool,
+    /// Libraries whose git repository is pulled and pushed automatically.
+    pub git_auto_sync: Vec<u32>,
+    /// Seconds between automatic git syncs.
+    pub git_sync_interval: u32,
 }
 
 impl Default for Config {
@@ -83,8 +87,64 @@ impl Default for Config {
             latex_engine: "auto".into(),
             custom_themes: Vec::new(),
             adjacent_sidecars: false,
+            git_auto_sync: Vec::new(),
+            git_sync_interval: 60,
         }
     }
+}
+
+// ------------------------------------------------------------------ git & collaboration
+
+/// One changed file in `git status` (paths relative to the library).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct GitFile {
+    pub path: String,
+    /// Staged status letter (`M`, `A`, `D`, `R`, `?`, `U`, or space).
+    pub index: String,
+    /// Unstaged status letter.
+    pub worktree: String,
+    /// Old path of a rename.
+    pub orig: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct GitStatus {
+    pub is_repo: bool,
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub has_remote: bool,
+    pub files: Vec<GitFile>,
+    /// Repository-relative paths staged outside the library folder: a commit includes them.
+    #[serde(default)]
+    pub outside_staged: Vec<String>,
+    pub auto_sync: bool,
+    /// What the last automatic sync did, or why it failed.
+    pub last_sync: Option<String>,
+    pub last_sync_ok: bool,
+    pub last_sync_at: i64,
+}
+
+/// Who you are to collaborators (from your git config).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct CollabIdentity {
+    pub name: String,
+    pub email: String,
+}
+
+/// Answer to joining a file's editing room.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct CollabJoin {
+    /// Others already editing (0: load the text from the file).
+    pub peers: u32,
+    /// This client's number in the relay.
+    pub id: u32,
+    pub identity: CollabIdentity,
 }
 
 // ------------------------------------------------------------------ library
@@ -585,7 +645,7 @@ mod tests {
 
     #[test]
     fn config_round_trips_with_custom_themes() {
-        let json = r##"{"roots":[{"id":3,"path":"/home/u/notes","name":"notes"}],"next_id":4,"theme":"custom:sepia","font_size":15,"sidebar_width":290,"autosave":false,"default_editor_mode":"split","open_tabs":[{"root":3,"path":"a/b.md"}],"latex_engine":"xelatex","custom_themes":[{"id":"sepia","name":"Sepia","base":"light","colors":{"--bg":"#f6f1e7"},"font_ui":"\"IBM Plex Sans\"","font_mono":null,"radius":8}],"adjacent_sidecars":false}"##;
+        let json = r##"{"roots":[{"id":3,"path":"/home/u/notes","name":"notes"}],"next_id":4,"theme":"custom:sepia","font_size":15,"sidebar_width":290,"autosave":false,"default_editor_mode":"split","open_tabs":[{"root":3,"path":"a/b.md"}],"latex_engine":"xelatex","custom_themes":[{"id":"sepia","name":"Sepia","base":"light","colors":{"--bg":"#f6f1e7"},"font_ui":"\"IBM Plex Sans\"","font_mono":null,"radius":8}],"adjacent_sidecars":false,"git_auto_sync":[3],"git_sync_interval":300}"##;
         let c: Config = serde_json::from_str(json).unwrap();
         assert_eq!(c.custom_themes[0].colors["--bg"], "#f6f1e7");
         assert_eq!(c.custom_themes[0].radius, Some(8));

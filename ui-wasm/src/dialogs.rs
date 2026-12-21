@@ -18,6 +18,8 @@ use crate::util::{icon_view, oneshot, query, request_frame, timeout, Sender, Tim
 #[derive(Clone, Debug)]
 pub enum FieldKind {
     Text,
+    /// Text typed hidden (`<input type="password">`).
+    Password,
     /// (value, label) pairs
     Select(Vec<(String, String)>),
     Checkbox,
@@ -35,6 +37,9 @@ pub struct Field {
 impl Field {
     pub fn text(name: &str, label: &str, value: &str) -> Self {
         Field { name: name.into(), label: label.into(), value: value.into(), kind: FieldKind::Text }
+    }
+    pub fn password(name: &str, label: &str) -> Self {
+        Field { name: name.into(), label: label.into(), value: String::new(), kind: FieldKind::Password }
     }
     pub fn select(name: &str, label: &str, value: &str, options: Vec<(String, String)>) -> Self {
         Field { name: name.into(), label: label.into(), value: value.into(), kind: FieldKind::Select(options) }
@@ -354,6 +359,13 @@ fn ModalView(state: ModalState) -> impl IntoView {
                         <input type="checkbox" name=name checked=!f.value.is_empty()
                             on:change=move |ev| val.set(if event_target_checked(&ev) { "true".into() } else { String::new() })/>
                         <span>{label}</span>
+                    </label>
+                }
+                .into_any(),
+                FieldKind::Password => view! {
+                    <label>{label}
+                        <input type="password" name=name autocomplete="off"
+                            on:input=move |ev| val.set(event_target_value(&ev))/>
                     </label>
                 }
                 .into_any(),

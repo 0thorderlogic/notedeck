@@ -340,6 +340,10 @@ pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Cow<'static, 
     };
     let rel = parts.next().unwrap_or("");
     let state = app.state::<AppState>();
+    // SSH libraries: read straight from the server (this runs on its own thread).
+    if let Some(lib) = state.remote(root_id) {
+        return serve_remote(&lib, rel, uri.query().unwrap_or(""), origin);
+    }
     let abs = match state.resolve(root_id, rel) {
         Ok(p) => p,
         Err(e) => return respond(StatusCode::FORBIDDEN, "text/plain", e.into_bytes(), origin),
@@ -374,6 +378,25 @@ pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Cow<'static, 
     let mut resp = respond(StatusCode::OK, &mime, bytes, origin);
     resp.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     resp
+}
+
+/// A file of an SSH library, read whole over SFTP (no byte ranges).
+fn serve_remote(lib: &crate::remote::RemoteLib, rel: &str, query: &str, origin: Option<&'static str>) -> Response<Cow<'static, [u8]>> {
+    if let Err(e) = crate::remote::rel_parts(rel) {
+        return respond(StatusCode::FORBIDDEN, "text/plain", e.into_bytes(), origin);
+    }
+    let Ok(bytes) = lib.read(rel) else { return not_found("file not found", origin) };
+    if query.split('&').any(|kv| kv == "render=md") {
+        let theme = if query.split('&').any(|kv| kv == "theme=dark") { "dark" } else { "light" };
+        let html = markdown::render(&String::from_utf8_lossy(&bytes));
+        return respond(StatusCode::OK, "text/html; charset=utf-8", markdown::page(&html, theme, None).into_bytes(), origin);
+    }
+    let mime = mime_guess::from_path(rel).first_or_octet_stream();
+    let mime = match mime.type_().as_str() {
+        "text" => format!("{mime}; charset=utf-8"),
+        _ => mime.to_string(),
+    };
+    respond(StatusCode::OK, &mime, bytes, origin)
 }
 
 #[cfg(test)]
