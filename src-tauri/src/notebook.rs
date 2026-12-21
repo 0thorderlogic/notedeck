@@ -1,6 +1,6 @@
 //! Jupyter notebook (`.ipynb`) loading, saving, text extraction, and venv discovery.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -269,23 +269,23 @@ pub fn find_venv(notebook_dir: &Path, library_root: &Path) -> Option<VenvInfo> {
     None
 }
 
-/// Cached check for whether `python` can `import ipykernel`.
-/// Keyed by canonical path + file mtime so replacing a venv invalidates the cache.
+/// Check whether `python` can `import ipykernel`. Only a yes is cached: ipykernel can be installed
+/// at any time without changing the executable. The key is the path as given, because the Pythons
+/// of different venvs are links to the same base interpreter.
 pub fn has_ipykernel(python: &Path) -> bool {
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u64), bool>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    static CACHE: OnceLock<Mutex<HashSet<(PathBuf, u64)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashSet::new()));
 
-    let canonical = python.canonicalize().unwrap_or_else(|_| python.to_path_buf());
-    let mtime = fs::metadata(&canonical)
+    let mtime = fs::metadata(python)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let key = (canonical, mtime);
+    let key = (python.to_path_buf(), mtime);
 
-    if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return cached;
+    if cache.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        return true;
     }
 
     let ok = Command::new(python)
@@ -297,7 +297,9 @@ pub fn has_ipykernel(python: &Path) -> bool {
         .map(|s| s.success())
         .unwrap_or(false);
 
-    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, ok);
+    if ok {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+    }
     ok
 }
 
@@ -313,6 +315,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("notedeck-nb-test-{tag}-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn has_ipykernel_sees_a_later_install_and_tells_venvs_apart() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = temp_dir("ipykernel");
+        // Succeeds only when a file called `ok` is next to the path it was started as.
+        let base = dir.join("base");
+        fs::write(&base, "#!/bin/sh\ntest -e \"$(dirname \"$0\")/ok\"\n").unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        let python = |name: &str| {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            symlink(&base, dir.join(name).join("python")).unwrap();
+            dir.join(name).join("python")
+        };
+        let (a, b) = (python("a"), python("b"));
+        assert!(!has_ipykernel(&a));
+        fs::write(dir.join("a/ok"), "").unwrap();
+        assert!(has_ipykernel(&a), "an install after the first check is noticed");
+        assert!(!has_ipykernel(&b), "another venv on the same interpreter is checked by itself");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn v4_notebook_json() -> &'static str {
