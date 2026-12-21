@@ -2891,6 +2891,7 @@ dependencies = [
  "umya-spreadsheet",
  "uuid",
  "walkdir",
+ "webkit2gtk",
  "yaml-rust",
  "zip 2.6.1",
 ]

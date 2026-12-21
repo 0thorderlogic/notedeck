@@ -98,6 +98,10 @@ impl Book {
         }
     }
 
+    fn cell_count(&self) -> usize {
+        self.sheets.iter().flat_map(|s| s.cells.values()).map(Vec::len).sum()
+    }
+
     pub fn sheet(&self, index: usize) -> Result<&Sheet, String> {
         self.sheets.get(index).ok_or_else(|| format!("No sheet number {}", index + 1))
     }
@@ -110,7 +114,9 @@ pub struct SheetCache {
     books: Mutex<Vec<(PathBuf, (i64, i64), Arc<Book>)>>,
 }
 
-const CACHED_BOOKS: usize = 3;
+const CACHED_BOOKS: usize = 2;
+/// A workbook with more cells than this is kept alone.
+const BIG_BOOK_CELLS: usize = 100_000;
 
 impl SheetCache {
     pub fn get(&self, path: &Path) -> Result<Arc<Book>, String> {
@@ -129,8 +135,14 @@ impl SheetCache {
         let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
         books.retain(|(p, _, _)| p != path);
         books.insert(0, (path.to_path_buf(), stamp, book.clone()));
-        books.truncate(CACHED_BOOKS);
+        let keep = if book.cell_count() > BIG_BOOK_CELLS { 1 } else { CACHED_BOOKS };
+        books.truncate(keep);
         Ok(book)
+    }
+
+    /// Forget every book.
+    pub fn clear(&self) {
+        self.books.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub fn invalidate(&self, path: &Path) {
@@ -632,6 +644,29 @@ mod tests {
         cache.invalidate(&p);
         assert!(!Arc::ptr_eq(&book, &cache.get(&p).unwrap()));
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn cache_keeps_two_books_but_a_big_one_alone() {
+        let small: Vec<_> = (0..3).map(|i| temp_path(&format!("small{i}.csv"))).collect();
+        for p in &small {
+            fs::write(p, "a,b\n").unwrap();
+        }
+        let big = temp_path("big.csv");
+        fs::write(&big, "1,2\n".repeat(BIG_BOOK_CELLS / 2 + 1)).unwrap();
+        let cache = SheetCache::default();
+        let len = |c: &SheetCache| c.books.lock().unwrap().len();
+        for p in &small {
+            cache.get(p).unwrap();
+        }
+        assert_eq!(len(&cache), CACHED_BOOKS);
+        cache.get(&big).unwrap();
+        assert_eq!(len(&cache), 1);
+        cache.clear();
+        assert_eq!(len(&cache), 0);
+        for p in small.iter().chain([&big]) {
+            let _ = fs::remove_file(p);
+        }
     }
 
     #[test]

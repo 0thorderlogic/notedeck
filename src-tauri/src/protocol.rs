@@ -3,6 +3,7 @@
 //!
 //! URL shape: `notefile://localhost/<rootId>/<relative/path>` on Linux/macOS,
 //! `http://notefile.localhost/<rootId>/<relative/path>` on Windows.
+//! A `Range: bytes=a-b` request reads only that part of the file (the PDF viewer relies on it).
 //! Add `?render=md&theme=dark` to get a Markdown file rendered as HTML.
 //!
 //! Two internal routes support the note preview frames:
@@ -19,14 +20,16 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use percent_encoding::percent_decode_str;
-use tauri::http::{header, Request, Response, StatusCode};
+use tauri::http::{header, HeaderValue, Method, Request, Response, StatusCode};
 use tauri::{AppHandle, Manager};
 
-use crate::{docx, markdown};
+use crate::{docx, library, markdown};
 use crate::state::AppState;
 
 const ALLOWED_ORIGINS: &[&str] = &[
@@ -46,8 +49,15 @@ const FRAME_BRIDGE_JS: &str = include_str!("../../ui/frame-bridge.js");
 const KATEX_FILES: &[&str] = &["katex.min.js", "katex.inline.css"];
 
 /// Most staged previews kept at once; older ones are evicted first.
-const MAX_PREVIEWS: usize = 24;
-const MAX_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
+///
+/// These two only evict documents a frame has already loaded: a notebook stages every visible
+/// cell at once, and one evicted before its frame asks for it would show "preview expired".
+const MAX_PREVIEWS: usize = 8;
+const MAX_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
+/// Limits that also count documents no frame has loaded yet. The second one is the largest
+/// single document too.
+const MAX_STAGED: usize = 24;
+const MAX_STAGED_BYTES: usize = 32 * 1024 * 1024;
 
 /// HTML documents staged by the UI for preview frames, keyed by frame token.
 #[derive(Default)]
@@ -57,8 +67,33 @@ pub struct PreviewStore {
 
 #[derive(Default)]
 struct PreviewInner {
-    docs: HashMap<String, String>,
+    docs: HashMap<String, Staged>,
     order: VecDeque<String>,
+}
+
+struct Staged {
+    html: String,
+    /// A frame has loaded it.
+    served: bool,
+}
+
+impl PreviewInner {
+    /// Drop the oldest documents over the limits; the newest one always stays.
+    fn evict(&mut self) {
+        let mut bytes: usize = self.docs.values().map(|d| d.html.len()).sum();
+        loop {
+            let older = self.order.len().saturating_sub(1);
+            let over = |count, size| self.order.len() > count || bytes > size;
+            let victim = if over(MAX_PREVIEWS, MAX_PREVIEW_BYTES) {
+                self.order.iter().take(older).position(|t| self.docs.get(t).is_some_and(|d| d.served))
+            } else {
+                None
+            };
+            let victim = victim.or((older > 0 && over(MAX_STAGED, MAX_STAGED_BYTES)).then_some(0));
+            let Some(token) = victim.and_then(|i| self.order.remove(i)) else { return };
+            bytes -= self.docs.remove(&token).map_or(0, |d| d.html.len());
+        }
+    }
 }
 
 pub fn valid_token(token: &str) -> bool {
@@ -72,24 +107,25 @@ impl PreviewStore {
         if !valid_token(&token) {
             return Err("invalid preview token".into());
         }
-        if html.len() > MAX_PREVIEW_BYTES {
+        if html.len() > MAX_STAGED_BYTES {
             return Err("preview too large".into());
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.docs.insert(token.clone(), html).is_none() {
-            g.order.push_back(token);
+        if g.docs.insert(token.clone(), Staged { html, served: false }).is_some() {
+            g.order.retain(|t| *t != token);
         }
-        while g.order.len() > MAX_PREVIEWS {
-            if let Some(old) = g.order.pop_front() {
-                g.docs.remove(&old);
-            }
-        }
+        g.order.push_back(token);
+        g.evict();
         Ok(())
     }
 
     pub fn get(&self, token: &str) -> Option<String> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.docs.get(token).cloned()
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = g.docs.get_mut(token)?;
+        doc.served = true;
+        let html = doc.html.clone();
+        g.evict();
+        Some(html)
     }
 
     pub fn remove(&self, token: &str) {
@@ -104,7 +140,7 @@ impl PreviewStore {
 pub const NOTEFILE_BASE: &str = if cfg!(windows) { "http://notefile.localhost/" } else { "notefile://localhost/" };
 
 /// Most rendered Word documents whose images stay servable.
-const MAX_DOC_MEDIA: usize = 24;
+const MAX_DOC_MEDIA: usize = 8;
 
 /// Images of rendered Word documents: token -> (.docx path, zip entries its HTML uses).
 /// Images are read from the .docx on request instead of being held in memory.
@@ -180,8 +216,92 @@ fn not_found(msg: &str, origin: Option<&'static str>) -> Response<Cow<'static, [
     respond(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", msg.as_bytes().to_vec(), origin)
 }
 
+/// What a `Range` header asks of a file.
+#[derive(Debug, PartialEq)]
+enum ByteRange {
+    /// No (usable) range: send the whole file, as RFC 9110 allows for ranges we don't support.
+    Full,
+    /// Inclusive first and last byte.
+    Part(u64, u64),
+    Unsatisfiable,
+}
+
+/// Parse `bytes=a-b`, `bytes=a-` and `bytes=-n` for a file of `len` bytes. Multi-part ranges
+/// count as `Full`.
+fn parse_range(header: Option<&str>, len: u64) -> ByteRange {
+    let Some((first, last)) = header.and_then(|h| h.trim().strip_prefix("bytes=")).and_then(|s| s.split_once('-')) else {
+        return ByteRange::Full;
+    };
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(first) || !digits(last) {
+        return ByteRange::Full;
+    }
+    match (first.parse::<u64>().ok(), last.parse::<u64>().ok()) {
+        (Some(a), Some(b)) if a > b => ByteRange::Full,
+        (Some(a), _) if a >= len => ByteRange::Unsatisfiable,
+        (Some(a), b) => ByteRange::Part(a, b.unwrap_or(u64::MAX).min(len - 1)),
+        (None, Some(n)) if first.is_empty() => match n.min(len) {
+            0 => ByteRange::Unsatisfiable,
+            n => ByteRange::Part(len - n, len - 1),
+        },
+        _ => ByteRange::Full,
+    }
+}
+
+/// Answer a request with a `Range` header, reading only those bytes. None: send the whole file.
+fn serve_range(
+    abs: &Path,
+    range: Option<&str>,
+    mime: &str,
+    origin: Option<&'static str>,
+) -> Option<Response<Cow<'static, [u8]>>> {
+    range?;
+    let mut file = File::open(abs).ok()?;
+    let len = file.metadata().ok().filter(|m| m.is_file())?.len();
+    let (status, body, content_range) = match parse_range(range, len) {
+        ByteRange::Full => return None,
+        ByteRange::Unsatisfiable => (StatusCode::RANGE_NOT_SATISFIABLE, Vec::new(), format!("bytes */{len}")),
+        ByteRange::Part(first, last) => {
+            let mut buf = vec![0; usize::try_from(last - first + 1).ok()?];
+            file.seek(SeekFrom::Start(first)).ok()?;
+            file.read_exact(&mut buf).ok()?;
+            (StatusCode::PARTIAL_CONTENT, buf, format!("bytes {first}-{last}/{len}"))
+        }
+    };
+    let body_len = body.len();
+    let mut resp = respond(status, mime, body, origin);
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body_len));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(header::CONTENT_RANGE, HeaderValue::from_str(&content_range).ok()?);
+    // Lets the reader notice that the file changed between two ranges.
+    let (mtime, size) = library::stamp(abs)?;
+    headers.insert(header::ETAG, HeaderValue::from_str(&format!("\"{mtime:x}-{size:x}\"")).ok()?);
+    if origin.is_some() {
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("Accept-Ranges, Content-Length, Content-Range, ETag"),
+        );
+    }
+    Some(resp)
+}
+
+/// CORS preflight. The PDF viewer's `Range` header can need one; only the app's own origins pass.
+fn preflight(origin: Option<&'static str>) -> Response<Cow<'static, [u8]>> {
+    let mut resp = respond(StatusCode::NO_CONTENT, "text/plain", Vec::new(), origin);
+    if origin.is_some() {
+        let headers = resp.headers_mut();
+        headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET"));
+        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Range"));
+    }
+    resp
+}
+
 pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let origin = allowed_origin(req);
+    if req.method() == Method::OPTIONS {
+        return preflight(origin);
+    }
     let uri = req.uri();
     let path = percent_decode_str(uri.path()).decode_utf8_lossy().into_owned();
     let trimmed = path.trim_start_matches('/');
@@ -228,12 +348,10 @@ pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Cow<'static, 
     let render_md = query.split('&').any(|kv| kv == "render=md");
     let theme = if query.split('&').any(|kv| kv == "theme=dark") { "dark" } else { "light" };
 
-    let bytes = match std::fs::read(&abs) {
-        Ok(b) => b,
-        Err(_) => return not_found("file not found", origin),
-    };
+    let read = || std::fs::read(&abs);
 
     if render_md {
+        let Ok(bytes) = read() else { return not_found("file not found", origin) };
         let html = markdown::render(&String::from_utf8_lossy(&bytes));
         return respond(
             StatusCode::OK,
@@ -248,7 +366,14 @@ pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Cow<'static, 
         ("text", _) => format!("{mime}; charset=utf-8"),
         _ => mime.to_string(),
     };
-    respond(StatusCode::OK, &mime, bytes, origin)
+    let range = req.headers().get(header::RANGE).and_then(|v| v.to_str().ok());
+    if let Some(resp) = serve_range(&abs, range, &mime, origin) {
+        return resp;
+    }
+    let Ok(bytes) = read() else { return not_found("file not found", origin) };
+    let mut resp = respond(StatusCode::OK, &mime, bytes, origin);
+    resp.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    resp
 }
 
 #[cfg(test)]
@@ -266,15 +391,87 @@ mod tests {
     }
 
     #[test]
+    fn ranges() {
+        use ByteRange::*;
+        let p = |h: &str| parse_range(Some(h), 100);
+        assert_eq!(parse_range(None, 100), Full);
+        assert_eq!(p("bytes=0-9"), Part(0, 9));
+        assert_eq!(p("bytes=90-"), Part(90, 99));
+        assert_eq!(p("bytes=90-500"), Part(90, 99));
+        assert_eq!(p("bytes=-10"), Part(90, 99));
+        assert_eq!(p("bytes=-500"), Part(0, 99));
+        assert_eq!(p("bytes=100-"), Unsatisfiable);
+        assert_eq!(p("bytes=-0"), Unsatisfiable);
+        for bad in ["bytes=9-0", "bytes=0-1,5-6", "bytes=-", "bytes=a-b", "bytes=+1-2", "items=0-1", "bytes=5"] {
+            assert_eq!(p(bad), Full, "{bad}");
+        }
+        assert_eq!(parse_range(Some("bytes=0-0"), 0), Unsatisfiable);
+    }
+
+    #[test]
+    fn range_responses_read_only_that_part() {
+        let path = std::env::temp_dir().join(format!("notedeck-range-{}.pdf", std::process::id()));
+        std::fs::write(&path, b"0123456789").unwrap();
+        let shell = Some("tauri://localhost");
+        let r = serve_range(&path, Some("bytes=2-4"), "application/pdf", shell).unwrap();
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&r.body()[..], b"234");
+        assert_eq!(r.headers()[header::CONTENT_RANGE], "bytes 2-4/10");
+        assert_eq!(r.headers()[header::CONTENT_LENGTH], "3");
+        assert_eq!(r.headers()[header::ACCEPT_RANGES], "bytes");
+        assert!(r.headers().contains_key(header::ACCESS_CONTROL_EXPOSE_HEADERS));
+        let r = serve_range(&path, Some("bytes=10-"), "application/pdf", None).unwrap();
+        assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(r.headers()[header::CONTENT_RANGE], "bytes */10");
+        assert!(!r.headers().contains_key(header::ACCESS_CONTROL_EXPOSE_HEADERS));
+        assert!(!r.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(serve_range(&path, None, "application/pdf", shell).is_none());
+        let html = serve_range(&path, Some("bytes=0-1"), "text/html; charset=utf-8", None).unwrap();
+        assert_eq!(html.headers()[header::CONTENT_SECURITY_POLICY], NOTE_CSP);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn preflight_allows_ranges_for_the_shell_only() {
+        let ok = preflight(allowed_origin(&req_with_origin(Some("tauri://localhost"))));
+        assert_eq!(ok.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS], "Range");
+        for blocked in [None, Some("null"), Some("https://evil.example")] {
+            let r = preflight(allowed_origin(&req_with_origin(blocked)));
+            assert!(!r.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+            assert!(!r.headers().contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS));
+        }
+    }
+
+    #[test]
+    fn preview_store_keeps_staged_documents_until_loaded() {
+        let st = PreviewStore::default();
+        for i in 0..MAX_STAGED {
+            st.set(format!("nd-{i}"), "x".into()).unwrap();
+        }
+        for i in 0..MAX_STAGED {
+            assert!(st.get(&format!("nd-{i}")).is_some(), "document {i} was dropped before it was loaded");
+        }
+        assert_eq!(st.inner.lock().unwrap().docs.len(), MAX_PREVIEWS);
+        // Bytes: a big document is accepted, and goes once it was loaded and a newer one arrives.
+        let st = PreviewStore::default();
+        st.set("big".into(), "x".repeat(MAX_PREVIEW_BYTES + 1)).unwrap();
+        assert!(st.get("big").is_some());
+        assert!(st.get("big").is_some(), "the newest document stays");
+        st.set("next".into(), "x".into()).unwrap();
+        assert!(st.get("big").is_none());
+        assert!(st.set("huge".into(), "x".repeat(MAX_STAGED_BYTES + 1)).is_err());
+    }
+
+    #[test]
     fn preview_store_validates_tokens_and_evicts_oldest() {
         let st = PreviewStore::default();
         assert!(st.set("bad/token".into(), "x".into()).is_err());
         assert!(st.set(String::new(), "x".into()).is_err());
-        for i in 0..MAX_PREVIEWS + 3 {
+        for i in 0..MAX_STAGED + 3 {
             st.set(format!("nd-{i}"), format!("doc{i}")).unwrap();
         }
         assert!(st.get("nd-0").is_none());
-        assert_eq!(st.get(&format!("nd-{}", MAX_PREVIEWS + 2)).as_deref(), Some(&*format!("doc{}", MAX_PREVIEWS + 2)));
+        assert_eq!(st.get(&format!("nd-{}", MAX_STAGED + 2)).as_deref(), Some(&*format!("doc{}", MAX_STAGED + 2)));
         st.set("nd-5".into(), "new".into()).unwrap();
         assert_eq!(st.get("nd-5").as_deref(), Some("new"));
         st.remove("nd-5");

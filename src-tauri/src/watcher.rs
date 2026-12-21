@@ -10,22 +10,24 @@ use tauri::{AppHandle, Emitter};
 
 use crate::db;
 use crate::indexer;
-use crate::library::is_hidden;
+use crate::library::{is_ignored_dir, is_skipped};
 use crate::state::{to_rel, Db};
 
 pub struct WatchHandle {
     _debouncer: Debouncer<RecommendedWatcher>,
 }
 
-fn should_skip_name(name: &str) -> bool {
-    is_hidden(name) || name == "node_modules"
+/// `rel` is `abs` relative to the library root. A deleted `abs` can't be told apart from a file.
+fn should_skip(abs: &Path, rel: &str) -> bool {
+    let (parents, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    parents.split('/').any(is_ignored_dir) || is_skipped(abs, name)
 }
 
 fn collect_indexable_files(dir: &Path) -> Vec<PathBuf> {
     let walker = walkdir::WalkDir::new(dir)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !should_skip_name(&e.file_name().to_string_lossy()));
+        .filter_entry(|e| e.depth() == 0 || !is_skipped(e.path(), &e.file_name().to_string_lossy()));
     walker
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
@@ -40,7 +42,7 @@ pub fn watch(app: AppHandle, root_id: u32, root: PathBuf, db: Db) -> Option<Watc
         let mut changed = false;
         for ev in events {
             let Some(rel) = to_rel(&root_cb, &ev.path) else { continue };
-            if rel.is_empty() || rel.split('/').any(should_skip_name) || crate::meta_sync::is_adjacent_sidecar(&ev.path) {
+            if rel.is_empty() || should_skip(&ev.path, &rel) || crate::meta_sync::is_adjacent_sidecar(&ev.path) {
                 continue;
             }
             changed = true;
@@ -79,7 +81,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_hidden_and_node_modules() {
+    fn skips_hidden_and_ignored_folders() {
         let dir = temp_dir("filter");
         fs::write(dir.join("visible.md"), "ok").unwrap();
         fs::write(dir.join(".hidden.md"), "skip").unwrap();
@@ -93,17 +95,25 @@ mod tests {
         fs::create_dir_all(dir.join("sub/node_modules")).unwrap();
         fs::write(dir.join("sub/node_modules/dep.js"), "skip").unwrap();
 
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::write(dir.join("target/debug/notes.txt"), "skip").unwrap();
+        fs::write(dir.join("build"), "a file, not a folder").unwrap();
+
         let mut names: Vec<String> = collect_indexable_files(&dir)
             .into_iter()
             .map(|p| to_rel(&dir, &p).unwrap())
             .collect();
         names.sort();
 
-        assert_eq!(names, vec!["sub/keep.md", "visible.md"]);
-        assert!(should_skip_name(".hidden"));
-        assert!(should_skip_name("~$temp.docx"));
-        assert!(should_skip_name("node_modules"));
-        assert!(!should_skip_name("notes"));
+        assert_eq!(names, vec!["build", "sub/keep.md", "visible.md"]);
+        let skip = |rel: &str| should_skip(&dir.join(rel), rel);
+        assert!(skip(".hidden"));
+        assert!(skip("~$temp.docx"));
+        assert!(skip("node_modules"));
+        assert!(skip("target/debug/notes.txt"));
+        assert!(skip("sub/node_modules/gone.js"), "deleted files in ignored folders are skipped too");
+        assert!(!skip("build"));
+        assert!(!skip("notes"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -17,7 +17,7 @@ use notedeck_types::{
     NbKernelChoice, NbKernelStartResult, Node, Overview, PdfAnnotation, PdfLoc, PptxPreview, RenameResult,
     Rendered, ResolvedLink, Root, SearchResult, SheetCell, SheetEdit, SourceLoc, TabRef, WordStats,
 };
-use crate::{convert, db, docx, embeds, indexer, kernel, latex, links, markdown, meta_sync, notebook, pptx, protocol, pyenv, sheets, synctex, theme, views, watcher};
+use crate::{convert, db, docx, embeds, indexer, kernel, latex, links, markdown, mem, meta_sync, notebook, pptx, protocol, pyenv, sheets, synctex, theme, views, watcher};
 
 type R<T> = Result<T, String>;
 
@@ -39,6 +39,16 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> R<T> + Send + 'static) 
         .map_err(|err| format!("Background task failed: {err}"))?
 }
 
+/// `blocking` for work that parses whole documents: gives the freed memory back to the OS after it.
+async fn blocking_heavy<T: Send + 'static>(f: impl FnOnce() -> R<T> + Send + 'static) -> R<T> {
+    blocking(move || {
+        let res = f();
+        mem::trim_heap();
+        res
+    })
+    .await
+}
+
 /// Helper for `create_note`: only HTML-escape title for HTML documents.
 pub(crate) fn build_note_file(name: &str, kind: &str) -> (String, String) {
     let title = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
@@ -56,7 +66,7 @@ pub(crate) fn build_note_file(name: &str, kind: &str) -> (String, String) {
     (file_name, content)
 }
 
-/// Start the watcher and a background full index for a library.
+/// Start the watcher and queue a background full index for a library.
 pub fn activate_root(app: &AppHandle, root: &Root) {
     let state = app.state::<AppState>();
     let Ok(db) = state.db(root.id) else { return };
@@ -66,7 +76,7 @@ pub fn activate_root(app: &AppHandle, root: &Root) {
     let path = PathBuf::from(&root.path);
     let app2 = app.clone();
     let id = root.id;
-    std::thread::spawn(move || {
+    indexer::run_in_background(move || {
         indexer::index_root(&path, &db);
         let _ = app2.emit("index-done", id);
     });
@@ -301,7 +311,8 @@ pub fn open_file_path(app: AppHandle, state: State<AppState>, path: String) -> R
 }
 
 #[tauri::command]
-pub fn remove_root(state: State<AppState>, id: u32) -> R<()> {
+pub fn remove_root(state: State<AppState>, cache: State<Arc<sheets::SheetCache>>, id: u32) -> R<()> {
+    cache.clear(); // its books may belong to this library
     lock(&state.config).roots.retain(|r| r.id != id);
     state.drop_root(id);
     state.save_config()
@@ -586,7 +597,7 @@ pub async fn render_docx(
     let abs = state.resolve(root, &path)?;
     let token = format!("docx-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let (abs2, token2) = (abs.clone(), token.clone());
-    let rendered = blocking(move || docx::render(&abs2, &token2, protocol::NOTEFILE_BASE)).await?;
+    let rendered = blocking_heavy(move || docx::render(&abs2, &token2, protocol::NOTEFILE_BASE)).await?;
     media.set(token, abs, rendered.media);
     Ok(rendered.preview)
 }
@@ -604,7 +615,7 @@ pub async fn render_pptx(
     let abs = state.resolve(root, &path)?;
     let token = format!("pptx-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let (abs2, token2) = (abs.clone(), token.clone());
-    let rendered = blocking(move || pptx::render(&abs2, &token2, protocol::NOTEFILE_BASE)).await?;
+    let rendered = blocking_heavy(move || pptx::render(&abs2, &token2, protocol::NOTEFILE_BASE)).await?;
     media.set(token, abs, rendered.media);
     Ok(rendered.preview)
 }
@@ -629,7 +640,7 @@ pub async fn sheet_info(
 ) -> R<BookInfo> {
     let abs = state.resolve(root, &path)?;
     let cache = cache.inner().clone();
-    blocking(move || Ok(cache.get(&abs)?.info())).await
+    blocking_heavy(move || Ok(cache.get(&abs)?.info())).await
 }
 
 /// Non-empty cells of one rectangle of a sheet (row-major).
@@ -682,7 +693,7 @@ pub async fn write_sheet(
 ) -> R<()> {
     let abs = state.resolve(root, &path)?;
     let cache = cache.inner().clone();
-    blocking(move || {
+    blocking_heavy(move || {
         let res = sheets::write_sheet(&abs, &edits);
         // Drop the parsed copy even on failure: the file may be half written.
         cache.invalidate(&abs);
@@ -695,7 +706,7 @@ pub async fn write_sheet(
 pub async fn convert_to_pdf(state: State<'_, AppState>, root: u32, path: String) -> R<Response> {
     let abs = state.resolve(root, &path)?;
     let cache_dir = state.cache_dir.clone();
-    let bytes = blocking(move || {
+    let bytes = blocking_heavy(move || {
         let pdf = convert::to_pdf(&abs, &cache_dir)?;
         fs::read(pdf).map_err(e)
     })
@@ -1413,7 +1424,7 @@ pub fn reindex(app: AppHandle, state: State<AppState>, root: u32) -> R<()> {
     let path = state.root_path(root)?;
     let adjacent = state.adjacent_sidecars();
     let db = state.db(root)?;
-    std::thread::spawn(move || {
+    indexer::run_in_background(move || {
         {
             let mut conn = lock(&db);
             if db::is_meta_empty(&conn) {

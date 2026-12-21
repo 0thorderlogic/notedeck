@@ -11,6 +11,7 @@ mod latex;
 mod library;
 mod links;
 mod markdown;
+mod mem;
 mod meta_sync;
 mod notebook;
 mod protocol;
@@ -48,6 +49,10 @@ fn main() {
                 if std::path::Path::new(&root.path).is_dir() {
                     commands::activate_root(app.handle(), &root);
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.with_webview(|webview| tune_webkit(&webview.inner()));
             }
             #[cfg(debug_assertions)]
             debug_eval_hook(app.handle().clone());
@@ -237,6 +242,21 @@ fn main() {
             handle.state::<kernel::KernelManager>().shutdown_all();
         }
     });
+}
+
+/// The UI is one local page, so WebKit's browsing caches (page and resource caches sized for the
+/// web, back/forward snapshots) only cost memory.
+#[cfg(target_os = "linux")]
+fn tune_webkit(webview: &webkit2gtk::WebView) {
+    use webkit2gtk::{CacheModel, SettingsExt, WebContextExt, WebViewExt};
+    if let Some(context) = webview.context() {
+        context.set_cache_model(CacheModel::DocumentViewer);
+    }
+    // `set_enable_offline_web_application_cache` is not called: WebKitGTK dropped that cache in 2.44
+    // and the setter now only prints a warning.
+    if let Some(settings) = WebViewExt::settings(webview) {
+        settings.set_enable_page_cache(false);
+    }
 }
 
 /// Prints a message from the UI to stdout (used by the dev test hook).

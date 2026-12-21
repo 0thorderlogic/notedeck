@@ -34,6 +34,9 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
+         PRAGMA cache_size=-4000;
+         PRAGMA temp_store=FILE;
+         PRAGMA wal_autocheckpoint=500;
          CREATE TABLE IF NOT EXISTS files(
              id INTEGER PRIMARY KEY,
              path TEXT NOT NULL UNIQUE,
