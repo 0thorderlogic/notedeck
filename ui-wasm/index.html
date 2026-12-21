@@ -10,12 +10,8 @@
   <link data-trunk rel="copy-file" href="../ui/frame-bridge.js">
   <link data-trunk rel="copy-file" href="../ui/icon.png">
   <link data-trunk rel="rust" data-wasm-opt="z">
-  <link rel="stylesheet" href="vendor/pdfjs/pdf_viewer.css">
-  <link rel="stylesheet" href="vendor/katex/katex.inline.css">
-  <link rel="stylesheet" href="vendor/editor-bundle.css">
+  <!-- The editor, KaTeX and pdf.js are loaded on first use (`ensureEditorLoaded` in editor_glue.js, `loadPdfJs` in pdf_glue.js). -->
   <link rel="stylesheet" href="app.css">
-  <script src="vendor/katex/katex.min.js"></script>
-  <script src="vendor/editor-bundle.js"></script>
 </head>
 <body></body>
 </html>

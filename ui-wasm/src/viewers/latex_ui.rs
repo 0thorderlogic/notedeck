@@ -67,15 +67,22 @@ pub async fn confirm_box(title: &str, message: &str, ok_label: &str) -> bool {
             crate::util::esc(&ok_label)
         ));
         let key_slot: Rc<std::cell::RefCell<Option<Closure<dyn FnMut(web_sys::KeyboardEvent)>>>> = Rc::new(Default::default());
+        // The modal's other listeners, kept until it closes.
+        let listeners: Rc<std::cell::RefCell<Vec<Box<dyn std::any::Any>>>> = Rc::new(Default::default());
         let finish = {
             let backdrop = backdrop.clone();
             let key_slot = key_slot.clone();
+            let listeners = listeners.clone();
             let resolve = resolve.clone();
             Rc::new(move |ok: bool| {
                 backdrop.remove();
-                if let Some(cb) = key_slot.borrow_mut().take() {
+                let key = key_slot.borrow_mut().take();
+                if let Some(cb) = &key {
                     let _ = document().remove_event_listener_with_callback_and_bool("keydown", cb.as_ref().unchecked_ref(), true);
                 }
+                // One of these closures is the caller, so free them on a later tick.
+                let done = std::mem::take(&mut *listeners.borrow_mut());
+                wasm_bindgen_futures::spawn_local(async move { drop((key, done)) });
                 let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(ok));
             })
         };
@@ -98,13 +105,13 @@ pub async fn confirm_box(title: &str, message: &str, ok_label: &str) -> bool {
                 f(true);
             });
             let _ = form.add_event_listener_with_callback("submit", submit.as_ref().unchecked_ref());
-            submit.forget();
+            listeners.borrow_mut().push(Box::new(submit));
         }
         if let Ok(Some(cancel)) = backdrop.query_selector("button[type=button]") {
             let f = finish.clone();
             let click = Closure::<dyn FnMut()>::new(move || f(false));
             let _ = cancel.add_event_listener_with_callback("click", click.as_ref().unchecked_ref());
-            click.forget();
+            listeners.borrow_mut().push(Box::new(click));
         }
         {
             let f = finish.clone();
@@ -115,7 +122,7 @@ pub async fn confirm_box(title: &str, message: &str, ok_label: &str) -> bool {
                 }
             });
             let _ = backdrop.add_event_listener_with_callback("mousedown", down.as_ref().unchecked_ref());
-            down.forget();
+            listeners.borrow_mut().push(Box::new(down));
         }
         let root = doc.get_element_by_id("modal-root").or_else(|| doc.body().map(|b| b.unchecked_into()));
         if let Some(root) = root {

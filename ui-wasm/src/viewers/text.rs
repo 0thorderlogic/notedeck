@@ -15,7 +15,7 @@ use wasm_bindgen::JsCast;
 use web_sys::Element;
 
 use super::common::DomFinder;
-use super::editor_bridge::{EditorCallbacks, EditorConfig, EditorHandle};
+use super::editor_bridge::{EditorCallbacks, ensure_editor_loaded, EditorConfig, EditorHandle};
 use super::text_util::{read_text, word_stats, write_text, Debounce, Local};
 use super::{FindCount, LocalFuture, ViewerApi, ViewerCtx};
 use crate::tauri::invoke;
@@ -265,6 +265,10 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
                         return;
                     }
                 };
+                if let Err(e) = ensure_editor_loaded(false).await {
+                    (ctx.set_status)(format!("Editor failed to load: {e}"));
+                    return;
+                }
                 if destroyed.get() {
                     return;
                 }

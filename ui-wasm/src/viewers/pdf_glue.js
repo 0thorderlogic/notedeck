@@ -4,6 +4,8 @@
 //
 // The app CSP forbids eval, so pdf.js is loaded as plain ES modules from vendor/pdfjs/.
 
+import { loadCss } from "./editor_glue.js";
+
 let mods = null;
 
 function assetBase() {
@@ -14,7 +16,7 @@ export function loadPdfJs() {
   if (!mods) {
     mods = (async () => {
       const base = assetBase();
-      const lib = await import(base + "pdf.min.mjs");
+      const [lib] = await Promise.all([import(base + "pdf.min.mjs"), loadCss("vendor/pdfjs/pdf_viewer.css")]);
       lib.GlobalWorkerOptions.workerSrc = base + "pdf.worker.min.mjs";
       globalThis.pdfjsLib = lib; // required by pdf_viewer.mjs
       const viewer = await import(base + "pdf_viewer.mjs");
@@ -31,6 +33,57 @@ const mk = (html) => {
   return t.content.firstElementChild;
 };
 
+/** Bytes per request when a PDF is read by URL. */
+const RANGE_CHUNK = 65536;
+/** Largest page canvas (64 MB of pixels); pdf.js scales the bitmap of bigger pages up with CSS. */
+const MAX_CANVAS_PIXELS = 16_777_216;
+
+async function fetchRange(url, begin, end) {
+  const r = await fetch(url, { headers: { Range: `bytes=${begin}-${end - 1}` }, cache: "no-store" });
+  if (!r.ok) throw new Error((await r.text().catch(() => "")) || `HTTP ${r.status}`);
+  const data = new Uint8Array(await r.arrayBuffer());
+  const total = r.status === 206 ? Number(/\/(\d+)$/.exec(r.headers.get("Content-Range") || "")?.[1]) : data.length;
+  if (!total) throw new Error("the file is empty or cannot be read in parts");
+  return { data, total, etag: r.headers.get("ETag") };
+}
+
+/**
+ * getDocument source reading `url` in ranges, on demand. pdf.js can't do this from the URL alone:
+ * it sends `Range` only to http(s) (not `notefile:`), and even there starts with a request for the
+ * whole file, which the protocol handler would have to read into memory.
+ * `onChanged` is called once when the file on disk is no longer the one that was opened.
+ */
+async function rangeSource(lib, url, onChanged) {
+  const first = await fetchRange(url, 0, RANGE_CHUNK);
+  if (first.data.length >= first.total) return { data: first.data };
+  const range = new lib.PDFDataRangeTransport(first.total, first.data);
+  let stopped = false;
+  range.abort = () => { stopped = true; };
+  range.requestDataRange = async (begin, end) => {
+    for (let tries = 0; !stopped; tries++) {
+      try {
+        const part = await fetchRange(url, begin, Math.min(end, first.total));
+        if (stopped) return;
+        if (part.etag === first.etag) {
+          range.onDataRange(begin, part.data);
+        } else {
+          stopped = true;
+          onChanged();
+        }
+        return;
+      } catch (e) {
+        if (tries >= 3) {
+          console.warn("PDF range request failed", e);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    }
+  };
+  // Streaming must be off for disableAutoFetch to work; there is no stream here anyway.
+  return { range, rangeChunkSize: RANGE_CHUNK, disableAutoFetch: true, disableStream: true };
+}
+
 // FindState.PENDING in pdf.js
 const FIND_PENDING = 3;
 
@@ -38,7 +91,8 @@ const FIND_PENDING = 3;
  * One viewer inside `area` (a position:relative element). `cb` holds Rust callbacks:
  *   onDoc(numPages), onPage(n), onScale(presetValue, scale), onFind(current, total)
  * `reload(bytes)` renders the new document behind the current one and swaps when it is
- * drawn, keeping zoom and scroll position (used by the LaTeX preview).
+ * drawn, keeping zoom and scroll position (used by the LaTeX preview). `reloadUrl(url)` reads
+ * the file in ranges and frees the current document first, so two are never in memory.
  */
 export class PdfCore {
   constructor(area, cb) {
@@ -56,9 +110,9 @@ export class PdfCore {
     const eventBus = new V.EventBus();
     const linkService = new V.PDFLinkService({ eventBus, externalLinkTarget: V.LinkTarget.BLANK });
     const findController = new V.PDFFindController({ eventBus, linkService });
-    const pdfViewer = new V.PDFViewer({ container, eventBus, linkService, findController, removePageBorders: false });
+    const pdfViewer = new V.PDFViewer({ container, eventBus, linkService, findController, removePageBorders: false, maxCanvasPixels: MAX_CANVAS_PIXELS });
     linkService.setViewer(pdfViewer);
-    const b = { container, eventBus, linkService, findController, pdfViewer, doc: null, scaleValue: null, scroll: null, ready: null };
+    const b = { container, eventBus, linkService, findController, pdfViewer, task: null, doc: null, scaleValue: null, scroll: null, ready: null };
     eventBus.on("pagesinit", () => {
       pdfViewer.currentScaleValue = b.scaleValue || "page-width";
       if (b.scroll) {
@@ -78,22 +132,55 @@ export class PdfCore {
     return b;
   }
 
-  async openDoc(lib, b, bytes) {
+  async openDoc(lib, b, source) {
     const base = assetBase();
-    const task = lib.getDocument({ data: bytes, cMapUrl: base + "cmaps/", cMapPacked: true, standardFontDataUrl: base + "standard_fonts/", isEvalSupported: false });
-    b.doc = await task.promise;
+    b.task = lib.getDocument({ ...source, cMapUrl: base + "cmaps/", cMapPacked: true, standardFontDataUrl: base + "standard_fonts/", isEvalSupported: false });
+    b.doc = await b.task.promise;
     b.pdfViewer.setDocument(b.doc);
     b.linkService.setDocument(b.doc, null);
   }
 
   disposeBundle(b) {
-    try { b.pdfViewer.cleanup?.(); } catch { /* ignore */ }
-    b.doc?.destroy();
+    const canvases = [...b.container.querySelectorAll("canvas")];
+    try {
+      // A find still reading page texts trips over a controller that was reset under it. Left
+      // alone, it stops by itself once the document is destroyed.
+      b.pdfViewer.findController = null;
+      b.pdfViewer.setDocument(null); // cancels rendering
+      b.linkService.setDocument(null, null);
+      b.pdfViewer.cleanup();
+    } catch { /* ignore */ }
+    b.task?.destroy().catch(() => {});
+    // WebKit keeps a removed canvas's bitmap until the next GC; an empty canvas has none.
+    for (const c of canvases) c.width = c.height = 0;
     b.container.remove();
   }
 
   /** Resolves with the page count, or 0 when a newer reload (or destroy) superseded this one. */
-  async reload(bytes) {
+  reload(bytes) {
+    return this.open(async () => ({ data: bytes }), false);
+  }
+
+  /** `reload` for a library file, read in ranges from its notefile URL. */
+  reloadUrl(url) {
+    return this.open((lib, b) => rangeSource(lib, url, () => { if (this.cur === b) this.fileChanged(url, b); }), true);
+  }
+
+  /** The open file was replaced on disk: open the new one, waiting for a slow writer. */
+  async fileChanged(url, b) {
+    for (let tries = 0; tries < 5; tries++) {
+      await new Promise((r) => setTimeout(r, 500));
+      if (this.destroyed || (this.cur && this.cur !== b)) return;
+      try {
+        await this.reloadUrl(url);
+        return;
+      } catch (e) {
+        console.warn("PDF reload failed", e);
+      }
+    }
+  }
+
+  async open(getSource, disposeFirst) {
     const { lib, viewer: V } = await loadPdfJs();
     if (this.destroyed) return 0;
     const seq = ++this.reloadSeq;
@@ -102,11 +189,19 @@ export class PdfCore {
     if (this.cur) {
       b.scaleValue = this.cur.pdfViewer.currentScaleValue;
       b.scroll = { top: this.cur.container.scrollTop, left: this.cur.container.scrollLeft };
+      this.view = { scaleValue: b.scaleValue, scroll: b.scroll };
+      if (disposeFirst) {
+        const old = this.cur;
+        this.cur = null;
+        this.disposeBundle(old);
+      }
+    } else if (this.view) {
+      Object.assign(b, this.view); // a reload that failed left no document to copy from
     }
     const ready = new Promise((r) => { b.ready = r; });
     const drawn = new Promise((r) => b.eventBus.on("pagerendered", r));
     try {
-      await this.openDoc(lib, b, bytes);
+      await this.openDoc(lib, b, await getSource(lib, b));
       await ready;
       await Promise.race([drawn, new Promise((r) => setTimeout(r, 600))]);
     } catch (e) {

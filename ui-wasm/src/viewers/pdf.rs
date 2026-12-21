@@ -1,7 +1,7 @@
 //! PDF viewer on pdf.js (viewers.js `pdfView`, `loadPdfJs`). OWNER: pdf-latex agent.
 //!
 //! PUBLIC API (fixed: the documents agent's office/pptx views and the LaTeX editor use it):
-//! - `PdfFileView(ctx)`: a library .pdf file (reads it with `read_bytes`).
+//! - `PdfFileView(ctx)`: a library .pdf file (read in ranges from its `notefile:` URL).
 //! - `PdfPane(ctx, bytes, note)`: PDF from bytes with the full toolbar (page nav, zoom, find),
 //!   registering its `ViewerApi` through `ctx.register`. `note` is the badge text
 //!   (e.g. "LibreOffice preview"). Used for LibreOffice conversions and pptx high fidelity.
@@ -38,6 +38,8 @@ extern "C" {
     fn new(area: &web_sys::Element, cb: &JsValue) -> PdfCore;
     #[wasm_bindgen(method, js_name = reload)]
     fn reload_promise(this: &PdfCore, bytes: &js_sys::Uint8Array) -> js_sys::Promise;
+    #[wasm_bindgen(method, js_name = reloadUrl)]
+    fn reload_url_promise(this: &PdfCore, url: &str) -> js_sys::Promise;
     #[wasm_bindgen(method, js_name = numPages)]
     fn num_pages(this: &PdfCore) -> u32;
     #[wasm_bindgen(method, js_name = setPage)]
@@ -187,11 +189,21 @@ impl PdfHandle {
     /// Render `bytes` behind the current document and swap when drawn, keeping zoom and scroll.
     /// Ok(None) when a newer reload superseded this one.
     pub async fn reload(&self, bytes: &js_sys::Uint8Array) -> Result<Option<u32>, String> {
+        self.open(|core| core.reload_promise(bytes)).await
+    }
+
+    /// Like `reload`, but pdf.js reads the parts it needs from `url`, and the current document is
+    /// freed before the new one is opened.
+    pub async fn reload_url(&self, url: &str) -> Result<Option<u32>, String> {
+        self.open(|core| core.reload_url_promise(url)).await
+    }
+
+    async fn open(&self, start: impl FnOnce(&PdfCore) -> js_sys::Promise) -> Result<Option<u32>, String> {
         self.wait_core().await?;
         let promise = {
             let core = self.0.core.borrow();
             let Some(core) = core.as_ref() else { return Err("closed".into()) };
-            core.reload_promise(bytes)
+            start(core)
         };
         let v = JsFuture::from(promise).await.map_err(|e| js_err(&e))?;
         let n = v.as_f64().unwrap_or(0.0) as u32;
@@ -660,14 +672,18 @@ pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
     {
         let (handle, ctx, refresh_hl) = (handle.clone(), ctx.clone(), refresh_hl.clone());
         spawn_local(async move {
-            let bytes = match read_bytes(ctx.root, &ctx.path).await {
-                Ok(b) => b,
-                Err(e) => {
-                    handle.set_placeholder(&e);
-                    return;
-                }
-            };
-            match handle.reload(&bytes).await {
+            let mut res = handle.reload_url(&crate::util::file_url(ctx.root, &ctx.path, "")).await;
+            if res.is_err() && !handle.0.destroyed.get() {
+                // The webview refused the range requests, or the PDF is damaged: try the whole file.
+                res = match read_bytes(ctx.root, &ctx.path).await {
+                    Ok(bytes) => handle.reload(&bytes).await,
+                    Err(e) => {
+                        handle.set_placeholder(&e);
+                        return;
+                    }
+                };
+            }
+            match res {
                 Ok(Some(n)) => {
                     (ctx.set_status)(pages_status(n));
                     refresh_hl();
