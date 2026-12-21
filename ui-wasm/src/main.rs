@@ -11,6 +11,7 @@ mod dialogs;
 mod findbar;
 mod folder;
 mod folder_views;
+mod git_panel;
 mod graph;
 mod keys;
 mod nav;

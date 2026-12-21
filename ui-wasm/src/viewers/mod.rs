@@ -84,6 +84,8 @@ pub struct ViewerCtx {
     pub has_libreoffice: bool,
     /// Autosave enabled in settings (viewers may debounce their own work with it).
     pub autosave: bool,
+    /// The file is in an SSH library: text editors join live co-editing.
+    pub remote: bool,
     pub register: Cb<ViewerApi>,
     pub on_dirty: Cb<bool>,
     pub on_stats: Cb<WordStats>,

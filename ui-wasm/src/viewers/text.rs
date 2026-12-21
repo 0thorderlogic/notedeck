@@ -281,6 +281,7 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
                     wrap: false,
                     read_only: false,
                     theme: ctx.theme.get_untracked(),
+                    collab: ctx.remote.then(|| (ctx.root, p.clone())),
                 };
 
                 let (orig_c, ctx_c, ref_c, sdb_c, adb_c, path_c) = (

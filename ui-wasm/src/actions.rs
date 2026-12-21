@@ -127,6 +127,12 @@ impl Store {
             }).danger());
         } else {
             items.push(CtxItem::sep());
+            let is_remote = self.config.with_untracked(|c| c.roots.iter().any(|x| x.id == r && x.path.starts_with("ssh://")));
+            if is_remote {
+                items.push(CtxItem::new("Enter SSH password\u{2026}", "server", move || {
+                    spawn(async move { self.ask_ssh_password(r, None).await });
+                }));
+            }
             items.push(CtxItem::new("Rename library\u{2026}", "edit", move || {
                 spawn(async move {
                     let Some(n) = prompt_text("Rename library", "Display name", &self.root_name(r)).await else { return };
@@ -162,6 +168,58 @@ impl Store {
                 self.refresh_all().await;
                 toast(format!("Added library \u{201c}{}\u{201d} \u{2014} indexing in the background", r.name), "info");
                 self.open_entry(r.id, "", None).await;
+            }
+            Err(e) => toast_err(e),
+        }
+    }
+
+    /// Add a folder on another computer over SSH (`user@host:/path`).
+    pub async fn add_remote_root(self) {
+        let mut spec = ModalSpec::new("Open folder over SSH");
+        spec.message = "Enter the folder as <code>user@host:/path/to/folder</code> (or <code>ssh://user@host:port/path</code>). \
+            NoteDeck uses your <code>ssh</code> setup: keys, ssh-agent and <code>~/.ssh/config</code> hosts. \
+            Leave the password empty to log in with keys; a password is kept only until NoteDeck quits. \
+            Files stay on the server, and everyone who opens the same folder edits Markdown, LaTeX and text files together live."
+            .into();
+        spec.fields = vec![Field::text("spec", "Location", ""), Field::password("password", "Password (optional)")];
+        spec.buttons = vec![Btn::cancel(), Btn::primary("Connect", "ok")];
+        let Some(res) = modal(spec).await else { return };
+        let loc = res.text("spec").trim().to_string();
+        if loc.is_empty() {
+            return;
+        }
+        let password = res.text("password");
+        let password = (!password.is_empty()).then_some(password);
+        toast(format!("Connecting to {loc}\u{2026}"), "info");
+        match invoke::<_, Root>("add_remote_root", &json!({"spec": loc, "password": password})).await {
+            Ok(r) => {
+                self.refresh_all().await;
+                toast(format!("Added \u{201c}{}\u{201d}", r.name), "info");
+                self.open_entry(r.id, "", None).await;
+            }
+            Err(e) => toast_err(e),
+        }
+    }
+
+    /// Ask for the SSH password of library `root` and connect with it.
+    pub async fn ask_ssh_password(self, root: u32, why: Option<String>) {
+        let name = self.root_name(root);
+        let mut spec = ModalSpec::new(&format!("SSH password for \u{201c}{name}\u{201d}"));
+        spec.message = match why {
+            Some(w) => format!("{}<br><br>The password is kept only until NoteDeck quits.", crate::util::esc(&w)),
+            None => "The password is kept only until NoteDeck quits.".into(),
+        };
+        spec.fields = vec![Field::password("password", "Password")];
+        spec.buttons = vec![Btn::cancel(), Btn::primary("Connect", "ok")];
+        let Some(res) = modal(spec).await else { return };
+        let password = res.text("password");
+        if password.is_empty() {
+            return;
+        }
+        match invoke_unit("remote_set_password", &json!({"root": root, "password": password})).await {
+            Ok(()) => {
+                toast(format!("Connected to \u{201c}{name}\u{201d}"), "info");
+                self.load_tree(root).await;
             }
             Err(e) => toast_err(e),
         }

@@ -77,6 +77,8 @@ pub struct EditorConfig {
     pub wrap: bool,
     pub read_only: bool,
     pub theme: String,
+    /// (library, path): edit live together with others who have the file open.
+    pub collab: Option<(u32, String)>,
 }
 
 impl Default for EditorConfig {
@@ -89,6 +91,7 @@ impl Default for EditorConfig {
             wrap: true,
             read_only: false,
             theme: "dark".into(),
+            collab: None,
         }
     }
 }
@@ -122,6 +125,12 @@ impl EditorHandle {
         set("wrap", JsValue::from_bool(cfg.wrap));
         set("readOnly", JsValue::from_bool(cfg.read_only));
         set("theme", JsValue::from_str(&cfg.theme));
+        if let Some((root, path)) = cfg.collab {
+            let c = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&c, &JsValue::from_str("root"), &JsValue::from_f64(root as f64));
+            let _ = js_sys::Reflect::set(&c, &JsValue::from_str("path"), &JsValue::from_str(&path));
+            set("collab", c.into());
+        }
 
         let mut keep: Vec<Box<dyn Any>> = Vec::new();
 

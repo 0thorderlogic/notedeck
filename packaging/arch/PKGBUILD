@@ -1,0 +1,70 @@
+# Builds NoteDeck from this source checkout (not from a release tarball), for local testing:
+#   cd packaging/arch && makepkg -si
+# Needs: a Rust toolchain (rustup) with the wasm32-unknown-unknown target (plus
+# x86_64- and aarch64-unknown-linux-musl for the live-collaboration relay), and Trunk
+# (`cargo install trunk --version 0.22.2 --locked`). Pick a toolchain with NOTEDECK_TOOLCHAIN,
+# e.g. `NOTEDECK_TOOLCHAIN=1.98.0 makepkg -si`.
+pkgname=notedeck-local
+pkgver=0.3.0.r44
+pkgrel=1
+pkgdesc="Notes library for Markdown, HTML, LaTeX, PDF, Office and Jupyter files (local build)"
+arch=('x86_64')
+url="https://github.com/snehangshu2002/notedeck"
+license=('MIT')
+depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3' 'openssl' 'hicolor-icon-theme')
+makedepends=('cargo')
+optdepends=(
+  'openssh: libraries on other computers (SSH) and live co-editing'
+  'git: source control panel'
+  'python: Jupyter kernels'
+  'libreoffice-fresh: .doc, .odt, .rtf, .ppt, .odp and high-fidelity slides'
+  'texlive-basic: LaTeX compiles (or tectonic)'
+  'tectonic: LaTeX compiles'
+)
+provides=('notedeck')
+conflicts=('notedeck')
+options=('!lto' '!debug')
+
+_root="$(realpath "${startdir}/../..")"
+
+pkgver() {
+  local v
+  v=$(sed -n 's/^version = "\(.*\)"/\1/p' "${_root}/src-tauri/Cargo.toml" | head -1)
+  local rev
+  rev=$(git -C "${_root}" rev-list --count HEAD 2>/dev/null || echo 0)
+  printf '%s.r%s' "$v" "$rev"
+}
+
+build() {
+  export RUSTUP_TOOLCHAIN="${NOTEDECK_TOOLCHAIN:-stable}"
+  export CARGO_TARGET_DIR="${srcdir}/target"
+  # `cargo install` puts Trunk in ~/.cargo/bin, which is often not on PATH.
+  export PATH="${PATH}:${CARGO_HOME:-$HOME/.cargo}/bin"
+  command -v trunk >/dev/null || { echo "Trunk is missing: cargo install trunk --version 0.22.2 --locked"; return 1; }
+  cd "${_root}/ui-wasm"
+  # Writes ui-wasm/dist, which tauri.conf.json embeds into the binary.
+  trunk build --release
+  cd "${_root}/src-tauri"
+  cargo build --release --locked
+}
+
+package() {
+  install -Dm755 "${srcdir}/target/release/notedeck" "${pkgdir}/usr/bin/notedeck"
+  local icons="${_root}/src-tauri/icons"
+  install -Dm644 "${icons}/32x32.png" "${pkgdir}/usr/share/icons/hicolor/32x32/apps/notedeck.png"
+  install -Dm644 "${icons}/64x64.png" "${pkgdir}/usr/share/icons/hicolor/64x64/apps/notedeck.png"
+  install -Dm644 "${icons}/128x128.png" "${pkgdir}/usr/share/icons/hicolor/128x128/apps/notedeck.png"
+  install -Dm644 "${icons}/128x128@2x.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/notedeck.png"
+  install -Dm644 /dev/stdin "${pkgdir}/usr/share/applications/notedeck.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=NoteDeck
+Comment=Notes library for Markdown, HTML, LaTeX, PDF and Office files
+Exec=notedeck
+Icon=notedeck
+Terminal=false
+Categories=Office;Utility;
+StartupWMClass=notedeck
+DESKTOP
+  install -Dm644 "${_root}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

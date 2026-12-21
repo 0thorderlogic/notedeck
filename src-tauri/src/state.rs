@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use tauri::{AppHandle, Manager};
 
 use crate::db;
+use crate::remote::{self, RemoteLib, RemoteSpec};
 use crate::watcher::WatchHandle;
 
 pub type Db = Arc<Mutex<Connection>>;
@@ -21,6 +22,14 @@ pub struct AppState {
     pub cache_dir: PathBuf,
     dbs: Mutex<HashMap<u32, Db>>,
     pub watchers: Mutex<HashMap<u32, WatchHandle>>,
+    remotes: Mutex<HashMap<u32, Arc<RemoteLib>>>,
+}
+
+/// Where a library lives.
+#[derive(Clone)]
+pub enum Loc {
+    Local(PathBuf),
+    Remote(Arc<RemoteLib>),
 }
 
 impl AppState {
@@ -40,6 +49,7 @@ impl AppState {
             cache_dir,
             dbs: Mutex::new(HashMap::new()),
             watchers: Mutex::new(HashMap::new()),
+            remotes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -53,15 +63,64 @@ impl AppState {
         self.config.lock().unwrap_or_else(|e| e.into_inner()).roots.clone()
     }
 
-    pub fn root_path(&self, id: u32) -> Result<PathBuf, String> {
+    fn root_string(&self, id: u32) -> Result<String, String> {
         self.config
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .roots
             .iter()
             .find(|r| r.id == id)
-            .map(|r| PathBuf::from(&r.path))
+            .map(|r| r.path.clone())
             .ok_or_else(|| format!("Unknown library #{id}"))
+    }
+
+    pub fn is_remote(&self, id: u32) -> bool {
+        self.root_string(id).map(|p| remote::is_remote(&p)).unwrap_or(false)
+    }
+
+    /// Folder of a local library. SSH libraries have none: features that only work on
+    /// local folders get this error instead of touching some unrelated local path.
+    pub fn root_path(&self, id: u32) -> Result<PathBuf, String> {
+        let p = self.root_string(id)?;
+        if remote::is_remote(&p) {
+            return Err("This isn't available for libraries opened over SSH yet".into());
+        }
+        Ok(PathBuf::from(p))
+    }
+
+    /// The SSH library `id`, if it is one (created on first use).
+    pub fn remote(&self, id: u32) -> Option<Arc<RemoteLib>> {
+        let p = self.root_string(id).ok()?;
+        if !remote::is_remote(&p) {
+            return None;
+        }
+        let mut g = self.remotes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = g.get(&id) {
+            return Some(r.clone());
+        }
+        let spec = RemoteSpec::parse(&p)?;
+        let lib = Arc::new(RemoteLib::new(id, spec, &self.cache_dir));
+        g.insert(id, lib.clone());
+        Some(lib)
+    }
+
+    pub fn loc(&self, id: u32) -> Result<Loc, String> {
+        if let Some(r) = self.remote(id) {
+            return Ok(Loc::Remote(r));
+        }
+        Ok(Loc::Local(self.root_path(id)?))
+    }
+
+    /// Local folder holding the library's `.notedeck` data (index, meta.json, companion
+    /// notes): the library itself, or a private folder in the cache for SSH libraries.
+    pub fn meta_root(&self, id: u32) -> Result<PathBuf, String> {
+        match self.loc(id)? {
+            Loc::Local(p) => Ok(p),
+            Loc::Remote(r) => {
+                std::fs::create_dir_all(&r.local).map_err(|e| e.to_string())?;
+                Ok(r.local.clone())
+            }
+        }
     }
 
     /// Join a library-relative path (always '/'-separated) onto the root,
@@ -80,8 +139,8 @@ impl AppState {
         if let Some(db) = dbs.get(&id) {
             return Ok(db.clone());
         }
-        let root = self.root_path(id)?;
-        let adjacent = self.adjacent_sidecars();
+        let root = self.meta_root(id)?;
+        let adjacent = self.adjacent_sidecars() && !self.is_remote(id);
         let conn = db::open_with_sidecars(&root, adjacent).map_err(|e| format!("Cannot open index: {e}"))?;
         let db = Arc::new(Mutex::new(conn));
         dbs.insert(id, db.clone());
@@ -91,6 +150,51 @@ impl AppState {
     pub fn drop_root(&self, id: u32) {
         self.dbs.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         self.watchers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        if let Some(r) = self.remotes.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+            r.stop();
+            let _ = std::fs::remove_dir_all(&r.local);
+        }
+    }
+}
+
+impl Loc {
+    /// A local file holding `rel`: the file itself, or a copy fetched from the server.
+    /// May use the network: call it off the main thread.
+    pub fn local_file(&self, rel: &str) -> Result<PathBuf, String> {
+        match self {
+            Loc::Local(root) => safe_join(root, rel),
+            Loc::Remote(r) => r.stage(rel),
+        }
+    }
+
+    /// After changing the file `local_file` returned, send it back to the server.
+    pub fn commit(&self, rel: &str, local: &Path) -> Result<(), String> {
+        match self {
+            Loc::Local(_) => Ok(()),
+            Loc::Remote(r) => r.upload(rel, local),
+        }
+    }
+
+    /// Folder that plays the library root for tools that need local files (LaTeX, kernels).
+    pub fn work_root(&self) -> PathBuf {
+        match self {
+            Loc::Local(root) => root.clone(),
+            Loc::Remote(r) => r.files_dir(),
+        }
+    }
+
+    pub fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+        match self {
+            Loc::Local(root) => std::fs::read(safe_join(root, rel)?).map_err(|e| e.to_string()),
+            Loc::Remote(r) => r.read(rel),
+        }
+    }
+
+    pub fn write(&self, rel: &str, data: &[u8]) -> Result<(), String> {
+        match self {
+            Loc::Local(root) => std::fs::write(safe_join(root, rel)?, data).map_err(|e| e.to_string()),
+            Loc::Remote(r) => r.write(rel, data),
+        }
     }
 }
 

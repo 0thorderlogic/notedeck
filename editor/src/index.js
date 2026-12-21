@@ -66,6 +66,7 @@ import {
   setLivePreviewModeEffect,
 } from './live-preview.js';
 import { slashCommandSource } from './slash-menu.js';
+import { startCollab } from './collab.js';
 import {
   createWikilinkClickExtension,
   createWikilinkSource,
@@ -262,6 +263,9 @@ export function create(container, options = {}) {
   const wrapCompartment = new Compartment();
   const gutterCompartment = new Compartment();
   const autocompleteCompartment = new Compartment();
+  const collabCompartment = new Compartment();
+  const historyCompartment = new Compartment();
+  const readOnlyCompartment = new Compartment();
 
   const wikilinkSource = createWikilinkSource(() => callbacks.onQueryLinks);
 
@@ -389,7 +393,8 @@ export function create(container, options = {}) {
     doc: typeof options.value === 'string' ? options.value : '',
     extensions: [
       customKeymap,
-      history(),
+      historyCompartment.of(history()),
+      collabCompartment.of([]),
       drawSelection(),
       highlightActiveLine(),
       bracketMatching(),
@@ -407,7 +412,7 @@ export function create(container, options = {}) {
       createSelectionBubbleExtension(() => currentMode),
       createWikilinkClickExtension(() => callbacks.onOpenLink, () => currentMode),
       revealLineField,
-      EditorState.readOnly.of(Boolean(options.readOnly)),
+      readOnlyCompartment.of(EditorState.readOnly.of(Boolean(options.readOnly))),
       EditorView.editable.of(!options.readOnly),
       updateListener,
       domEvents,
@@ -423,6 +428,23 @@ export function create(container, options = {}) {
 
   const view = new EditorView({ state, parent: hostEl });
 
+  // Files of SSH libraries are edited together with everyone who has them open.
+  let collab = null;
+  if (options.collab && !options.readOnly) {
+    try {
+      collab = startCollab(view, {
+        root: options.collab.root,
+        path: options.collab.path,
+        compartment: collabCompartment,
+        historyCompartment,
+        readOnlyCompartment,
+        hostEl,
+      });
+    } catch (e) {
+      console.warn('collaboration unavailable', e);
+    }
+  }
+
   const handle = {
     getValue() {
       return view.state.doc.toString();
@@ -437,8 +459,18 @@ export function create(container, options = {}) {
       const clampedAnchor = Math.min(curSel.anchor, next.length);
       const clampedHead = Math.min(curSel.head, next.length);
 
+      // Replace only the part that changed (keeps others' cursors in place when collaborating).
+      let start = 0;
+      const max = Math.min(current.length, next.length);
+      while (start < max && current.charCodeAt(start) === next.charCodeAt(start)) start++;
+      let endCur = current.length;
+      let endNext = next.length;
+      while (endCur > start && endNext > start && current.charCodeAt(endCur - 1) === next.charCodeAt(endNext - 1)) {
+        endCur--;
+        endNext--;
+      }
       view.dispatch({
-        changes: { from: 0, to: current.length, insert: next },
+        changes: { from: start, to: endCur, insert: next.slice(start, endNext) },
         selection: preserveCursor
           ? EditorSelection.single(clampedAnchor, clampedHead)
           : EditorSelection.single(0),
@@ -496,6 +528,7 @@ export function create(container, options = {}) {
     destroy() {
       if (statsTimer) clearTimeout(statsTimer);
       if (revealTimer) clearTimeout(revealTimer);
+      if (collab) collab.destroy();
       view.destroy();
       if (hostEl.parentNode) {
         hostEl.parentNode.removeChild(hostEl);

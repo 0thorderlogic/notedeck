@@ -15,6 +15,10 @@ mod meta_sync;
 mod notebook;
 mod protocol;
 mod pyenv;
+mod remote;
+mod sftp;
+mod collab;
+mod git;
 mod docx;
 mod pptx;
 mod sheets;
@@ -26,7 +30,23 @@ mod watcher;
 
 use tauri::Manager;
 
+/// When ssh needs a password it runs `SSH_ASKPASS` (this binary, see `sftp::SshTarget`),
+/// which prints the password NoteDeck put in ssh's environment and exits at once.
+fn askpass_main() {
+    if std::env::var_os(sftp::ASKPASS_FLAG).is_none() {
+        return;
+    }
+    match std::env::var(sftp::ASKPASS_SECRET) {
+        Ok(pw) => {
+            println!("{pw}");
+            std::process::exit(0)
+        }
+        Err(_) => std::process::exit(1),
+    }
+}
+
 fn main() {
+    askpass_main();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -44,8 +64,11 @@ fn main() {
             app.manage(std::sync::Arc::new(latex::LatexJobs::default()));
             app.manage(kernel::KernelManager::default());
             app.manage(pyenv::PyEnvState::default());
+            app.manage(collab::Collab::default());
+            app.manage(git::GitSync::default());
+            git::start_auto_sync(app.handle().clone());
             for root in roots {
-                if std::path::Path::new(&root.path).is_dir() {
+                if remote::is_remote(&root.path) || std::path::Path::new(&root.path).is_dir() {
                     commands::activate_root(app.handle(), &root);
                 }
             }
@@ -138,6 +161,23 @@ fn main() {
         commands::nb_env_setup,
         commands::nb_env_cancel,
         commands::nb_install,
+        commands::add_remote_root,
+        commands::remote_status,
+        commands::remote_set_password,
+        collab::collab_identity,
+        collab::collab_join,
+        collab::collab_send,
+        collab::collab_leave,
+        git::git_status,
+        git::git_diff,
+        git::git_stage,
+        git::git_unstage,
+        git::git_discard,
+        git::git_commit,
+        git::git_pull,
+        git::git_push,
+        git::git_init,
+        git::git_set_auto,
         commands::reindex,
         debug_log,
     ]);
@@ -226,6 +266,23 @@ fn main() {
         commands::nb_env_setup,
         commands::nb_env_cancel,
         commands::nb_install,
+        commands::add_remote_root,
+        commands::remote_status,
+        commands::remote_set_password,
+        collab::collab_identity,
+        collab::collab_join,
+        collab::collab_send,
+        collab::collab_leave,
+        git::git_status,
+        git::git_diff,
+        git::git_stage,
+        git::git_unstage,
+        git::git_discard,
+        git::git_commit,
+        git::git_pull,
+        git::git_push,
+        git::git_init,
+        git::git_set_auto,
         commands::reindex,
     ]);
 
@@ -235,6 +292,7 @@ fn main() {
     app.run(|handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             handle.state::<kernel::KernelManager>().shutdown_all();
+            handle.state::<collab::Collab>().shutdown();
         }
     });
 }

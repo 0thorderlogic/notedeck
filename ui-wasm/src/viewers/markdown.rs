@@ -580,6 +580,7 @@ pub fn MarkdownEditor(ctx: ViewerCtx) -> impl IntoView {
                     wrap: true,
                     read_only: false,
                     theme: ctx.theme.get_untracked(),
+                    collab: ctx.remote.then(|| (ctx.root, p.clone())),
                 };
 
                 let st_chg = st.clone();

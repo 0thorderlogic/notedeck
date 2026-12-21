@@ -580,6 +580,7 @@ impl Ed {
             wrap: initial_wrap,
             read_only: false,
             theme: self.ctx.theme.get_untracked(),
+            collab: self.ctx.remote.then(|| (self.ctx.root, self.st.borrow().path.clone())),
         };
 
         let me_chg = self.clone();

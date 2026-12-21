@@ -10,7 +10,7 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::library::{self, check_name, move_path, unique_path};
-use crate::state::{to_rel, AppState};
+use crate::state::{to_rel, AppState, Loc};
 use notedeck_types::{
     Backlink, BookInfo, CompileResult, Config, CustomTheme, DocxPreview, EmbedContent, EngineInfo, Entry,
     ExportResult, FolderViewResult, GraphData, LatexTableRefreshResult, LinkTarget, MatchLocation, Meta, NbEnvStatus,
@@ -60,6 +60,10 @@ pub(crate) fn build_note_file(name: &str, kind: &str) -> (String, String) {
 pub fn activate_root(app: &AppHandle, root: &Root) {
     let state = app.state::<AppState>();
     let Ok(db) = state.db(root.id) else { return };
+    if let Some(lib) = state.remote(root.id) {
+        crate::remote::start_poller(app.clone(), lib, db);
+        return;
+    }
     if let Some(h) = watcher::watch(app.clone(), root.id, PathBuf::from(&root.path), db.clone()) {
         lock(&state.watchers).insert(root.id, h);
     }
@@ -278,6 +282,67 @@ pub fn add_root(app: AppHandle, state: State<AppState>, path: String) -> R<Root>
     add_root_path(&app, &state, std::path::Path::new(&path))
 }
 
+/// Add a folder on another machine, given as `ssh://[user@]host[:port]/path` or
+/// `[user@]host:path`. Connects first, so a wrong host or path is reported right away.
+#[tauri::command]
+pub async fn add_remote_root(app: AppHandle, spec: String, password: Option<String>) -> R<Root> {
+    let spec = crate::remote::RemoteSpec::parse(&spec)
+        .ok_or("Write the location as user@host:/path/to/folder or ssh://user@host:port/path")?;
+    let cache = app.state::<AppState>().cache_dir.clone();
+    let probe = spec.clone();
+    let pw = password.clone();
+    blocking(move || {
+        // A throwaway library object just to check the connection and the folder.
+        let lib = crate::remote::RemoteLib::new(0, probe, &cache);
+        lib.set_password(pw);
+        lib.base().map(|_| ())
+    })
+    .await?;
+    let state = app.state::<AppState>();
+    let url = spec.url();
+    let root = {
+        let mut c = lock(&state.config);
+        if let Some(r) = c.roots.iter().find(|r| r.path == url) {
+            r.clone()
+        } else {
+            let root = Root { id: c.next_id, path: url, name: spec.default_name() };
+            c.next_id += 1;
+            c.roots.push(root.clone());
+            root
+        }
+    };
+    state.save_config()?;
+    // The password is kept in memory for this session only.
+    if let Some(lib) = state.remote(root.id) {
+        lib.set_password(password);
+    }
+    activate_root(&app, &root);
+    Ok(root)
+}
+
+/// Give the SSH password of a library (kept in memory until NoteDeck quits) and connect.
+#[tauri::command]
+pub async fn remote_set_password(app: AppHandle, root: u32, password: String) -> R<()> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let lib = state.remote(root).ok_or("Not an SSH library")?;
+        lib.set_password(Some(password));
+        if let Err(e) = lib.base().and_then(|_| lib.sftp().map(|_| ())) {
+            lib.set_password(None);
+            return Err(e);
+        }
+        let _ = app.emit("library-changed", root);
+        Ok(())
+    })
+    .await
+}
+
+/// Connection status of an SSH library: `None` when fine (or local), else the last error.
+#[tauri::command]
+pub fn remote_status(state: State<AppState>, root: u32) -> Option<String> {
+    state.remote(root).and_then(|r| r.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
 #[tauri::command]
 pub fn open_file_path(app: AppHandle, state: State<AppState>, path: String) -> R<(Root, String)> {
     let file_abs = fs::canonicalize(&path).map_err(|_| "File not found".to_string())?;
@@ -319,15 +384,17 @@ pub fn rename_root(state: State<AppState>, id: u32, name: String) -> R<()> {
 
 #[tauri::command]
 pub async fn list_tree(state: State<'_, AppState>, root: u32) -> R<Vec<Node>> {
-    let path = state.root_path(root)?;
-    blocking(move || Ok(library::tree(&path, &path, 0))).await
+    match state.loc(root)? {
+        Loc::Local(path) => blocking(move || Ok(library::tree(&path, &path, 0))).await,
+        Loc::Remote(lib) => blocking(move || lib.tree()).await,
+    }
 }
 
 #[tauri::command]
 pub async fn read_text(state: State<'_, AppState>, root: u32, path: String) -> R<String> {
-    let abs = state.resolve(root, &path)?;
+    let loc = state.loc(root)?;
     blocking(move || {
-        let bytes = fs::read(&abs).map_err(e)?;
+        let bytes = loc.read(&path)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     })
     .await
@@ -335,14 +402,14 @@ pub async fn read_text(state: State<'_, AppState>, root: u32, path: String) -> R
 
 #[tauri::command]
 pub async fn write_text(state: State<'_, AppState>, root: u32, path: String, content: String) -> R<()> {
-    let abs = state.resolve(root, &path)?;
-    blocking(move || fs::write(&abs, content).map_err(e)).await
+    let loc = state.loc(root)?;
+    blocking(move || loc.write(&path, content.as_bytes())).await
 }
 
 #[tauri::command]
 pub async fn read_bytes(state: State<'_, AppState>, root: u32, path: String) -> R<Response> {
-    let abs = state.resolve(root, &path)?;
-    let bytes = blocking(move || fs::read(&abs).map_err(e)).await?;
+    let loc = state.loc(root)?;
+    let bytes = blocking(move || loc.read(&path)).await?;
     Ok(Response::new(bytes))
 }
 
@@ -362,14 +429,30 @@ pub async fn write_bytes(state: State<'_, AppState>, request: Request<'_>) -> R<
     let path = percent_encoding::percent_decode_str(path)
         .decode_utf8_lossy()
         .into_owned();
-    let abs = state.resolve(root, &path)?;
+    let loc = state.loc(root)?;
     let owned = data.to_vec();
-    blocking(move || fs::write(abs, owned).map_err(e)).await
+    blocking(move || loc.write(&path, &owned)).await
+}
+
+fn join_rel(dir: &str, name: &str) -> String {
+    if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
 }
 
 #[tauri::command]
-pub fn create_folder(state: State<AppState>, root: u32, parent: String, name: String) -> R<String> {
+pub async fn create_folder(app: AppHandle, root: u32, parent: String, name: String) -> R<String> {
+    blocking(move || create_folder_sync(&app.state::<AppState>(), root, parent, name)).await
+}
+
+fn create_folder_sync(state: &AppState, root: u32, parent: String, name: String) -> R<String> {
     let name = check_name(&name)?;
+    if let Some(lib) = state.remote(root) {
+        let rel = join_rel(parent.trim_matches('/'), &name);
+        if lib.exists(&rel)? {
+            return Err(format!("“{name}” already exists"));
+        }
+        lib.mkdir(&rel)?;
+        return Ok(rel);
+    }
     let dir = state.resolve(root, &parent)?;
     let target = dir.join(&name);
     if target.exists() {
@@ -380,9 +463,18 @@ pub fn create_folder(state: State<AppState>, root: u32, parent: String, name: St
 }
 
 #[tauri::command]
-pub fn create_note(state: State<AppState>, root: u32, parent: String, name: String, kind: String) -> R<String> {
+pub async fn create_note(app: AppHandle, root: u32, parent: String, name: String, kind: String) -> R<String> {
+    blocking(move || create_note_sync(&app.state::<AppState>(), root, parent, name, kind)).await
+}
+
+fn create_note_sync(state: &AppState, root: u32, parent: String, name: String, kind: String) -> R<String> {
     let name = check_name(&name)?;
     let (file_name, content) = build_note_file(&name, &kind);
+    if let Some(lib) = state.remote(root) {
+        let rel = join_rel(parent.trim_matches('/'), &file_name);
+        lib.create(&rel, content.as_bytes())?;
+        return Ok(rel);
+    }
     let dir = state.resolve(root, &parent)?;
     let target = dir.join(&file_name);
     if target.exists() {
@@ -392,9 +484,34 @@ pub fn create_note(state: State<AppState>, root: u32, parent: String, name: Stri
     Ok(to_rel(&state.root_path(root)?, &target).unwrap_or_default())
 }
 
+/// Database and companion-note bookkeeping after an SSH library entry moved.
+fn remote_renamed(state: &AppState, root: u32, old: &str, new: &str) -> R<RenameResult> {
+    let meta_root = state.meta_root(root)?;
+    let db = state.db(root)?;
+    let mut conn = lock(&db);
+    db::rename_path(&mut conn, old, new).map_err(e)?;
+    let _ = meta_sync::sync_after_rename(&meta_root, &conn, old, new, false);
+    Ok(RenameResult { path: new.to_string(), updated_links: 0 })
+}
+
 #[tauri::command]
-pub fn rename_entry(state: State<AppState>, root: u32, path: String, new_name: String) -> R<RenameResult> {
+pub async fn rename_entry(app: AppHandle, root: u32, path: String, new_name: String) -> R<RenameResult> {
+    blocking(move || rename_entry_sync(&app.state::<AppState>(), root, path, new_name)).await
+}
+
+fn rename_entry_sync(state: &AppState, root: u32, path: String, new_name: String) -> R<RenameResult> {
     let name = check_name(&new_name)?;
+    if let Some(lib) = state.remote(root) {
+        if path.trim_matches('/').is_empty() {
+            return Err("Cannot rename library root".into());
+        }
+        let new_rel = join_rel(&parent_rel(&path), &name);
+        if new_rel == path {
+            return Ok(RenameResult { path, updated_links: 0 });
+        }
+        lib.rename(&path, &new_rel)?;
+        return remote_renamed(state, root, &path, &new_rel);
+    }
     let src = state.resolve(root, &path)?;
     let dst = src.parent().ok_or("Cannot rename library root")?.join(&name);
     if dst == src {
@@ -420,7 +537,11 @@ pub fn rename_entry(state: State<AppState>, root: u32, path: String, new_name: S
 }
 
 #[tauri::command]
-pub fn move_entry(state: State<AppState>, root: u32, path: String, dest_dir: String) -> R<RenameResult> {
+pub async fn move_entry(app: AppHandle, root: u32, path: String, dest_dir: String) -> R<RenameResult> {
+    blocking(move || move_entry_sync(&app.state::<AppState>(), root, path, dest_dir)).await
+}
+
+fn move_entry_sync(state: &AppState, root: u32, path: String, dest_dir: String) -> R<RenameResult> {
     if path.is_empty() {
         return Err("Cannot move library root".into());
     }
@@ -429,6 +550,12 @@ pub fn move_entry(state: State<AppState>, root: u32, path: String, dest_dir: Str
     }
     if parent_rel(&path) == dest_dir {
         return Ok(RenameResult { path, updated_links: 0 });
+    }
+    if let Some(lib) = state.remote(root) {
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let dst = lib.unique_rel(dest_dir.trim_matches('/'), &name)?;
+        lib.rename(&path, &dst)?;
+        return remote_renamed(state, root, &path, &dst);
     }
     let src = state.resolve(root, &path)?;
     let dir = state.resolve(root, &dest_dir)?;
@@ -451,14 +578,23 @@ pub fn move_entry(state: State<AppState>, root: u32, path: String, dest_dir: Str
 }
 
 #[tauri::command]
-pub fn trash_entry(state: State<AppState>, root: u32, path: String) -> R<()> {
+pub async fn trash_entry(app: AppHandle, root: u32, path: String) -> R<()> {
+    blocking(move || trash_entry_sync(&app.state::<AppState>(), root, path)).await
+}
+
+fn trash_entry_sync(state: &AppState, root: u32, path: String) -> R<()> {
     if path.is_empty() {
         return Err("Cannot delete library root".into());
     }
-    let abs = state.resolve(root, &path)?;
-    trash::delete(&abs).map_err(|err| format!("Could not move to trash: {err}"))?;
-    let root_path = state.root_path(root)?;
-    let adjacent = state.adjacent_sidecars();
+    match state.loc(root)? {
+        Loc::Remote(lib) => lib.trash(&path)?,
+        Loc::Local(_) => {
+            let abs = state.resolve(root, &path)?;
+            trash::delete(&abs).map_err(|err| format!("Could not move to trash: {err}"))?;
+        }
+    }
+    let root_path = state.meta_root(root)?;
+    let adjacent = state.adjacent_sidecars() && !state.is_remote(root);
     let db = state.db(root)?;
     let conn = lock(&db);
     let _ = db::remove_meta(&conn, &path);
@@ -476,6 +612,23 @@ pub async fn import_files(
     files: Vec<String>,
     mode: String,
 ) -> R<Vec<String>> {
+    if let Some(lib) = state.remote(root) {
+        return blocking(move || {
+            let mut out = Vec::new();
+            for f in files {
+                let src = PathBuf::from(&f);
+                let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+                let dst = lib.unique_rel(dest_dir.trim_matches('/'), &name)?;
+                upload_tree(&lib, &src, &dst).map_err(|err| format!("{f}: {err}"))?;
+                if mode == "move" {
+                    let _ = if src.is_dir() { fs::remove_dir_all(&src) } else { fs::remove_file(&src) };
+                }
+                out.push(dst);
+            }
+            Ok(out)
+        })
+        .await;
+    }
     let root_path = state.root_path(root)?;
     let dir = state.resolve(root, &dest_dir)?;
     let db = state.db(root)?;
@@ -531,9 +684,31 @@ pub async fn import_files(
     .await
 }
 
+/// Copy a local file or folder to the server (hidden entries inside folders skipped).
+fn upload_tree(lib: &crate::remote::RemoteLib, src: &std::path::Path, dst: &str) -> R<()> {
+    if src.is_dir() {
+        lib.mkdir(dst)?;
+        for entry in fs::read_dir(src).map_err(e)? {
+            let entry = entry.map_err(e)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if library::is_hidden(&name) {
+                continue;
+            }
+            upload_tree(lib, &entry.path(), &format!("{dst}/{name}"))?;
+        }
+        Ok(())
+    } else {
+        let data = fs::read(src).map_err(e)?;
+        lib.create(dst, &data)
+    }
+}
+
+/// Open with the system's default app. For SSH libraries this opens a fetched copy
+/// (changes made in the other app are not sent back).
 #[tauri::command]
-pub fn open_external(app: AppHandle, state: State<AppState>, root: u32, path: String) -> R<()> {
-    let abs = state.resolve(root, &path)?;
+pub async fn open_external(app: AppHandle, state: State<'_, AppState>, root: u32, path: String) -> R<()> {
+    let loc = state.loc(root)?;
+    let abs = blocking(move || loc.local_file(&path)).await?;
     app.opener()
         .open_path(abs.to_string_lossy(), None::<&str>)
         .map_err(e)
@@ -583,10 +758,15 @@ pub async fn render_docx(
     path: String,
 ) -> R<DocxPreview> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let abs = state.resolve(root, &path)?;
+    let loc = state.loc(root)?;
     let token = format!("docx-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let (abs2, token2) = (abs.clone(), token.clone());
-    let rendered = blocking(move || docx::render(&abs2, &token2, protocol::NOTEFILE_BASE)).await?;
+    let token2 = token.clone();
+    let (abs, rendered) = blocking(move || {
+        let abs = loc.local_file(&path)?;
+        let r = docx::render(&abs, &token2, protocol::NOTEFILE_BASE)?;
+        Ok((abs, r))
+    })
+    .await?;
     media.set(token, abs, rendered.media);
     Ok(rendered.preview)
 }
@@ -601,10 +781,15 @@ pub async fn render_pptx(
     path: String,
 ) -> R<PptxPreview> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let abs = state.resolve(root, &path)?;
+    let loc = state.loc(root)?;
     let token = format!("pptx-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let (abs2, token2) = (abs.clone(), token.clone());
-    let rendered = blocking(move || pptx::render(&abs2, &token2, protocol::NOTEFILE_BASE)).await?;
+    let token2 = token.clone();
+    let (abs, rendered) = blocking(move || {
+        let abs = loc.local_file(&path)?;
+        let r = pptx::render(&abs, &token2, protocol::NOTEFILE_BASE)?;
+        Ok((abs, r))
+    })
+    .await?;
     media.set(token, abs, rendered.media);
     Ok(rendered.preview)
 }
@@ -627,9 +812,9 @@ pub async fn sheet_info(
     root: u32,
     path: String,
 ) -> R<BookInfo> {
-    let abs = state.resolve(root, &path)?;
+    let loc = state.loc(root)?;
     let cache = cache.inner().clone();
-    blocking(move || Ok(cache.get(&abs)?.info())).await
+    blocking(move || Ok(cache.get(&loc.local_file(&path)?)?.info())).await
 }
 
 /// Non-empty cells of one rectangle of a sheet (row-major).
@@ -646,10 +831,10 @@ pub async fn read_sheet_window(
     col_start: usize,
     col_count: usize,
 ) -> R<Vec<SheetCell>> {
-    let abs = state.resolve(root, &path)?;
+    let loc = state.loc(root)?;
     let cache = cache.inner().clone();
     blocking(move || {
-        let book = cache.get(&abs)?;
+        let book = cache.get(&loc.local_file(&path)?)?;
         let rows = row_start..row_start.saturating_add(row_count.min(sheets::MAX_WINDOW_ROWS));
         let cols = col_start..col_start.saturating_add(col_count.min(sheets::MAX_WINDOW_COLS));
         Ok(book.sheet(sheet_index)?.window(rows, cols))
@@ -667,9 +852,9 @@ pub async fn search_sheet(
     sheet_index: usize,
     query: String,
 ) -> R<Vec<[usize; 2]>> {
-    let abs = state.resolve(root, &path)?;
+    let loc = state.loc(root)?;
     let cache = cache.inner().clone();
-    blocking(move || Ok(cache.get(&abs)?.sheet(sheet_index)?.search(&query, sheets::MAX_SEARCH_HITS))).await
+    blocking(move || Ok(cache.get(&loc.local_file(&path)?)?.sheet(sheet_index)?.search(&query, sheets::MAX_SEARCH_HITS))).await
 }
 
 #[tauri::command]
@@ -680,10 +865,11 @@ pub async fn write_sheet(
     path: String,
     edits: Vec<SheetEdit>,
 ) -> R<()> {
-    let abs = state.resolve(root, &path)?;
+    let loc = state.loc(root)?;
     let cache = cache.inner().clone();
     blocking(move || {
-        let res = sheets::write_sheet(&abs, &edits);
+        let abs = loc.local_file(&path)?;
+        let res = sheets::write_sheet(&abs, &edits).and_then(|_| loc.commit(&path, &abs));
         // Drop the parsed copy even on failure: the file may be half written.
         cache.invalidate(&abs);
         res
@@ -693,9 +879,10 @@ pub async fn write_sheet(
 
 #[tauri::command]
 pub async fn convert_to_pdf(state: State<'_, AppState>, root: u32, path: String) -> R<Response> {
-    let abs = state.resolve(root, &path)?;
+    let loc = state.loc(root)?;
     let cache_dir = state.cache_dir.clone();
     let bytes = blocking(move || {
+        let abs = loc.local_file(&path)?;
         let pdf = convert::to_pdf(&abs, &cache_dir)?;
         fs::read(pdf).map_err(e)
     })
@@ -721,11 +908,15 @@ pub async fn latex_compile(
     content: String,
     full: bool,
 ) -> R<CompileResult> {
-    let library_root = state.root_path(root)?.canonicalize().map_err(e)?;
+    let loc = state.loc(root)?;
     let cache_dir = state.cache_dir.clone();
     let engine = lock(&state.config).latex_engine.clone();
     let jobs = jobs.inner().clone();
     blocking(move || {
+        if let Loc::Remote(lib) = &loc {
+            stage_latex_project(lib, &path, &content)?;
+        }
+        let library_root = loc.work_root().canonicalize().map_err(e)?;
         latex::compile(
             &jobs,
             latex::CompileRequest {
@@ -739,6 +930,31 @@ pub async fn latex_compile(
         )
     })
     .await
+}
+
+/// Fetch what a LaTeX compile of an SSH library file needs: the folder of the file (and of
+/// its `% !TEX root` file), so `\input`, images and `.bib` files are found.
+fn stage_latex_project(lib: &crate::remote::RemoteLib, rel: &str, content: &str) -> R<()> {
+    const MAX_FILE: u64 = 64 * 1024 * 1024;
+    const MAX_TOTAL: u64 = 512 * 1024 * 1024;
+    lib.stage_dir(&parent_rel(rel), MAX_FILE, MAX_TOTAL)?;
+    if let Some(r) = latex::parse_magic(content).root.as_deref() {
+        if let Some(main) = latex::resolve_root_rel(rel, r) {
+            let dir = parent_rel(&main);
+            if dir != parent_rel(rel) {
+                lib.stage_dir(&dir, MAX_FILE, MAX_TOTAL)?;
+            }
+        }
+    }
+    // The editor buffer is compiled, but the file itself must exist for the compile.
+    let local = lib.staged_path(rel)?;
+    if !local.exists() {
+        if let Some(p) = local.parent() {
+            fs::create_dir_all(p).map_err(e)?;
+        }
+        fs::write(&local, content).map_err(e)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -773,6 +989,19 @@ pub async fn latex_export(state: State<'_, AppState>, root: u32, main: String, j
         Some((stem, _)) => format!("{stem}.pdf"),
         None => format!("{main}.pdf"),
     };
+    if let Some(lib) = state.remote(root) {
+        let rel = pdf_rel.clone();
+        let (exists, written) = blocking(move || {
+            let exists = lib.exists(&rel)?;
+            if exists && !overwrite {
+                return Ok((exists, false));
+            }
+            lib.write(&rel, &fs::read(pdf).map_err(e)?)?;
+            Ok((exists, true))
+        })
+        .await?;
+        return Ok(ExportResult { path: pdf_rel, exists, written });
+    }
     let target = state.resolve(root, &pdf_rel)?;
     let exists = target.exists();
     if exists && !overwrite {
@@ -786,7 +1015,10 @@ pub async fn latex_export(state: State<'_, AppState>, root: u32, main: String, j
 #[tauri::command]
 pub async fn latex_forward(state: State<'_, AppState>, root: u32, job: String, path: String, line: u32) -> R<Option<PdfLoc>> {
     let cache = state.cache_dir.clone();
-    let file = state.resolve(root, &path)?;
+    let file = match state.loc(root)? {
+        Loc::Remote(lib) => lib.staged_path(&path)?,
+        Loc::Local(_) => state.resolve(root, &path)?,
+    };
     blocking(move || {
         let (main_rel, build_tex, src_dir) = latex::job_meta(&cache, &job).ok_or("Compile the document first")?;
         let sync = synctex::load(&latex::output_synctex(&cache, &job)?)?;
@@ -800,7 +1032,7 @@ pub async fn latex_forward(state: State<'_, AppState>, root: u32, job: String, p
 #[tauri::command]
 pub async fn latex_inverse(state: State<'_, AppState>, root: u32, job: String, page: u32, x: f64, y: f64) -> R<Option<SourceLoc>> {
     let cache = state.cache_dir.clone();
-    let library_root = state.root_path(root)?;
+    let library_root = state.loc(root)?.work_root();
     blocking(move || {
         let (main_rel, build_tex, src_dir) = latex::job_meta(&cache, &job).ok_or("Compile the document first")?;
         let main_abs = crate::state::safe_join(&library_root, &main_rel)?;
@@ -872,8 +1104,9 @@ fn merge_search(names: Vec<(u32, library::NameMatch)>, mut hits: Vec<db::Hit>) -
 /// Page or line of a search result's first match, looked up when it is picked.
 #[tauri::command]
 pub async fn locate_match(state: State<'_, AppState>, root: u32, path: String, query: String) -> R<MatchLocation> {
-    let abs = state.resolve(root, &path)?;
+    let loc = state.loc(root)?;
     blocking(move || {
+        let abs = loc.local_file(&path)?;
         let terms: Vec<String> = db::parse_search_query(&query)
             .terms
             .iter()
@@ -890,10 +1123,10 @@ pub async fn locate_match(state: State<'_, AppState>, root: u32, path: String, q
 /// Supports facets: `ext:`, `tag:`, `folder:`, `in:note`, and `prop:key=value`.
 #[tauri::command]
 pub async fn search(state: State<'_, AppState>, query: String) -> R<Vec<SearchResult>> {
-    let targets: Vec<(u32, PathBuf, Option<crate::state::Db>)> = state
+    let targets: Vec<(u32, Option<Loc>, Option<crate::state::Db>)> = state
         .roots()
         .into_iter()
-        .map(|r| (r.id, PathBuf::from(&r.path), state.db(r.id).ok()))
+        .map(|r| (r.id, state.loc(r.id).ok(), state.db(r.id).ok()))
         .collect();
     blocking(move || {
         let parsed = db::parse_search_query(&query);
@@ -903,13 +1136,17 @@ pub async fn search(state: State<'_, AppState>, query: String) -> R<Vec<SearchRe
         let mut names = Vec::new();
         let mut hits = Vec::new();
         let name_terms: Vec<String> = parsed.terms.iter().map(|t| t.to_lowercase()).collect();
-        for (root_id, root_path, db) in targets {
+        for (root_id, loc, db) in targets {
             if !parsed.has_facets() && !name_terms.is_empty() {
-                names.extend(
-                    library::name_matches(&root_path, &name_terms, NAME_LIMIT)
-                        .into_iter()
-                        .map(|m| (root_id, m)),
-                );
+                let found = match &loc {
+                    Some(Loc::Local(root_path)) => library::name_matches(root_path, &name_terms, NAME_LIMIT),
+                    Some(Loc::Remote(lib)) => lib
+                        .tree()
+                        .map(|t| crate::remote::name_matches(&t, &name_terms, NAME_LIMIT))
+                        .unwrap_or_default(),
+                    None => vec![],
+                };
+                names.extend(found.into_iter().map(|m| (root_id, m)));
             }
             if let Some(db) = db {
                 let conn = lock(&db);
@@ -949,8 +1186,8 @@ pub async fn save_file_note(
     path: String,
     body: String,
 ) -> R<bool> {
-    let root_path = state.root_path(root)?;
-    let adjacent = state.adjacent_sidecars();
+    let root_path = state.meta_root(root)?;
+    let adjacent = state.adjacent_sidecars() && !state.is_remote(root);
     let db = state.db(root)?;
     blocking(move || {
         let mut conn = lock(&db);
@@ -963,7 +1200,7 @@ pub async fn save_file_note(
 
 #[tauri::command]
 pub fn set_tags(state: State<AppState>, root: u32, path: String, tags: Vec<String>) -> R<Vec<String>> {
-    let root_path = state.root_path(root)?;
+    let root_path = state.meta_root(root)?;
     let db = state.db(root)?;
     let conn = lock(&db);
     db::set_tags(&conn, &path, &tags).map_err(e)?;
@@ -973,7 +1210,7 @@ pub fn set_tags(state: State<AppState>, root: u32, path: String, tags: Vec<Strin
 
 #[tauri::command]
 pub fn toggle_favorite(state: State<AppState>, root: u32, path: String) -> R<bool> {
-    let root_path = state.root_path(root)?;
+    let root_path = state.meta_root(root)?;
     let db = state.db(root)?;
     let conn = lock(&db);
     let fav = db::toggle_favorite(&conn, &path).map_err(e)?;
@@ -989,6 +1226,17 @@ pub fn touch_recent(state: State<AppState>, root: u32, path: String) -> R<()> {
 }
 
 fn entry(state: &AppState, root: u32, path: String) -> Option<Entry> {
+    if let Some(lib) = state.remote(root) {
+        // Don't go to the network for every favorite: trust the index for SSH libraries.
+        crate::remote::rel_parts(&path).ok()?;
+        return Some(Entry {
+            root,
+            name: path.rsplit('/').next().unwrap_or(&path).to_string(),
+            kind: library::kind_of(std::path::Path::new(&path)).to_string(),
+            path,
+        })
+        .filter(|_| lib.id == root);
+    }
     let abs = state.resolve(root, &path).ok()?;
     if !abs.exists() {
         return None;
@@ -1060,7 +1308,7 @@ pub fn list_link_targets(state: State<AppState>, root: u32, query: String) -> R<
 
 #[tauri::command]
 pub fn get_backlinks(state: State<AppState>, root: u32, path: String) -> R<Vec<Backlink>> {
-    let root_path = state.root_path(root)?;
+    let root_path = state.loc(root)?.work_root();
     let db = state.db(root)?;
     let conn = lock(&db);
     links::get_backlinks(&conn, &root_path, &path)
@@ -1111,13 +1359,28 @@ pub fn query_folder_view(
 }
 
 #[tauri::command]
-pub fn update_note_property(
-    state: State<AppState>,
+pub async fn update_note_property(
+    app: AppHandle,
     root: u32,
     path: String,
     key: String,
     value: String,
 ) -> R<()> {
+    blocking(move || update_note_property_sync(&app.state::<AppState>(), root, path, key, value)).await
+}
+
+fn update_note_property_sync(state: &AppState, root: u32, path: String, key: String, value: String) -> R<()> {
+    if let Some(lib) = state.remote(root) {
+        // Edit the fetched copy, then send Markdown files (frontmatter) back.
+        let local = lib.stage(&path)?;
+        let db = state.db(root)?;
+        let conn = lock(&db);
+        views::update_note_property(&conn, &lib.files_dir(), &path, &key, &value, false)?;
+        if library::kind_of(&local) == "markdown" {
+            lib.upload(&path, &local)?;
+        }
+        return Ok(());
+    }
     let root_path = state.root_path(root)?;
     let adjacent = state.adjacent_sidecars();
     let db = state.db(root)?;
@@ -1126,16 +1389,30 @@ pub fn update_note_property(
 }
 
 #[tauri::command]
-pub fn resolve_embed(
-    state: State<AppState>,
+pub async fn resolve_embed(
+    app: AppHandle,
     root: u32,
     target: String,
     fragment: Option<String>,
 ) -> R<EmbedContent> {
-    let root_path = state.root_path(root)?;
-    let db = state.db(root)?;
-    let conn = lock(&db);
-    embeds::resolve_embed(&conn, &root_path, &target, fragment.as_deref())
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let loc = state.loc(root)?;
+        let db = state.db(root)?;
+        if let Loc::Remote(lib) = &loc {
+            // Fetch the embedded file first; embeds read it from the local copy.
+            let resolved = {
+                let conn = lock(&db);
+                links::resolve_link(&conn, "", &target).map(|r| r.path)
+            };
+            if let Some(p) = resolved {
+                let _ = lib.stage(&p);
+            }
+        }
+        let conn = lock(&db);
+        embeds::resolve_embed(&conn, &loc.work_root(), &target, fragment.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1163,12 +1440,16 @@ pub fn add_pdf_annotation(
 ) -> R<PdfAnnotation> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    let _ = state.resolve(root, &path)?;
+    if state.is_remote(root) {
+        crate::remote::rel_parts(&path)?;
+    } else {
+        let _ = state.resolve(root, &path)?;
+    }
     if page < 1 {
         return Err("Page must be >= 1".into());
     }
-    let root_path = state.root_path(root)?;
-    let adjacent = state.adjacent_sidecars();
+    let root_path = state.meta_root(root)?;
+    let adjacent = state.adjacent_sidecars() && !state.is_remote(root);
     let now = db::now();
     let ann = PdfAnnotation {
         id: format!("ann-{now}-{}", SEQ.fetch_add(1, Ordering::Relaxed)),
@@ -1195,8 +1476,8 @@ pub fn update_pdf_annotation(
     comment: String,
     color: String,
 ) -> R<PdfAnnotation> {
-    let root_path = state.root_path(root)?;
-    let adjacent = state.adjacent_sidecars();
+    let root_path = state.meta_root(root)?;
+    let adjacent = state.adjacent_sidecars() && !state.is_remote(root);
     let db = state.db(root)?;
     let conn = lock(&db);
     let mut ann = db::get_pdf_annotation_by_id(&conn, &id)
@@ -1212,8 +1493,8 @@ pub fn update_pdf_annotation(
 
 #[tauri::command]
 pub fn delete_pdf_annotation(state: State<AppState>, root: u32, id: String) -> R<()> {
-    let root_path = state.root_path(root)?;
-    let adjacent = state.adjacent_sidecars();
+    let root_path = state.meta_root(root)?;
+    let adjacent = state.adjacent_sidecars() && !state.is_remote(root);
     let db = state.db(root)?;
     let conn = lock(&db);
     let path = db::get_pdf_annotation_by_id(&conn, &id)
@@ -1227,34 +1508,47 @@ pub fn delete_pdf_annotation(state: State<AppState>, root: u32, id: String) -> R
 }
 
 #[tauri::command]
-pub fn sheet_range_to_latex(
-    state: State<AppState>,
+pub async fn sheet_range_to_latex(
+    state: State<'_, AppState>,
     root: u32,
     path: String,
     sheet: String,
     range: String,
 ) -> R<String> {
-    let abs = state.resolve(root, &path)?;
-    sheets::sheet_range_to_latex(&abs, &sheet, &range)
+    let loc = state.loc(root)?;
+    blocking(move || sheets::sheet_range_to_latex(&loc.local_file(&path)?, &sheet, &range)).await
 }
 
 #[tauri::command]
-pub fn refresh_latex_tables(
-    state: State<AppState>,
+pub async fn refresh_latex_tables(
+    state: State<'_, AppState>,
     root: u32,
     path: String,
 ) -> R<LatexTableRefreshResult> {
-    let root_path = state.root_path(root)?;
-    let _ = state.resolve(root, &path)?;
-    sheets::refresh_latex_tables(&root_path, &path)
+    match state.loc(root)? {
+        Loc::Local(root_path) => {
+            let _ = state.resolve(root, &path)?;
+            sheets::refresh_latex_tables(&root_path, &path)
+        }
+        Loc::Remote(lib) => blocking(move || {
+            // Work on fetched copies of the whole library's spreadsheets, then send the .tex back.
+            lib.stage_dir("", 64 * 1024 * 1024, 512 * 1024 * 1024)?;
+            let res = sheets::refresh_latex_tables(&lib.files_dir(), &path)?;
+            if res.updated_count > 0 {
+                lib.write(&path, res.content.as_bytes())?;
+            }
+            Ok(res)
+        })
+        .await,
+    }
 }
 
 // ------------------------------------------------------------------ Jupyter notebooks
 
 #[tauri::command]
 pub async fn nb_read(state: State<'_, AppState>, root: u32, path: String) -> R<serde_json::Value> {
-    let abs = state.resolve(root, &path)?;
-    blocking(move || notebook::load(&abs)).await
+    let loc = state.loc(root)?;
+    blocking(move || notebook::load(&loc.local_file(&path)?)).await
 }
 
 #[tauri::command]
@@ -1264,8 +1558,19 @@ pub async fn nb_write(
     path: String,
     notebook: serde_json::Value,
 ) -> R<()> {
-    let abs = state.resolve(root, &path)?;
-    blocking(move || notebook::save(&abs, notebook)).await
+    let loc = state.loc(root)?;
+    blocking(move || {
+        let abs = match &loc {
+            Loc::Remote(lib) => lib.staged_path(&path)?,
+            Loc::Local(_) => loc.local_file(&path)?,
+        };
+        if let Some(p) = abs.parent() {
+            fs::create_dir_all(p).map_err(e)?;
+        }
+        notebook::save(&abs, notebook)?;
+        loc.commit(&path, &abs)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1274,8 +1579,9 @@ pub async fn nb_kernels(
     root: u32,
     path: String,
 ) -> R<Vec<NbKernelChoice>> {
-    let abs = state.resolve(root, &path)?;
-    let lib_root = state.root_path(root)?;
+    let loc = state.loc(root)?;
+    let lib_root = loc.work_root();
+    let abs = blocking(move || loc.local_file(&path)).await?;
     let cache_dir = state.cache_dir.clone();
     Ok(kernel::kernel_choices(&abs, &lib_root, &cache_dir).await)
 }
@@ -1289,8 +1595,10 @@ pub async fn nb_start(
     path: String,
     choice_id: String,
 ) -> R<NbKernelStartResult> {
-    let abs = state.resolve(root, &path)?;
-    let lib_root = state.root_path(root)?;
+    let loc = state.loc(root)?;
+    let lib_root = loc.work_root();
+    // SSH libraries: the kernel runs on this computer, in the folder of the fetched copy.
+    let abs = blocking(move || loc.local_file(&path)).await?;
     let cache_dir = state.cache_dir.clone();
     kernels
         .start(app, &choice_id, &abs, &lib_root, &cache_dir)
@@ -1410,6 +1718,24 @@ pub async fn nb_install(
 
 #[tauri::command]
 pub fn reindex(app: AppHandle, state: State<AppState>, root: u32) -> R<()> {
+    if let Some(lib) = state.remote(root) {
+        let db = state.db(root)?;
+        std::thread::spawn(move || {
+            if let Ok(tree) = lib.tree() {
+                let mut flat = Vec::new();
+                crate::remote::flatten(&tree, &mut flat);
+                for n in flat.iter().filter(|n| !n.is_dir && n.size <= 4 * 1024 * 1024) {
+                    if matches!(n.kind.as_str(), "markdown" | "text" | "latex" | "html" | "notebook") {
+                        crate::remote::index_one(&lib, &db, &n.path);
+                    }
+                }
+                let mut conn = lock(&db);
+                indexer::resolve_all_links(&mut conn);
+            }
+            let _ = app.emit("index-done", root);
+        });
+        return Ok(());
+    }
     let path = state.root_path(root)?;
     let adjacent = state.adjacent_sidecars();
     let db = state.db(root)?;

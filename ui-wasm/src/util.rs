@@ -65,6 +65,8 @@ pub fn icon_paths(name: &str) -> &'static str {
         "split" => r##"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/>"##,
         "arrowLeft" => r##"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"##,
         "arrowRight" => r##"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"##,
+        "server" => r##"<rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><path d="M6 7h.01M6 17h.01"/>"##,
+        "git" => r##"<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M18 11.5c0 3-3 4-9.5 5"/>"##,
         "panelLeft" => r##"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>"##,
         "panelRight" => r##"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>"##,
         "note" => r##"<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/>"##,

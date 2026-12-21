@@ -585,3 +585,22 @@
   font-weight: 700;
   font-size: 12px;
 }
+
+/* Live collaboration: presence badges (top right) and remote cursor labels. */
+.nd-editor-host { position: relative; }
+.nd-collab-badge {
+  position: absolute; top: 6px; right: 14px; z-index: 20;
+  display: flex; align-items: center; gap: 4px; pointer-events: auto;
+  font: 600 11px/1 system-ui, sans-serif; opacity: 0.92;
+}
+.nd-collab-peer {
+  width: 22px; height: 22px; border-radius: 50%; color: #fff;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 10px; box-shadow: 0 0 0 2px var(--bg, #1e1e1e);
+}
+.nd-collab-label {
+  padding: 3px 7px; border-radius: 10px; background: rgba(70, 167, 88, 0.18); color: #46a758;
+}
+.nd-collab-badge[data-state="offline"] .nd-collab-label,
+.nd-collab-badge[data-state="connecting"] .nd-collab-label { background: rgba(140, 140, 140, 0.2); color: #999; }
+.cm-ySelectionInfo { font: 600 10px/1.2 system-ui, sans-serif; opacity: 1 !important; padding: 1px 4px; border-radius: 3px 3px 3px 0; }

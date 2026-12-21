@@ -220,17 +220,28 @@ pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Cow<'static, 
     };
     let rel = parts.next().unwrap_or("");
     let state = app.state::<AppState>();
-    let abs = match state.resolve(root_id, rel) {
-        Ok(p) => p,
-        Err(e) => return respond(StatusCode::FORBIDDEN, "text/plain", e.into_bytes(), origin),
-    };
     let query = uri.query().unwrap_or("");
     let render_md = query.split('&').any(|kv| kv == "render=md");
     let theme = if query.split('&').any(|kv| kv == "theme=dark") { "dark" } else { "light" };
 
-    let bytes = match std::fs::read(&abs) {
-        Ok(b) => b,
-        Err(_) => return not_found("file not found", origin),
+    // SSH libraries: read straight from the server (this runs on its own thread).
+    let (abs, bytes) = if let Some(lib) = state.remote(root_id) {
+        if let Err(e) = crate::remote::rel_parts(rel) {
+            return respond(StatusCode::FORBIDDEN, "text/plain", e.into_bytes(), origin);
+        }
+        match lib.read(rel) {
+            Ok(b) => (PathBuf::from(rel), b),
+            Err(_) => return not_found("file not found", origin),
+        }
+    } else {
+        let abs = match state.resolve(root_id, rel) {
+            Ok(p) => p,
+            Err(e) => return respond(StatusCode::FORBIDDEN, "text/plain", e.into_bytes(), origin),
+        };
+        match std::fs::read(&abs) {
+            Ok(b) => (abs, b),
+            Err(_) => return not_found("file not found", origin),
+        }
     };
 
     if render_md {

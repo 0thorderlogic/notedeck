@@ -1,0 +1,19 @@
+[package]
+name = "notedeck-relay"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "NoteDeck live-collaboration relay: runs on the server of an SSH library"
+
+# Built separately (static musl binaries) by src-tauri/build.rs and embedded into the app.
+[workspace]
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

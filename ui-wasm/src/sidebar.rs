@@ -198,6 +198,9 @@ pub fn Sidebar() -> impl IntoView {
                             <button id="btn-add-root" class="icon-btn small" title="Open folder (Ctrl+Shift+O)" on:click=move |_| spawn(async move { store.add_root().await })>
                                 {icon_view("folderOpen", "")}
                             </button>
+                            <button id="btn-add-remote" class="icon-btn small" title="Open folder over SSH" on:click=move |_| spawn(async move { store.add_remote_root().await })>
+                                {icon_view("server", "")}
+                            </button>
                         </span>
                     </h3>
                     <div id="trees" tabindex="0"
@@ -213,6 +216,7 @@ pub fn Sidebar() -> impl IntoView {
                         on:pointerdown=move |ev| drag_pointerdown(store, ev)
                     ><Trees/></div>
                 </section>
+                <crate::git_panel::GitPanel/>
             </div>
         </aside>
         <Resizer/>
@@ -346,6 +350,9 @@ fn Trees() -> impl IntoView {
                         </button>
                         <button class="btn small" id="side-open-file" on:click=move |_| spawn(async move { store.open_file().await })>
                             {icon_view("file", "")}" Open File\u{2026}"
+                        </button>
+                        <button class="btn small" id="side-add-remote" on:click=move |_| spawn(async move { store.add_remote_root().await })>
+                            {icon_view("server", "")}" Open over SSH\u{2026}"
                         </button>
                     </div>
                 </div>

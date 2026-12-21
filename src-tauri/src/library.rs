@@ -131,12 +131,17 @@ pub fn tree(root: &Path, dir: &Path, depth: usize) -> Vec<Node> {
             })
         })
         .collect();
+    sort_nodes(&mut nodes);
+    nodes
+}
+
+/// Folders first, then natural name order (as the sidebar shows them).
+pub fn sort_nodes(nodes: &mut [Node]) {
     nodes.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
             .then_with(|| natural_key(&a.name).cmp(&natural_key(&b.name)))
     });
-    nodes
 }
 
 #[derive(Debug, Eq, PartialEq)]

@@ -177,6 +177,9 @@ JSON themes are built in.
 | **Tags & favorites** | Manual and inline `#tags`, browse by tag, favorites and recent files. |
 | **Companion notes** | A Markdown note attached to any file (the *Notes* button), saved in `.notedeck/sidecars/` and included in search. |
 | **Live sync** | Changes made outside the app (other editors, sync tools) show up automatically. |
+| **SSH libraries** | Open a folder on another computer (`user@host:/path`, sidebar server icon) over SSH/SFTP, with your keys, ssh-agent and `~/.ssh/config`, or a password kept in memory for the session. Files stay on the server; nothing is mirrored. |
+| **Live co-editing** | In SSH libraries, everyone who opens the same Markdown, LaTeX or text file edits it together, with named cursors (from `git config user.name`). A small relay is copied to the server automatically (Linux x86_64/ARM64). |
+| **Source control** | Git panel in the sidebar: changes, diffs, stage/unstage, discard, commit, pull, push, and optional automatic pull/push (never automatic commits). Runs on the server for SSH libraries. |
 | **Interface** | Tabs, activity rail, command palette (`Ctrl+K`), outline, light, dark, system and custom JSON themes. |
 
 ## Keyboard shortcuts
@@ -218,7 +221,7 @@ Paths are stored relative to the library, so the folder can be moved or synced.
 ```bash
 sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32-unknown-unknown x86_64-unknown-linux-musl aarch64-unknown-linux-musl  # musl: collaboration relay
 cargo install tauri-cli --version "^2" --locked
 cargo install trunk --version 0.22.2 --locked
 ```
@@ -234,6 +237,10 @@ cargo tauri build --bundles deb,appimage    # installers in target/release/bundl
 cargo tauri dev                             # development build (rebuilds the UI first)
 # or, without the Tauri CLI: (cd ../ui-wasm && trunk build) && cargo run
 ```
+
+### Arch Linux / Manjaro (local package)
+
+`packaging/arch/PKGBUILD` builds a pacman package from the checkout: `cd packaging/arch && makepkg -si`.
 
 ### Windows
 

@@ -16,6 +16,11 @@ use crate::util::{
 };
 use crate::viewers::EDITABLE;
 
+thread_local! {
+    /// SSH libraries whose password was already asked for this session.
+    static ASKED_PASSWORD: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+}
+
 #[derive(Serialize)]
 struct RootArg {
     root: u32,
@@ -29,7 +34,19 @@ impl Store {
     // ============================================================== loading
 
     pub async fn load_tree(self, root: u32) {
-        let nodes = invoke::<_, Vec<Node>>("list_tree", &RootArg { root }).await.unwrap_or_default();
+        let nodes = match invoke::<_, Vec<Node>>("list_tree", &RootArg { root }).await {
+            Ok(n) => n,
+            Err(e) => {
+                // An SSH library that refused the login: ask for the password, once per session.
+                let remote = self.config.with_untracked(|c| c.roots.iter().any(|r| r.id == root && r.path.starts_with("ssh://")));
+                if remote && e.contains("Permission denied") && ASKED_PASSWORD.with(|s| s.borrow_mut().insert(root)) {
+                    leptos::task::spawn_local(self.ask_ssh_password(root, Some(e)));
+                } else if remote {
+                    self.status.set(e);
+                }
+                Vec::new()
+            }
+        };
         self.trees.update(|t| {
             t.insert(root, nodes);
         });
