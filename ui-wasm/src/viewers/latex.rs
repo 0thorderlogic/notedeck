@@ -418,7 +418,18 @@ impl Ed {
                 (j.job.clone(), j.main.clone())
             };
             let main = (!main.is_empty()).then_some(main);
-            match invoke::<_, u32>("latex_purge", &json!({ "root": me.ctx.root, "path": path, "main": main, "job": job })).await {
+            let files = match invoke::<_, Vec<String>>("latex_aux_files", &json!({ "root": me.ctx.root, "path": path, "main": main })).await {
+                Ok(f) => f,
+                Err(e) => return toast(&format!("Clean failed: {e}"), "error"),
+            };
+            if !files.is_empty() {
+                let msg = format!("These files will be permanently deleted: {}", files.join(", "));
+                if !crate::dialogs::confirm_box("Delete temporary files?", &msg, "Delete", true).await {
+                    return;
+                }
+            }
+            let args = json!({ "root": me.ctx.root, "path": path, "main": main, "job": job, "files": files });
+            match invoke::<_, u32>("latex_purge", &args).await {
                 Ok(0) => toast("Nothing to clean", "info"),
                 Ok(n) => toast(&format!("Removed {n} temporary file{}", if n == 1 { "" } else { "s" }), "info"),
                 Err(e) => toast(&format!("Clean failed: {e}"), "error"),
@@ -880,7 +891,7 @@ fn LatexEditorBody(ctx: ViewerCtx, text: String) -> impl IntoView {
                     >"Tables"</button>
                     <button
                         class="icon-btn tex-btn"
-                        title="Delete temporary files: NoteDeck's build cache and .aux, .log, .synctex.gz, .bbl… next to this file (sources and PDFs are kept)"
+                        title="Delete temporary files: NoteDeck's build cache and, after asking, .aux, .log, .synctex.gz… next to this file (sources, PDFs and .bbl are kept)"
                         on:click=move |_| e_purge.purge()
                     >"Clean"</button>
                     <button class="icon-btn" title="Show this line in the PDF (Ctrl+J)" inner_html=icon("arrowRight", "") on:click=move |_| e_sync.sync_to_pdf()></button>

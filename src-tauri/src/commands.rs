@@ -1,7 +1,7 @@
 //! Tauri commands called from the UI. All paths are (root id, '/'-relative path).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tauri::ipc::{InvokeBody, Request, Response};
@@ -986,8 +986,15 @@ fn stage_latex_project(lib: &crate::remote::RemoteLib, rel: &str, content: &str)
     Ok(())
 }
 
-/// "Clean": drop NoteDeck's build folder of `job` and the auxiliary files (`.aux`, `.log`,
-/// `.synctex.gz`, …) next to the `.tex` file and its root file. Sources and PDFs are kept.
+/// The auxiliary files "Clean" would delete, for the user to confirm.
+#[tauri::command]
+pub async fn latex_aux_files(state: State<'_, AppState>, root: u32, path: String, main: Option<String>) -> R<Vec<String>> {
+    let loc = state.loc(root)?;
+    blocking(move || existing_files(&loc, latex::aux_candidates(&path, main.as_deref()))).await
+}
+
+/// "Clean": drop NoteDeck's build folder of `job`, and those of `files` (what the user
+/// confirmed) that are auxiliary files of the `.tex` file or its root file.
 /// Returns how many files were removed.
 #[tauri::command]
 pub async fn latex_purge(
@@ -997,6 +1004,7 @@ pub async fn latex_purge(
     path: String,
     main: Option<String>,
     job: Option<String>,
+    files: Vec<String>,
 ) -> R<u32> {
     if let Some(j) = &job {
         jobs.cancel(j);
@@ -1012,32 +1020,42 @@ pub async fn latex_purge(
                 fs::remove_dir_all(&dir).map_err(e)?;
             }
         }
-        let mut sources = vec![path];
-        if let Some(m) = main.filter(|m| !sources.contains(m)) {
-            sources.push(m);
-        }
-        for src in sources {
-            for aux in latex::aux_files(&src) {
-                let gone = match &loc {
-                    Loc::Local(_) => match state_free_resolve(&loc, &aux) {
-                        Some(p) if p.is_file() => fs::remove_file(&p).is_ok(),
-                        _ => false,
-                    },
-                    Loc::Remote(lib) => lib.stat(&aux).ok().flatten().is_some_and(|a| !a.is_dir()) && lib.remove_file(&aux).is_ok(),
-                };
-                removed += gone as u32;
-            }
+        let confirmed = latex::confirmed_aux(latex::aux_candidates(&path, main.as_deref()), &files);
+        for aux in existing_files(&loc, confirmed)? {
+            let gone = match &loc {
+                Loc::Local(root) => local_file_no_link(root, &aux).is_some_and(|p| fs::remove_file(p).is_ok()),
+                Loc::Remote(lib) => lib.remove_file(&aux).is_ok(),
+            };
+            removed += gone as u32;
         }
         Ok(removed)
     })
     .await
 }
 
-fn state_free_resolve(loc: &Loc, rel: &str) -> Option<PathBuf> {
-    match loc {
-        Loc::Local(root) => crate::state::safe_join(root, rel).ok(),
-        Loc::Remote(_) => None,
+/// Those of `rels` that are files in the library now.
+fn existing_files(loc: &Loc, rels: Vec<String>) -> R<Vec<String>> {
+    let mut found = Vec::new();
+    for rel in rels {
+        let exists = match loc {
+            Loc::Local(root) => local_file_no_link(root, &rel).is_some(),
+            Loc::Remote(lib) => lib.stat(&rel)?.is_some_and(|a| !a.is_dir()),
+        };
+        if exists {
+            found.push(rel);
+        }
     }
+    Ok(found)
+}
+
+/// The regular file `rel` of the library at `root`. A link does not count: resolving it
+/// would delete its target, which is not the file the user was shown.
+fn local_file_no_link(root: &Path, rel: &str) -> Option<PathBuf> {
+    // The whole path is checked first: on Windows the last segment could itself leave the folder.
+    crate::state::safe_join(root, rel).ok()?;
+    let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let file = crate::state::safe_join(root, dir).ok()?.join(name);
+    file.symlink_metadata().is_ok_and(|m| m.is_file()).then_some(file)
 }
 
 #[tauri::command]
@@ -1699,6 +1717,11 @@ pub async fn nb_start(
 #[tauri::command]
 pub async fn open_tab_window(app: AppHandle, state: State<'_, AppState>, root: u32, path: String) -> R<()> {
     static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    // The relay sees all windows of one app as one client: two windows on a file would not
+    // sync, and leaving in one would leave for both.
+    if state.is_remote(root) {
+        return Err("Files of SSH libraries can't be opened in a separate window".into());
+    }
     state.resolve(root, &path)?;
     let label = format!("tab-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let open = serde_json::json!({ "label": label, "root": root, "path": path });

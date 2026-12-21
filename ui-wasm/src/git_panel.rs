@@ -127,6 +127,40 @@ pub fn GitPanel() -> impl IntoView {
         });
     };
 
+    // The commit button and Ctrl+Enter. The typed message is kept unless the commit happens.
+    let commit = move || {
+        let Some(r) = root.get_untracked() else { return };
+        let m = message.get_untracked();
+        if busy.get_untracked() || m.trim().is_empty() {
+            return;
+        }
+        let outside = status.with_untracked(|s| s.as_ref().map(|s| s.outside_staged.clone()).unwrap_or_default());
+        busy.set(true);
+        spawn_local(async move {
+            let include = !outside.is_empty();
+            // `confirm_box` escapes the message itself.
+            let question = format!(
+                "These files outside this library are staged and would be committed too: {}",
+                outside.join(", ")
+            );
+            if include && !confirm_box("Commit files outside this library?", &question, "Commit them too", false).await {
+                busy.set(false);
+                return;
+            }
+            match invoke::<_, String>("git_commit", &json!({"root": r, "message": m.clone(), "includeOutside": include})).await {
+                Ok(head) => {
+                    if message.get_untracked() == m {
+                        message.set(String::new());
+                    }
+                    toast(format!("Committed: {head}"), "info");
+                }
+                Err(e) => toast_err(e),
+            }
+            busy.set(false);
+            refresh();
+        });
+    };
+
     let show_diff = move |f: GitFile, staged: bool| {
         let Some(r) = root.get_untracked() else { return };
         spawn_local(async move {
@@ -164,7 +198,7 @@ pub fn GitPanel() -> impl IntoView {
                             let f = f2.clone();
                             let Some(r) = root.get_untracked() else { return };
                             spawn_local(async move {
-                                if confirm_box("Discard changes?", &format!("The unsaved-to-git changes to <b>{}</b> will be lost.", esc(&f.path)), "Discard", true).await {
+                                if confirm_box("Discard changes?", &format!("The unsaved-to-git changes to {} will be lost.", f.path), "Discard", true).await {
                                     run("Discard", "git_discard", json!({"root": r, "paths": [f.path]}));
                                 }
                             });
@@ -207,6 +241,7 @@ pub fn GitPanel() -> impl IntoView {
         };
         let auto = st.auto_sync;
         let last = st.last_sync.clone().map(|m| (m, st.last_sync_ok));
+        let n_outside = st.outside_staged.len();
         let n_staged = staged.len();
         let n_unstaged = unstaged.len();
         view! {
@@ -238,18 +273,17 @@ pub fn GitPanel() -> impl IntoView {
                 on:keydown=move |ev| {
                     if ev.key() == "Enter" && (ev.ctrl_key() || ev.meta_key()) {
                         ev.prevent_default();
-                        let m = message.get_untracked();
-                        message.set(String::new());
-                        run("Committed", "git_commit", json!({"root": r, "message": m}));
+                        commit();
                     }
                 }></textarea>
             <button class="btn small primary git-commit" disabled=move || busy.get() || message.with(|m| m.trim().is_empty())
                 title="Commits the staged files, or every change when nothing is staged"
-                on:click=move |_| {
-                    let m = message.get_untracked();
-                    message.set(String::new());
-                    run("Committed", "git_commit", json!({"root": r, "message": m}));
-                }>{if n_staged > 0 { format!("Commit {n_staged} staged") } else { "Commit all".to_string() }}</button>
+                on:click=move |_| commit()>{if n_staged > 0 { format!("Commit {n_staged} staged") } else { "Commit all".to_string() }}</button>
+            {(n_outside > 0).then(|| view! {
+                <p class="git-last muted">
+                    {format!("Also staged outside this library: {n_outside} file{}", if n_outside == 1 { "" } else { "s" })}
+                </p>
+            })}
             {(n_staged > 0).then(|| view! {
                 <h4 class="git-sub">"Staged "<small>{n_staged}</small>
                     <button class="icon-btn small" title="Unstage all" on:click=move |_| run("", "git_unstage", json!({"root": r, "paths": []}))>"\u{2212}"</button>

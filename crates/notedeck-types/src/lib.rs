@@ -118,6 +118,9 @@ pub struct GitStatus {
     pub behind: u32,
     pub has_remote: bool,
     pub files: Vec<GitFile>,
+    /// Repository-relative paths staged outside the library folder: a commit includes them.
+    #[serde(default)]
+    pub outside_staged: Vec<String>,
     pub auto_sync: bool,
     /// What the last automatic sync did, or why it failed.
     pub last_sync: Option<String>,
@@ -642,7 +645,7 @@ mod tests {
 
     #[test]
     fn config_round_trips_with_custom_themes() {
-        let json = r##"{"roots":[{"id":3,"path":"/home/u/notes","name":"notes"}],"next_id":4,"theme":"custom:sepia","font_size":15,"sidebar_width":290,"autosave":false,"default_editor_mode":"split","open_tabs":[{"root":3,"path":"a/b.md"}],"latex_engine":"xelatex","custom_themes":[{"id":"sepia","name":"Sepia","base":"light","colors":{"--bg":"#f6f1e7"},"font_ui":"\"IBM Plex Sans\"","font_mono":null,"radius":8}],"adjacent_sidecars":false}"##;
+        let json = r##"{"roots":[{"id":3,"path":"/home/u/notes","name":"notes"}],"next_id":4,"theme":"custom:sepia","font_size":15,"sidebar_width":290,"autosave":false,"default_editor_mode":"split","open_tabs":[{"root":3,"path":"a/b.md"}],"latex_engine":"xelatex","custom_themes":[{"id":"sepia","name":"Sepia","base":"light","colors":{"--bg":"#f6f1e7"},"font_ui":"\"IBM Plex Sans\"","font_mono":null,"radius":8}],"adjacent_sidecars":false,"git_auto_sync":[3],"git_sync_interval":300}"##;
         let c: Config = serde_json::from_str(json).unwrap();
         assert_eq!(c.custom_themes[0].colors["--bg"], "#f6f1e7");
         assert_eq!(c.custom_themes[0].radius, Some(8));
