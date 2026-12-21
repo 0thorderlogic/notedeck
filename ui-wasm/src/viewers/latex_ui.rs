@@ -180,27 +180,36 @@ pub struct Problems {
     items: RwSignal<Vec<Diag>>,
     log: RwSignal<String>,
     collapsed: RwSignal<bool>,
+    /// Opened by an error, not by the reader: closes again once the errors are gone.
+    auto_opened: RwSignal<bool>,
     show_log: RwSignal<bool>,
 }
 
 impl Problems {
     pub fn new() -> Self {
-        Problems { items: RwSignal::new(Vec::new()), log: RwSignal::new(String::new()), collapsed: RwSignal::new(false), show_log: RwSignal::new(false) }
+        Problems { items: RwSignal::new(Vec::new()), log: RwSignal::new(String::new()), collapsed: RwSignal::new(true), auto_opened: RwSignal::new(false), show_log: RwSignal::new(false) }
     }
 
     pub fn show(&self, diags: Vec<Diag>, log: &str) {
         let errs = diags.iter().filter(|d| d.severity == "error").count();
         self.items.try_set(diags);
         self.log.try_set(log.to_string());
+        // Warnings alone only update the count; the reader opens the list to see them.
         if errs > 0 {
-            self.collapsed.try_set(false);
+            if self.collapsed.try_get_untracked() == Some(true) {
+                self.collapsed.try_set(false);
+                self.auto_opened.try_set(true);
+            }
+        } else if self.auto_opened.try_get_untracked() == Some(true) {
+            self.collapsed.try_set(true);
+            self.auto_opened.try_set(false);
         }
     }
 }
 
 #[component]
 pub fn ProblemsPanel(state: Problems, on_pick: Rc<dyn Fn(Diag)>) -> impl IntoView {
-    let Problems { items, log, collapsed, show_log } = state;
+    let Problems { items, log, collapsed, auto_opened, show_log } = state;
     let on_pick_sv: StoredValue<Rc<dyn Fn(Diag)>, LocalStorage> = StoredValue::new_local(on_pick);
     let errs = move || items.with(|v| v.iter().filter(|d| d.severity == "error").count());
     let log_ref = NodeRef::<leptos::html::Pre>::new();
@@ -266,7 +275,10 @@ pub fn ProblemsPanel(state: Problems, on_pick: Rc<dyn Fn(Diag)>) -> impl IntoVie
             hidden=move || items.with(|v| v.is_empty()) && log.with(|l| l.is_empty())
         >
             <div class="tex-problems-head">
-                <button class="tex-problems-toggle" title="Show or hide problems" on:click=move |_| collapsed.update(|c| *c = !*c)>
+                <button class="tex-problems-toggle" title="Show or hide problems" aria-expanded=move || if collapsed.get() { "false" } else { "true" } on:click=move |_| {
+                    auto_opened.set(false);
+                    collapsed.update(|c| *c = !*c);
+                }>
                     <span class="tex-count">{count_view}</span>
                 </button>
                 <span class="grow"></span>

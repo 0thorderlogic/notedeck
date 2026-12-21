@@ -1841,7 +1841,7 @@ html[data-theme="dark"] {
   font-size: 13px;
   min-height: 0;
 }
-.tex-problems.collapsed .tex-problems-list, .tex-problems.collapsed .tex-log { display: none; }
+.tex-problems.collapsed .tex-problems-list { display: none; }
 .tex-problems-head { display: flex; align-items: center; gap: 8px; padding: 4px 10px; flex: none; }
 .tex-problems-head .grow { flex: 1; }
 .tex-problems-toggle { background: none; border: 0; padding: 2px 0; cursor: pointer; color: var(--fg); display: flex; gap: 10px; font: inherit; }
@@ -1853,6 +1853,8 @@ html[data-theme="dark"] {
 .tex-problems-list li.go { cursor: pointer; }
 .tex-problems-list li.go:hover { background: var(--bg-hover); }
 .tex-problems-list .sev { flex: none; width: 12px; text-align: center; font-weight: 600; }
+.tex-problems-toggle::before { content: "▾"; color: var(--fg-muted); }
+.tex-problems.collapsed .tex-problems-toggle::before { content: "▸"; }
 .tex-problems-list li.error .sev { color: var(--danger); }
 .tex-problems-list li.warning .sev { color: var(--warn); }
 .tex-problems-list .msg { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }
