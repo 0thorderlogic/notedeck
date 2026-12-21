@@ -5,7 +5,7 @@
 # (`cargo install trunk --version 0.22.2 --locked`). Pick a toolchain with NOTEDECK_TOOLCHAIN,
 # e.g. `NOTEDECK_TOOLCHAIN=1.98.0 makepkg -si`.
 pkgname=notedeck-local
-pkgver=0.3.0.r44
+pkgver=0.3.0.r45
 pkgrel=1
 pkgdesc="Notes library for Markdown, HTML, LaTeX, PDF, Office and Jupyter files (local build)"
 arch=('x86_64')

@@ -40,7 +40,9 @@ fn current_folder_target(store: Store) -> Option<(u32, String)> {
 pub fn ActivityRail() -> impl IntoView {
     let store = crate::state::use_store();
     let is_dark = move || store.theme.get() == "dark";
-    let files_active = move || !store.sidebar_collapsed.get() && !matches!(store.main.get(), MainView::Graph);
+    let files_active = move || !store.sidebar_collapsed.get() && store.side_pane.with(|p| p == "files");
+    let git_active = move || !store.sidebar_collapsed.get() && store.side_pane.with(|p| p == "git");
+    let hidden = move |id: &'static str| move || store.rail_hidden.with(|h| h.iter().any(|x| x == id));
     let search_active = move || store.search_open.get();
     let db_active = move || matches!(store.main.get(), MainView::Folder);
     let graph_active = move || matches!(store.main.get(), MainView::Graph);
@@ -54,12 +56,23 @@ pub fn ActivityRail() -> impl IntoView {
                     id="rail-files"
                     title="Files (Ctrl+\\)"
                     aria-label="Files"
-                    on:click=move |_| store.toggle_sidebar()
+                    hidden=hidden("files")
+                    on:click=move |_| store.show_pane("files")
                 >{icon_view("folder", "")}</button>
+                <button
+                    class="rail-btn"
+                    class:active=git_active
+                    id="rail-git"
+                    title="Source control"
+                    aria-label="Source control"
+                    hidden=hidden("git")
+                    on:click=move |_| store.show_pane("git")
+                >{icon_view("gitBranch", "")}</button>
                 <button
                     class="rail-btn"
                     class:active=search_active
                     id="rail-search"
+                    hidden=hidden("search")
                     title="Search & Commands (Ctrl+K)"
                     aria-label="Search and commands"
                     on:click=move |_| store.open_search()
@@ -67,6 +80,7 @@ pub fn ActivityRail() -> impl IntoView {
                 <button
                     class="rail-btn"
                     id="rail-new-note"
+                    hidden=hidden("new-note")
                     title="New Note (Ctrl+N)"
                     aria-label="New note"
                     on:click=move |_| {
@@ -81,6 +95,7 @@ pub fn ActivityRail() -> impl IntoView {
                     class="rail-btn"
                     class:active=db_active
                     id="rail-folder-db"
+                    hidden=hidden("folder-db")
                     title="Folder Database View"
                     aria-label="Folder database view"
                     on:click=move |_| {
@@ -102,6 +117,7 @@ pub fn ActivityRail() -> impl IntoView {
                     class="rail-btn"
                     class:active=graph_active
                     id="rail-graph"
+                    hidden=hidden("graph")
                     title="Knowledge Graph"
                     aria-label="Knowledge graph"
                     on:click=move |_| {
@@ -111,6 +127,13 @@ pub fn ActivityRail() -> impl IntoView {
                 >
                     <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" inner_html=GRAPH_PATHS></svg>
                 </button>
+                <button
+                    class="rail-btn"
+                    id="rail-icons"
+                    title="Show or hide sidebar icons"
+                    aria-label="Show or hide sidebar icons"
+                    on:click=move |ev: web_sys::MouseEvent| rail_icons_menu(store, ev.client_x() as f64, ev.client_y() as f64)
+                >{icon_view("sliders", "")}</button>
             </div>
             <div class="rail-spacer"></div>
             <div class="rail-group">
@@ -143,6 +166,38 @@ pub fn ActivityRail() -> impl IntoView {
             </div>
         </nav>
     }
+}
+
+/// Rail buttons that can be hidden: (id, label).
+const RAIL_ITEMS: &[(&str, &str)] = &[
+    ("files", "Files"),
+    ("git", "Source control"),
+    ("search", "Search"),
+    ("new-note", "New note"),
+    ("folder-db", "Folder database view"),
+    ("graph", "Knowledge graph"),
+];
+
+/// Menu of the rail-icons button: tick an icon to show it, untick to hide it.
+fn rail_icons_menu(store: Store, x: f64, y: f64) {
+    let items = RAIL_ITEMS
+        .iter()
+        .map(|&(id, label)| {
+            let shown = !store.rail_hidden.with_untracked(|h| h.iter().any(|x| x == id));
+            let text = format!("{} {label}", if shown { "\u{2713}" } else { "\u{2003}" });
+            crate::dialogs::CtxItem::new(&text, "", move || {
+                store.rail_hidden.update(|h| {
+                    if let Some(i) = h.iter().position(|x| x == id) {
+                        h.remove(i);
+                    } else {
+                        h.push(id.to_string());
+                    }
+                });
+                crate::util::storage_set("ndRailHidden", &store.rail_hidden.with_untracked(|h| h.join(",")));
+            })
+        })
+        .collect();
+    crate::util::context_menu(x, y, items);
 }
 
 /// `rowTarget` of app.js: the entry a row element stands for.
@@ -187,7 +242,7 @@ pub fn Sidebar() -> impl IntoView {
                 <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" inner_html=r##"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"##></svg>
                 <span>"Search"</span><kbd>"Ctrl K"</kbd>
             </button>
-            <div id="side-scroll">
+            <div id="side-scroll" hidden=move || store.side_pane.with(|p| p == "git")>
                 <Overview/>
                 <section class="side-section" id="sec-libs">
                     <h3>"Libraries"
@@ -216,6 +271,8 @@ pub fn Sidebar() -> impl IntoView {
                         on:pointerdown=move |ev| drag_pointerdown(store, ev)
                     ><Trees/></div>
                 </section>
+            </div>
+            <div id="side-git" class="side-pane" hidden=move || store.side_pane.with(|p| p != "git")>
                 <crate::git_panel::GitPanel/>
             </div>
         </aside>

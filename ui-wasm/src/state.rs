@@ -118,6 +118,10 @@ pub struct Store {
     pub meta: RwSignal<Meta>,
     pub modified: StoredValue<i64>,
     pub sidebar_collapsed: RwSignal<bool>,
+    /// Sidebar pane: "files" or "git".
+    pub side_pane: RwSignal<String>,
+    /// Activity rail buttons the user hid (ids such as "graph", "git").
+    pub rail_hidden: RwSignal<Vec<String>>,
     pub kb_focus: RwSignal<String>,
     pub just_dragged: StoredValue<bool>,
     pub drop_overlay: RwSignal<Option<String>>,
@@ -205,6 +209,10 @@ impl Store {
             meta: RwSignal::new(Meta::default()),
             modified: StoredValue::new(0),
             sidebar_collapsed: RwSignal::new(ls_flag("sidebarCollapsed")),
+            side_pane: RwSignal::new(if crate::util::storage_get("ndSidePane").as_deref() == Some("git") { "git".into() } else { "files".into() }),
+            rail_hidden: RwSignal::new(
+                crate::util::storage_get("ndRailHidden").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect(),
+            ),
             kb_focus: RwSignal::new(String::new()),
             just_dragged: StoredValue::new(false),
             drop_overlay: RwSignal::new(None),

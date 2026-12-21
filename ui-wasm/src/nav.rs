@@ -355,6 +355,19 @@ impl Store {
         }
     }
 
+    /// Rail button of a sidebar pane: switch to it, or hide the sidebar if it is already shown.
+    pub fn show_pane(self, pane: &str) {
+        if self.side_pane.get_untracked() == pane && !self.sidebar_collapsed.get_untracked() {
+            self.toggle_sidebar();
+            return;
+        }
+        self.side_pane.set(pane.to_string());
+        storage_set("ndSidePane", pane);
+        if self.sidebar_collapsed.get_untracked() {
+            self.toggle_sidebar();
+        }
+    }
+
     pub fn toggle_sidebar(self) {
         let on = !self.sidebar_collapsed.get_untracked();
         self.sidebar_collapsed.set(on);

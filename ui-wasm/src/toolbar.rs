@@ -89,6 +89,7 @@ pub fn Toolbar() -> impl IntoView {
                     }.into_any(),
                 }
             }}
+            <crate::presence::Presence/>
         </header>
     }
 }

@@ -335,6 +335,7 @@ export function create(container, options = {}) {
   ]);
 
   let statsTimer = null;
+  let cursorTimer = null;
   let revealTimer = null;
 
   const updateListener = EditorView.updateListener.of((update) => {
@@ -345,6 +346,16 @@ export function create(container, options = {}) {
       if (!isExternal && typeof callbacks.onChange === 'function') {
         callbacks.onChange(update.state.doc.toString());
       }
+    }
+    if (options.collab && (update.selectionSet || update.focusChanged) && update.view.hasFocus) {
+      // Tell the presence bar where this cursor is, so others can jump to it.
+      if (cursorTimer) clearTimeout(cursorTimer);
+      cursorTimer = setTimeout(() => {
+        cursorTimer = null;
+        const st = update.view.state;
+        const line = st.doc.lineAt(st.selection.main.head).number;
+        window.dispatchEvent(new CustomEvent('nd-cursor', { detail: { root: options.collab.root, path: options.collab.path, line } }));
+      }, 400);
     }
     if ((update.docChanged || update.selectionSet) && typeof callbacks.onStats === 'function') {
       if (statsTimer) clearTimeout(statsTimer);
@@ -528,6 +539,7 @@ export function create(container, options = {}) {
     destroy() {
       if (statsTimer) clearTimeout(statsTimer);
       if (revealTimer) clearTimeout(revealTimer);
+      if (cursorTimer) clearTimeout(cursorTimer);
       if (collab) collab.destroy();
       view.destroy();
       if (hostEl.parentNode) {

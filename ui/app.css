@@ -3536,3 +3536,22 @@ html[data-theme="dark"] .ansi-fg-97 { color: #ffffff; }
 .git-m { color: #ffc53d; } .git-a { color: #46a758; } .git-d { color: #e5484d; } .git-r { color: #0090ff; } .git-u { color: #d6409f; }
 pre.git-diff { max-height: 60vh; overflow: auto; font: 12px/1.45 var(--mono, monospace); margin: 0; padding: 8px; border-radius: 6px; background: rgba(127,127,127,.08); text-align: left; white-space: pre; }
 pre.git-diff .add { color: #46a758; } pre.git-diff .del { color: #e5484d; } pre.git-diff .hunk { color: #0090ff; } pre.git-diff .meta { opacity: .6; }
+
+/* ------------------------------------------------------------------ presence (top right) */
+#toolbar .presence { margin-left: auto; display: flex; align-items: center; gap: 0; padding-left: 8px; flex: none; }
+.presence .avatar {
+  width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--bg-toolbar, var(--bg, #1e1e1e));
+  display: inline-flex; align-items: center; justify-content: center; color: #fff;
+  font: 700 11px/1 system-ui, sans-serif; margin-left: -6px; padding: 0; user-select: none;
+}
+.presence .avatar:first-child { margin-left: 0; }
+.presence .avatar.peer { cursor: pointer; transition: transform .12s; }
+.presence .avatar.peer:hover { transform: translateY(-2px); z-index: 1; }
+.presence .avatar.me { margin-left: 6px; opacity: .9; }
+.presence .avatar.peer + .avatar.me { margin-left: 8px; }
+/* The toolbar avatars replace the per-editor badge. */
+.nd-collab-badge .nd-collab-peer { display: none; }
+
+/* ------------------------------------------------------------------ git pane */
+#side-git.side-pane { flex: 1; overflow: auto; }
+#side-git .git-panel { border: 0; }

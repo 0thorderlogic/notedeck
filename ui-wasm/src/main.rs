@@ -16,6 +16,7 @@ mod graph;
 mod keys;
 mod nav;
 mod notes;
+mod presence;
 mod search;
 mod settings;
 mod sidebar;
