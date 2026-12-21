@@ -2873,11 +2873,15 @@ html[data-theme="dark"] .nd-hl-swatch {
 }
 
 /* ---------------------------------------------------------- Night Paper dim filter */
-.paper-dim {
+/* Off unless the reader turns it on. Only the pages are recoloured, never the area around them. */
+.pdf-area.paper-dim .pdfViewer .page,
+.docx-host.paper-dim .docx-page,
+.slides-scroll.paper-dim .slide-card {
   filter: invert(0.88) hue-rotate(180deg) contrast(0.95);
   transition: filter 0.16s ease;
 }
-.paper-dim img {
+.docx-host.paper-dim .docx-page img,
+.slides-scroll.paper-dim .slide-card img {
   filter: invert(1) hue-rotate(180deg);
 }
 
