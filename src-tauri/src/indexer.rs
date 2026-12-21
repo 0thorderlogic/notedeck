@@ -4,17 +4,46 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::mpsc::{channel, Sender};
+use std::sync::OnceLock;
 
 use walkdir::WalkDir;
 use yaml_rust::{Yaml, YamlLoader};
 
 use crate::db::{self, FileMeta, LinkRow, PropRow};
-use crate::library::{is_hidden, kind_of, stamp};
+use crate::library::{is_skipped, kind_of, stamp};
+use crate::mem;
 use crate::meta_sync;
 use crate::state::{to_rel, Db};
 
 const MAX_TEXT: usize = 2_000_000; // chars stored per file
-const MAX_PDF_BYTES: u64 = 60 * 1024 * 1024;
+// Files are parsed in memory, so the index only looks at this much of them.
+/// Text formats: the rest of a longer file is not indexed.
+const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Workbooks above this are indexed by name only.
+const MAX_SHEET_BYTES: u64 = 20 * 1024 * 1024;
+/// PDFs above this are indexed by name only (pdf-extract needs 5 to 10 times the file size).
+const MAX_PDF_BYTES: u64 = 25 * 1024 * 1024;
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Run an indexing job on the one background indexing thread. Libraries are indexed one after
+/// another, so their peak memory doesn't add up.
+pub fn run_in_background(job: impl FnOnce() + Send + 'static) {
+    static QUEUE: OnceLock<Sender<Job>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = channel::<Job>();
+        std::thread::spawn(move || {
+            for job in rx {
+                // A panic must not stop the indexing of the other libraries.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                mem::trim_heap();
+            }
+        });
+        tx
+    });
+    let _ = queue.send(Box::new(job));
+}
 
 /// Full scan: index new/changed files, drop deleted ones, and resolve link targets.
 pub fn index_root(root: &Path, db: &Db) {
@@ -24,7 +53,7 @@ pub fn index_root(root: &Path, db: &Db) {
     };
     let mut seen = HashSet::new();
     let walker = WalkDir::new(root).follow_links(false).into_iter().filter_entry(|e| {
-        e.depth() == 0 || !is_hidden(&e.file_name().to_string_lossy())
+        e.depth() == 0 || !is_skipped(e.path(), &e.file_name().to_string_lossy())
     });
     for entry in walker.filter_map(|e| e.ok()) {
         if !entry.file_type().is_file() {
@@ -63,14 +92,8 @@ fn index_file_inner(root: &Path, db: &Db, abs: &Path, resolve_after: bool) {
     }
     // Extract outside the lock: it can be slow for big PDFs.
     let kind = kind_of(abs);
-    let raw_text = match kind {
-        "markdown" | "text" | "latex" => read_string(abs),
-        _ => String::new(),
-    };
-    let body = match kind {
-        "markdown" | "text" | "latex" => truncate(raw_text.clone()),
-        _ => extract_text(abs),
-    };
+    let is_text = matches!(kind, "markdown" | "text" | "latex");
+    let raw_text = if is_text { read_string(abs) } else { String::new() };
     let (props, links, inline_tags) = match kind {
         "markdown" => {
             let (props, fm_tags, md_body) = parse_frontmatter(&raw_text);
@@ -85,6 +108,7 @@ fn index_file_inner(root: &Path, db: &Db, abs: &Path, resolve_after: bool) {
         "latex" => (Vec::new(), extract_latex_links(&rel, &raw_text), Vec::new()),
         _ => (Vec::new(), Vec::new(), Vec::new()),
     };
+    let body = if is_text { truncate(raw_text) } else { extract_text(abs) };
     let file_meta = extract_file_meta(&rel, abs);
     let name = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
@@ -179,11 +203,18 @@ fn truncate(mut s: String) -> String {
     s
 }
 
+/// The first `MAX_TEXT_FILE_BYTES` of a file as text.
 fn read_string(path: &Path) -> String {
-    match fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(_) => String::new(),
+    let mut bytes = Vec::new();
+    let read = fs::File::open(path).and_then(|f| f.take(MAX_TEXT_FILE_BYTES).read_to_end(&mut bytes));
+    if read.is_err() {
+        return String::new();
     }
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn larger_than(path: &Path, max: u64) -> bool {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0) > max
 }
 
 /// Very small HTML-to-text: drops tags, <script>/<style> content and decodes common entities.
@@ -254,7 +285,7 @@ fn collapse_ws(s: &str) -> String {
 }
 
 fn pdf_text(path: &Path) -> String {
-    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_PDF_BYTES {
+    if larger_than(path, MAX_PDF_BYTES) {
         return String::new();
     }
     let p = path.to_path_buf();
@@ -345,6 +376,9 @@ fn sheet_text(path: &Path) -> String {
     if ext == "csv" || ext == "tsv" {
         return read_string(path);
     }
+    if larger_than(path, MAX_SHEET_BYTES) {
+        return String::new();
+    }
     let Ok(mut wb) = open_workbook_auto(path) else { return String::new() };
     let mut out = String::new();
     for name in wb.sheet_names().to_owned() {
@@ -391,7 +425,7 @@ pub fn extract_file_meta(rel: &str, abs: &Path) -> FileMeta {
 }
 
 fn pdf_page_count(path: &Path) -> Option<i64> {
-    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_PDF_BYTES {
+    if larger_than(path, MAX_PDF_BYTES) {
         return None;
     }
     let p = path.to_path_buf();
@@ -413,6 +447,9 @@ fn sheet_names_json(path: &Path, ext: &str) -> Option<String> {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Sheet1".into());
         return serde_json::to_string(&vec![name]).ok();
+    }
+    if larger_than(path, MAX_SHEET_BYTES) {
+        return None;
     }
     let wb = open_workbook_auto(path).ok()?;
     let names = wb.sheet_names();
@@ -1179,6 +1216,28 @@ mod tests {
             w.finish().unwrap();
         }
         buf
+    }
+
+    #[test]
+    fn read_string_stops_at_the_cap() {
+        let path = std::env::temp_dir().join(format!("notedeck-readcap-{}.txt", std::process::id()));
+        // An odd offset puts the cut inside a two-byte character.
+        let text = format!("x{}", "é".repeat(MAX_TEXT_FILE_BYTES as usize / 2 + 10));
+        fs::write(&path, &text).unwrap();
+        let got = read_string(&path);
+        let _ = fs::remove_file(&path);
+        assert!(got.starts_with("xéé") && got.len() < text.len());
+        assert!(got.ends_with('\u{fffd}'));
+    }
+
+    #[test]
+    fn background_jobs_run_in_order_and_survive_a_panic() {
+        let (tx, rx) = channel();
+        let tx2 = tx.clone();
+        run_in_background(move || tx.send(1).unwrap());
+        run_in_background(|| panic!("expected by this test"));
+        run_in_background(move || tx2.send(2).unwrap());
+        assert_eq!(rx.iter().take(2).collect::<Vec<_>>(), [1, 2]);
     }
 
     #[test]

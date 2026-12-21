@@ -37,6 +37,21 @@ pub fn is_hidden(name: &str) -> bool {
     name.starts_with('.') || name.starts_with("~$")
 }
 
+/// Folders of tools and build output: never notes, and often huge. Hidden names count too.
+pub fn is_ignored_dir(name: &str) -> bool {
+    is_hidden(name)
+        || matches!(
+            name,
+            "node_modules" | "target" | ".venv" | "venv" | "dist" | "build" | "__pycache__" | ".cache" | ".next"
+        )
+}
+
+/// True for entries the app doesn't list, index or watch: hidden ones and ignored folders
+/// (a plain file called `build` is kept).
+pub fn is_skipped(path: &Path, name: &str) -> bool {
+    is_hidden(name) || (is_ignored_dir(name) && path.is_dir())
+}
+
 fn mtime(meta: &fs::Metadata) -> i64 {
     meta.modified()
         .ok()
@@ -62,7 +77,7 @@ pub struct NameMatch {
     pub rank: (u8, usize),
 }
 
-/// Walk `root` (hidden entries skipped, like `tree`) and return the best `limit` entries whose
+/// Walk `root` (skipping what `tree` skips) and return the best `limit` entries whose
 /// lower-cased relative path contains all `terms` (already lower-cased).
 pub fn name_matches(root: &Path, terms: &[String], limit: usize) -> Vec<NameMatch> {
     if terms.is_empty() || limit == 0 {
@@ -72,7 +87,7 @@ pub fn name_matches(root: &Path, terms: &[String], limit: usize) -> Vec<NameMatc
         .follow_links(false)
         .max_depth(65)
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !is_hidden(&e.file_name().to_string_lossy()));
+        .filter_entry(|e| e.depth() == 0 || !is_skipped(e.path(), &e.file_name().to_string_lossy()));
     let mut out: Vec<NameMatch> = Vec::new();
     for entry in walker.filter_map(|e| e.ok()) {
         if entry.depth() == 0 {
@@ -101,17 +116,17 @@ pub fn name_matches(root: &Path, terms: &[String], limit: usize) -> Vec<NameMatc
     out
 }
 
-/// Recursively list a directory, folders first, hidden entries skipped.
+/// Recursively list a directory, folders first, `is_skipped` entries left out.
 pub fn tree(root: &Path, dir: &Path, depth: usize) -> Vec<Node> {
     let Ok(entries) = fs::read_dir(dir) else { return vec![] };
     let mut nodes: Vec<Node> = entries
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            if is_hidden(&name) {
+            let path = e.path();
+            if is_skipped(&path, &name) {
                 return None;
             }
-            let path = e.path();
             let meta = fs::metadata(&path).ok()?;
             let is_dir = meta.is_dir();
             let rel = to_rel(root, &path)?;

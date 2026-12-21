@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' notefile: http://notefile.localhost blob: data:; font-src 'self' data: blob:; frame-src 'self' notefile: http://notefile.localhost blob:; connect-src 'self' ipc: http://ipc.localhost blob: data:; worker-src 'self' blob:; media-src 'self' notefile: http://notefile.localhost blob: data:; object-src 'none'; base-uri 'self' notefile: http://notefile.localhost"
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' notefile: http://notefile.localhost blob: data:; font-src 'self' data: blob:; frame-src 'self' notefile: http://notefile.localhost blob:; connect-src 'self' ipc: http://ipc.localhost notefile: http://notefile.localhost blob: data:; worker-src 'self' blob:; media-src 'self' notefile: http://notefile.localhost blob: data:; object-src 'none'; base-uri 'self' notefile: http://notefile.localhost"
     }
   },
   "bundle": {

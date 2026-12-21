@@ -128,8 +128,34 @@ fn emit_setup(app: &AppHandle, line: impl Into<String>, done: bool, ok: bool, er
     );
 }
 
-/// Create `<cache>/jupyter/env` via `uv venv --seed` and install `ipykernel`,
-/// streaming output lines as `nb-setup` events. Cancellable via [`cancel`].
+/// True when `python` starts. The base interpreter a venv links to can be gone.
+fn python_runs(python: &Path) -> bool {
+    Command::new(python)
+        .args(["-c", ""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Make room for a new environment: `uv venv` refuses to write over an existing folder. A working
+/// one is kept (packages the user added stay) and gives false; what is left of a broken or half
+/// made one is deleted and gives true. `dir` must be NoteDeck's own `env_dir`.
+fn clear_broken_env(dir: &Path) -> Result<bool, String> {
+    if python_runs(&venv_python_path(dir)) {
+        return Ok(false);
+    }
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("Cannot remove the broken environment at {}: {e}", dir.display()))
+        }
+        _ => Ok(true),
+    }
+}
+
+/// Create `<cache>/jupyter/env` via `uv venv --seed` (replacing a broken one, keeping a working
+/// one) and install `ipykernel`, streaming output lines as `nb-setup` events. Cancellable via [`cancel`].
 pub fn setup(state: &PyEnvState, app: AppHandle, cache_dir: PathBuf) -> Result<(), String> {
     let uv = find_uv().ok_or_else(|| {
         "uv was not found. Install uv from https://docs.astral.sh/uv/ and try again.".to_string()
@@ -148,13 +174,19 @@ pub fn setup(state: &PyEnvState, app: AppHandle, cache_dir: PathBuf) -> Result<(
             }
 
             let dir_str = dir.to_string_lossy().into_owned();
-            emit_setup(&app, format!("Creating environment at {dir_str}..."), false, false, None);
-            run_uv_streaming(
-                &state,
-                &app,
-                &uv,
-                &["venv", &dir_str, "--seed"],
-            )?;
+            let existed = dir.exists();
+            if clear_broken_env(&dir)? {
+                if existed {
+                    emit_setup(&app, "The existing environment does not work; replacing it.", false, false, None);
+                }
+                emit_setup(&app, format!("Creating environment at {dir_str}..."), false, false, None);
+                run_uv_streaming(
+                    &state,
+                    &app,
+                    &uv,
+                    &["venv", &dir_str, "--seed"],
+                )?;
+            }
 
             if state.is_cancelled() {
                 return Err("Setup cancelled.".into());
@@ -411,6 +443,30 @@ mod tests {
         assert_eq!(find_uv_in_dirs(Some(&home), None, true), None);
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_broken_environments_are_cleared() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("clear");
+        let env = |name: &str, target: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            symlink(target, dir.join("bin/python")).unwrap();
+            dir
+        };
+        assert_eq!(clear_broken_env(&root.join("missing")), Ok(true));
+        let working = env("working", "/bin/true");
+        assert_eq!(clear_broken_env(&working), Ok(false));
+        assert!(working.exists());
+        // A dead link (the interpreter was removed) and an interpreter that fails to start.
+        for target in ["/nonexistent/python3", "/bin/false"] {
+            let broken = env("broken", target);
+            assert_eq!(clear_broken_env(&broken), Ok(true));
+            assert!(!broken.exists());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

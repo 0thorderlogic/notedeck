@@ -1,5 +1,57 @@
 // CodeMirror 6 glue for the Rust viewers (editor_bridge.rs).
-// Wraps `window.NoteDeckEditor` loaded from `vendor/editor-bundle.js`.
+// Wraps `window.NoteDeckEditor` from `vendor/editor-bundle.js`, which is loaded on the first
+// editor open so the Home screen doesn't pay for it.
+
+const pending = new Map(); // url -> Promise
+
+function once(url, make) {
+  let p = pending.get(url);
+  if (!p) {
+    p = new Promise((resolve, reject) => {
+      const el = make();
+      el.onload = () => resolve();
+      el.onerror = () => {
+        el.remove();
+        pending.delete(url); // let the next open try again
+        reject(new Error(`Cannot load ${url}`));
+      };
+    });
+    pending.set(url, p);
+  }
+  return p;
+}
+
+/** Vendor sheets go before app.css, which overrides some of their rules. */
+export function loadCss(url) {
+  return once(url, () => {
+    const el = document.createElement("link");
+    el.rel = "stylesheet";
+    el.href = url;
+    document.head.insertBefore(el, document.head.querySelector('link[href="app.css"]'));
+    return el;
+  });
+}
+
+export function loadScript(url) {
+  return once(url, () => {
+    const el = document.createElement("script");
+    el.src = url;
+    document.head.appendChild(el);
+    return el;
+  });
+}
+
+/**
+ * Resolves once `window.NoteDeckEditor` can be used. `math` also loads KaTeX, which the Markdown
+ * live preview renders formulas with (it shows their source when KaTeX is missing).
+ */
+export async function ensureEditorLoaded(math) {
+  const katex = math
+    ? Promise.all([loadCss("vendor/katex/katex.inline.css"), loadScript("vendor/katex/katex.min.js")])
+        .catch((e) => console.warn(e))
+    : null;
+  await Promise.all([loadCss("vendor/editor-bundle.css"), loadScript("vendor/editor-bundle.js"), katex]);
+}
 
 export class EditorCore {
   constructor(container, opts) {

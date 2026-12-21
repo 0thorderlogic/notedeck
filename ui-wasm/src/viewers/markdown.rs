@@ -12,7 +12,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{HtmlElement, HtmlIFrameElement};
 
 use super::common::{dir_url, frame, next_token, preview_url};
-use super::editor_bridge::{EditorCallbacks, EditorConfig, EditorHandle};
+use super::editor_bridge::{EditorCallbacks, ensure_editor_loaded, EditorConfig, EditorHandle};
 use super::text_util::{
     build_md_doc, drop_preview, listen_frame, markdown_css, on_load_once, post, read_text, render_md,
     set_preview, set_timeout, word_stats, write_text, Debounce, FindWaiter, Local, MsgGuard, MD_TOOLS,
@@ -567,6 +567,10 @@ pub fn MarkdownEditor(ctx: ViewerCtx) -> impl IntoView {
                     return;
                 }
                 let _ = markdown_css().await;
+                if let Err(e) = ensure_editor_loaded(true).await {
+                    (ctx.set_status)(format!("Editor failed to load: {e}"));
+                    return;
+                }
                 if st.destroyed.get() {
                     return;
                 }

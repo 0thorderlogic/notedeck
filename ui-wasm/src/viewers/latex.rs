@@ -24,7 +24,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlElement;
 
-use super::editor_bridge::{EditorCallbacks, EditorConfig, EditorDiag, EditorHandle};
+use super::editor_bridge::{EditorCallbacks, EditorConfig, EditorDiag, ensure_editor_loaded, EditorHandle};
 use super::latex_keys::LATEX_TOOLS;
 use super::latex_ui::{confirm_box, diag_error, toast, Chip, Diag, Problems, ProblemsPanel};
 use super::pdf::{pdf_api, PdfHandle, PdfSurface};
@@ -709,16 +709,21 @@ fn drag_gutter(ev: web_sys::PointerEvent, wrap: HtmlElement) {
     *mv_slot.borrow_mut() = Some(mv);
     let g2 = g.clone();
     let slot = mv_slot.clone();
-    let up = Closure::once(move || {
+    let up_slot: Rc<RefCell<Option<Closure<dyn FnMut()>>>> = Rc::new(RefCell::new(None));
+    let up_slot2 = up_slot.clone();
+    let up = Closure::<dyn FnMut()>::new(move || {
         let _ = wrap.class_list().remove_1("dragging");
         if let Some(mv) = slot.borrow_mut().take() {
             let _ = g2.remove_event_listener_with_callback("pointermove", mv.as_ref().unchecked_ref());
         }
+        // This closure is still running, so free it on a later tick.
+        let up = up_slot2.borrow_mut().take();
+        spawn_local(async move { drop(up) });
     });
     let opts = web_sys::AddEventListenerOptions::new();
     opts.set_once(true);
     let _ = g.add_event_listener_with_callback_and_add_event_listener_options("pointerup", up.as_ref().unchecked_ref(), &opts);
-    up.forget();
+    *up_slot.borrow_mut() = Some(up);
 }
 
 /// Source editor with live PDF preview (latex.js `latexEditor`).
@@ -728,7 +733,10 @@ pub fn LatexEditor(ctx: ViewerCtx) -> impl IntoView {
     {
         let ctx = ctx.clone();
         spawn_local(async move {
-            let r = invoke::<_, String>("read_text", &json!({ "root": ctx.root, "path": ctx.path })).await;
+            let r = match ensure_editor_loaded(false).await {
+                Ok(()) => invoke::<_, String>("read_text", &json!({ "root": ctx.root, "path": ctx.path })).await,
+                Err(e) => Err(format!("Editor failed to load: {e}")),
+            };
             loaded.try_set(Some(r));
         });
     }

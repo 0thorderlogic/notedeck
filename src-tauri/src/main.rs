@@ -11,6 +11,7 @@ mod latex;
 mod library;
 mod links;
 mod markdown;
+mod mem;
 mod meta_sync;
 mod notebook;
 mod protocol;
@@ -71,6 +72,10 @@ fn main() {
                 if remote::is_remote(&root.path) || std::path::Path::new(&root.path).is_dir() {
                     commands::activate_root(app.handle(), &root);
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.with_webview(|webview| tune_webkit(&webview.inner()));
             }
             #[cfg(debug_assertions)]
             debug_eval_hook(app.handle().clone());
@@ -154,6 +159,7 @@ fn main() {
         commands::nb_write,
         commands::nb_kernels,
         commands::nb_start,
+        commands::open_tab_window,
         commands::nb_execute,
         commands::nb_interrupt,
         commands::nb_restart,
@@ -260,6 +266,7 @@ fn main() {
         commands::nb_write,
         commands::nb_kernels,
         commands::nb_start,
+        commands::open_tab_window,
         commands::nb_execute,
         commands::nb_interrupt,
         commands::nb_restart,
@@ -292,11 +299,32 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building NoteDeck");
     app.run(|handle, event| {
-        if matches!(event, tauri::RunEvent::Exit) {
-            handle.state::<kernel::KernelManager>().shutdown_all();
-            handle.state::<collab::Collab>().shutdown();
+        match event {
+            tauri::RunEvent::Exit => {
+                handle.state::<kernel::KernelManager>().shutdown_all();
+                handle.state::<collab::Collab>().shutdown();
+            }
+            tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } => {
+                handle.state::<kernel::KernelManager>().shutdown_window(&label);
+            }
+            _ => {}
         }
     });
+}
+
+/// The UI is one local page, so WebKit's browsing caches (page and resource caches sized for the
+/// web, back/forward snapshots) only cost memory.
+#[cfg(target_os = "linux")]
+fn tune_webkit(webview: &webkit2gtk::WebView) {
+    use webkit2gtk::{CacheModel, SettingsExt, WebContextExt, WebViewExt};
+    if let Some(context) = webview.context() {
+        context.set_cache_model(CacheModel::DocumentViewer);
+    }
+    // `set_enable_offline_web_application_cache` is not called: WebKitGTK dropped that cache in 2.44
+    // and the setter now only prints a warning.
+    if let Some(settings) = WebViewExt::settings(webview) {
+        settings.set_enable_page_cache(false);
+    }
 }
 
 /// Prints a message from the UI to stdout (used by the dev test hook).
@@ -307,7 +335,7 @@ fn debug_log(msg: String) {
 }
 
 /// Development only: when NOTEDECK_EVAL_FILE is set, run its contents in the
-/// main window every time the file changes. Compiled out of release builds.
+/// every open window each time the file changes. Compiled out of release builds.
 #[cfg(debug_assertions)]
 fn debug_eval_hook(app: tauri::AppHandle) {
     let Ok(path) = std::env::var("NOTEDECK_EVAL_FILE") else { return };
@@ -320,8 +348,10 @@ fn debug_eval_hook(app: tauri::AppHandle) {
                 continue;
             }
             last = modified;
-            if let (Ok(js), Some(w)) = (std::fs::read_to_string(&path), app.get_webview_window("main")) {
-                let _ = w.eval(&js);
+            if let Ok(js) = std::fs::read_to_string(&path) {
+                for w in app.webview_windows().values() {
+                    let _ = w.eval(&js);
+                }
             }
         }
     });

@@ -22,11 +22,14 @@ thread_local! {
     static FRAME_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Fresh preview token (`nd-<n>`), unique for this page.
+/// Fresh preview token, unique across windows: the backend keeps one store for all of them.
 pub fn next_token() -> String {
     FRAME_SEQ.with(|s| {
         s.set(s.get() + 1);
-        format!("nd-{}", s.get())
+        match crate::tauri::window_target() {
+            Some(w) => format!("nd-{}-{}", w.label, s.get()),
+            None => format!("nd-{}", s.get()),
+        }
     })
 }
 

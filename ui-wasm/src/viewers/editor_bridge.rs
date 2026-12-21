@@ -10,12 +10,16 @@ use std::rc::Rc;
 use notedeck_types::LinkTarget;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::future_to_promise;
 
 use super::LocalFuture;
 
 #[wasm_bindgen(module = "/src/viewers/editor_glue.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = ensureEditorLoaded, catch)]
+    async fn ensure_editor_loaded_js(math: bool) -> Result<(), JsValue>;
+
     type EditorCore;
 
     #[wasm_bindgen(constructor, catch)]
@@ -100,6 +104,14 @@ struct Inner {
     core: RefCell<Option<EditorCore>>,
     keep: RefCell<Vec<Box<dyn Any>>>,
     destroyed: Cell<bool>,
+}
+
+/// Load the CodeMirror bundle (first call only). Await this before `EditorHandle::mount`.
+/// `math` also loads KaTeX, for the Markdown live preview.
+pub async fn ensure_editor_loaded(math: bool) -> Result<(), String> {
+    ensure_editor_loaded_js(math).await.map_err(|e| {
+        e.dyn_ref::<js_sys::Error>().map(|e| String::from(e.message())).unwrap_or_else(|| format!("{e:?}"))
+    })
 }
 
 /// Cheaply cloneable handle to one mounted `NoteDeckEditor` instance.

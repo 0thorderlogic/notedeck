@@ -465,7 +465,7 @@ impl Store {
         }
         let Some(Current::Entry { root, path, kind, is_dir }) = self.current.get_untracked() else { return false };
         let Some((nr, np)) = map_one(root, &path) else { return false };
-        storage_set("last", &json!({"root": nr, "path": np}).to_string());
+        self.remember_last(nr, &np);
         self.current.set(Some(Current::Entry { root: nr, path: np.clone(), kind, is_dir }));
         // Keep the live viewer's path updated so Ctrl+S writes to the new path.
         if old_root == new_root {

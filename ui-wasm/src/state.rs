@@ -174,6 +174,10 @@ pub struct Store {
     pub persist_timer: StoredValue<Timer, LocalStorage>,
 }
 
+/// Not the older "paperDim": that one was easy to switch on by accident and stuck, so
+/// everyone starts again with the original page colours.
+const PAPER_DIM_KEY: &str = "nightPaper";
+
 fn ls_flag(k: &str) -> bool {
     storage_get(k).as_deref() == Some("1")
 }
@@ -202,7 +206,7 @@ impl Store {
             epoch: StoredValue::new(0),
             has_libreoffice: RwSignal::new(false),
             theme: RwSignal::new("light".into()),
-            paper_dim: RwSignal::new(ls_flag("paperDim")),
+            paper_dim: RwSignal::new(ls_flag(PAPER_DIM_KEY)),
             preview_vars: RwSignal::new(None),
             theme_props: StoredValue::new(Vec::new()),
             overview: RwSignal::new(Overview::default()),
@@ -260,7 +264,7 @@ impl Store {
 
     pub fn set_paper_dim(&self, on: bool) {
         self.paper_dim.set(on);
-        storage_set("paperDim", if on { "1" } else { "0" });
+        storage_set(PAPER_DIM_KEY, if on { "1" } else { "0" });
     }
 
     pub fn toggle_paper_dim(&self) -> bool {

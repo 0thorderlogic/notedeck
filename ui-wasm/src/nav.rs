@@ -97,6 +97,12 @@ impl Store {
         });
         self.refresh_all().await;
         self.bind_events().await;
+        // A window made for one tab shows just that; the saved tabs belong to the main window.
+        if let Some(t) = crate::tauri::window_target() {
+            self.reveal_in_tree(t.root, &t.path);
+            self.open_entry(t.root, &t.path, None).await;
+            return;
+        }
         self.restore_tabs();
 
         let last: Option<(u32, String)> = storage_get("last")
@@ -199,6 +205,9 @@ impl Store {
     }
 
     pub fn persist_tabs(self) {
+        if crate::tauri::window_target().is_some() {
+            return;
+        }
         self.persist_timer.with_value(|t| {
             t.set(250, move || {
                 let tabs = self.tabs.get_untracked();
@@ -213,6 +222,13 @@ impl Store {
                 });
             })
         });
+    }
+
+    /// The file to reopen at the next start (main window only).
+    pub fn remember_last(self, root: u32, path: &str) {
+        if crate::tauri::window_target().is_none() {
+            storage_set("last", &json!({"root": root, "path": path}).to_string());
+        }
     }
 
     pub fn ensure_tab(self, root: u32, path: &str, kind: &str, is_dir: bool) {
@@ -434,7 +450,7 @@ impl Store {
         self.modified.set_value(node.modified);
         self.set_dirty(false);
         self.meta.set(Meta::default());
-        storage_set("last", &json!({"root": root, "path": path}).to_string());
+        self.remember_last(root, path);
         self.ensure_tab(root, path, &node.kind, node.is_dir);
         let tgt = Target { root, path: path.to_string(), kind: node.kind.clone(), is_dir: node.is_dir };
         self.push_history(Hist::Entry(tgt));

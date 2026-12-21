@@ -375,17 +375,28 @@ pub fn compile(jobs: &LatexJobs, req: CompileRequest) -> Result<CompileResult, S
     std::fs::create_dir_all(&build).map_err(|e| e.to_string())?;
     mirror_dirs(&src_dir, &build, 0);
     let build_tex = build.join(format!("{stem}.tex"));
-    std::fs::write(&build_tex, &main_src).map_err(|e| e.to_string())?;
+    let build_src = if matches!(engine, Engine::Tectonic { .. }) { with_pdftex_shim(&main_src) } else { main_src };
+    std::fs::write(&build_tex, &build_src).map_err(|e| e.to_string())?;
     let first_tectonic = matches!(engine, Engine::Tectonic { .. }) && !tectonic_cache_exists(req.cache_dir);
     if first_tectonic {
         res.notice = Some("Downloading LaTeX packages (first time only)…".into());
     }
 
     let ctx = MapCtx { library_root: req.library_root, src_dir: &src_dir, build: &build, build_tex: &build_tex, main_rel: &main_rel };
-    let outcome = match &engine {
-        Engine::Tex { bin, .. } => run_tex(bin, &build, &build_tex, &src_dir, &stem, req.full, &cancelled),
-        Engine::Tectonic { bin } => run_tectonic(bin, &build, &build_tex, &src_dir, req.full, first_tectonic, &cancelled),
+    let attempt = |full: bool| match &engine {
+        Engine::Tex { bin, .. } => run_tex(bin, &build, &build_tex, &src_dir, &stem, full, &cancelled),
+        Engine::Tectonic { bin } => run_tectonic(bin, &build, &build_tex, &src_dir, full, first_tectonic, &cancelled),
     };
+    // Without .aux files from an earlier run, one quick pass would show "??" for every reference.
+    let reused = has_intermediates(&build, &build_tex);
+    let mut outcome = attempt(req.full || !reused);
+    // An .aux/.toc left by a cancelled run, or written with packages the document no longer
+    // loads, breaks a correct document on every compile: try once more without them.
+    // A failed run leaves none behind (below), so a plain typo is only compiled twice once.
+    if reused && matches!(&outcome, Ok((false, log)) if !is_network_failure(log)) {
+        clear_intermediates(&build, &build_tex);
+        outcome = attempt(true);
+    }
     let (ok, log) = match outcome {
         Ok(v) => v,
         Err(RunError::Cancelled) => {
@@ -424,6 +435,9 @@ pub fn compile(jobs: &LatexJobs, req: CompileRequest) -> Result<CompileResult, S
     };
     if !ok && log.starts_with("Compilation timed out.") {
         res.diagnostics.insert(0, Diagnostic { severity: "error".into(), path: None, file: String::new(), line: None, message: "Compilation timed out.".into() });
+    }
+    if !ok {
+        clear_intermediates(&build, &build_tex);
     }
     // Publish the new PDF only when the run succeeded, so the last good one stays visible.
     let produced = build.join(format!("{stem}.pdf"));
@@ -484,6 +498,74 @@ fn tectonic_cache_exists(cache_dir: &Path) -> bool {
 }
 
 const TECTONIC_MARKER: &str = "tectonic.ok";
+
+/// pdfTeX-only settings that many templates (résumés above all) set unconditionally.
+/// Tectonic is XeTeX-based and stops at them as undefined. They only tune the PDF
+/// file, so they become harmless no-ops. Never add `\pdfoutput`, `\pdftexversion` or
+/// the like: packages use those to detect the engine.
+const PDFTEX_INTS: &[&str] = &[
+    "pdfgentounicode",
+    "pdfcompresslevel",
+    "pdfobjcompresslevel",
+    "pdfminorversion",
+    "pdfinclusionerrorlevel",
+    "pdfsuppresswarningpagegroup",
+];
+const PDFTEX_MACROS: &[(&str, &str)] = &[("pdfglyphtounicode", "#1#2"), ("pdfinfo", "#1")];
+
+/// `src` with the pdfTeX no-ops defined first. They go on the first line, without a
+/// line break, so line numbers in errors and SyncTeX still match the editor.
+fn with_pdftex_shim(src: &str) -> String {
+    let (bom, body) = match src.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", src),
+    };
+    let mut out = String::from(bom);
+    for name in PDFTEX_INTS {
+        out.push_str(&format!("\\ifdefined\\{name}\\else\\newcount\\{name}\\fi"));
+    }
+    for (name, args) in PDFTEX_MACROS {
+        out.push_str(&format!("\\ifdefined\\{name}\\else\\long\\def\\{name}{args}{{}}\\fi"));
+    }
+    out.push(' ');
+    out.push_str(body);
+    out
+}
+
+/// Files a TeX run left in the build dir for the next one (.aux, .toc, .bbl, bib.sig…),
+/// including those of chapters in sub-folders. Not the published PDF/SyncTeX, the
+/// document itself or the logs.
+fn intermediates(dir: &Path, build_tex: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        // `file_type` doesn't follow symlinks, so this never leaves the build dir.
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() {
+            intermediates(&p, build_tex, out);
+            continue;
+        }
+        let name = e.file_name();
+        let published = Some(dir) == build_tex.parent() && [OUTPUT_PDF, OUTPUT_SYNCTEX, META_FILE].iter().any(|k| name == *k);
+        if !published && p != build_tex && !p.extension().is_some_and(|x| x == "log") {
+            out.push(p);
+        }
+    }
+}
+
+fn has_intermediates(build: &Path, build_tex: &Path) -> bool {
+    let mut v = Vec::new();
+    intermediates(build, build_tex, &mut v);
+    !v.is_empty()
+}
+
+fn clear_intermediates(build: &Path, build_tex: &Path) {
+    let mut v = Vec::new();
+    intermediates(build, build_tex, &mut v);
+    for p in v {
+        let _ = std::fs::remove_file(p);
+    }
+}
 
 /// Mirror the source folder's sub-folders into the build dir so `\include{sub/x}`
 /// can write `sub/x.aux` there.
@@ -1280,6 +1362,93 @@ Runaway argument?\n! File ended while scanning use of \\frac .\n\
             }
             assert!(!marker.exists(), "{engine}: \\write18 must not run");
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Installed pdflatex, plus Tectonic when NOTEDECK_TECTONIC is set.
+    fn test_engines() -> Vec<&'static str> {
+        let mut v = vec![];
+        if find_program("pdflatex").is_some() {
+            v.push("pdflatex");
+        }
+        if std::env::var_os("NOTEDECK_TECTONIC").is_some() && find_tectonic().is_some() {
+            v.push("tectonic");
+        }
+        v
+    }
+
+    #[test]
+    fn leftover_aux_files_do_not_break_later_compiles() {
+        let base = std::env::temp_dir().join(format!("nd-latex-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("lib/chapters")).unwrap();
+        std::fs::write(base.join("lib/chapters/ch1.tex"), "\\section{One}\\label{s1}\n").unwrap();
+        let lib = base.join("lib").canonicalize().unwrap();
+        let cache = base.join("cache");
+        let jobs = LatexJobs::default();
+        let doc = |pkg: &str, body: &str| format!("\\documentclass{{article}}\n{pkg}\n\\begin{{document}}\n\\tableofcontents\n\\ref{{s1}}\n{body}\n\\include{{chapters/ch1}}\n\\end{{document}}\n");
+        for engine in test_engines() {
+            let go = |content: &str, full| {
+                compile(&jobs, CompileRequest { library_root: &lib, rel: "main.tex", content, full, engine_setting: engine, cache_dir: &cache }).unwrap()
+            };
+            std::fs::write(lib.join("main.tex"), "x").unwrap();
+            let good = doc("", "text");
+            let r = go(&good, true);
+            assert!(r.ok, "{engine}: {:#?}", r.diagnostics);
+            let build = build_dir(&cache, &r.job);
+
+            // Cut off mid-write, as by a cancelled run: main file and chapter.
+            for aux in ["main.aux", "chapters/ch1.aux"] {
+                std::fs::write(build.join(aux), "\\relax \n\\newlabel{s1}{{1").unwrap();
+                let r = go(&good, false);
+                assert!(r.ok, "{engine} {aux}: {:#?}", r.diagnostics);
+                assert!(!r.diagnostics.iter().any(|d| d.message.contains("undefined")), "{engine} {aux}: references resolved: {:#?}", r.diagnostics);
+            }
+
+            // Written with hyperref, then hyperref is removed.
+            assert!(go(&doc("\\usepackage{hyperref}", "text"), true).ok, "{engine}");
+            let r = go(&good, false);
+            assert!(r.ok, "{engine}: {:#?}", r.diagnostics);
+
+            // A real mistake is still reported at its line, keeps the PDF and leaves nothing to trip on.
+            for _ in 0..2 {
+                let r = go(&doc("", "\\foo"), false);
+                assert!(!r.ok && r.has_pdf, "{engine}");
+                let errs: Vec<_> = r.diagnostics.iter().filter(|d| d.severity == "error").collect();
+                assert_eq!((errs.len(), errs[0].line), (1, Some(6)), "{engine}: {errs:#?}");
+                assert!(!has_intermediates(&build, &build.join("main.tex")), "{engine}");
+                assert!(output_synctex(&cache, &r.job).is_ok() && job_meta(&cache, &r.job).is_some());
+            }
+            // Fixing it while typing (quick compile) gives a complete PDF again.
+            let r = go(&good, false);
+            assert!(r.ok && !r.diagnostics.iter().any(|d| d.message.contains("undefined")), "{engine}: {:#?}", r.diagnostics);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pdftex_only_settings_compile() {
+        let base = std::env::temp_dir().join(format!("nd-latex-pdftex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("lib")).unwrap();
+        let lib = base.join("lib").canonicalize().unwrap();
+        std::fs::write(lib.join("cv.tex"), "x").unwrap();
+        let cache = base.join("cache");
+        let jobs = LatexJobs::default();
+        let head = "\\documentclass{article}\n\\pdfminorversion=5 \\pdfcompresslevel=9 \\pdfobjcompresslevel=2\n\\input{glyphtounicode}\n\\pdfgentounicode=1\n\\pdfinfo{/Title (CV)}\n\\usepackage{iftex,graphicx,xcolor,hyperref,microtype,tikz}\n\\begin{document}\n\\href{https://example.com}{x}\n";
+        for engine in test_engines() {
+            // With and without a byte order mark; the engine is still detected correctly.
+            for bom in ["", "\u{feff}"] {
+                let check = if engine == "tectonic" { "\\ifXeTeX\\else\\wrongengine\\fi\n" } else { "\\ifPDFTeX\\else\\wrongengine\\fi\n" };
+                let ok = format!("{bom}{head}{check}\\end{{document}}\n");
+                let r = compile(&jobs, CompileRequest { library_root: &lib, rel: "cv.tex", content: &ok, full: true, engine_setting: engine, cache_dir: &cache }).unwrap();
+                assert!(r.ok, "{engine}: {:#?}", r.diagnostics);
+            }
+            let bad = format!("{head}\\foo\n\\end{{document}}\n");
+            let r = compile(&jobs, CompileRequest { library_root: &lib, rel: "cv.tex", content: &bad, full: true, engine_setting: engine, cache_dir: &cache }).unwrap();
+            assert_eq!(r.diagnostics.iter().find(|d| d.severity == "error").unwrap().line, Some(9), "{engine}: {:#?}", r.diagnostics);
+        }
+        assert_eq!(with_pdftex_shim("a\nb").lines().count(), 2);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
