@@ -22,6 +22,10 @@ type R<T> = Result<T, String>;
 /// Shortest allowed auto-sync interval.
 const MIN_INTERVAL: u32 = 15;
 const MAX_DIFF: usize = 400_000;
+/// NoteDeck's search index inside a library: rebuilt on demand and changed all the time, so
+/// it is not offered for commits, and "all changes" leaves it out.
+const SEARCH_INDEX: &str = ".notedeck/index.db";
+const NOT_SEARCH_INDEX: &str = ":(exclude).notedeck/index.db*";
 
 #[derive(Default)]
 pub struct GitSync {
@@ -187,7 +191,7 @@ fn status_of(app: &AppHandle, root: u32, loc: &Loc) -> R<GitStatus> {
     st.upstream = upstream;
     st.ahead = ahead;
     st.behind = behind;
-    st.files = files;
+    st.files = files.into_iter().filter(|f| !(f.worktree == "?" && f.path.starts_with(SEARCH_INDEX))).collect();
     st.has_remote = !run_ok(loc, &["remote"]).unwrap_or_default().trim().is_empty();
     Ok(st)
 }
@@ -257,7 +261,7 @@ pub async fn git_stage(app: AppHandle, root: u32, paths: Vec<String>) -> R<()> {
     check_paths(&paths)?;
     with_loc(app, root, move |app, loc| {
         let mut args = vec!["add", "-A", "--"];
-        let all = ["."];
+        let all = [".", NOT_SEARCH_INDEX];
         args.extend(if paths.is_empty() { all.iter().map(|s| *s).collect::<Vec<_>>() } else { paths.iter().map(|s| s.as_str()).collect() });
         run_ok(loc, &args)?;
         changed(app, root);
@@ -314,7 +318,7 @@ pub async fn git_commit(app: AppHandle, root: u32, message: String) -> R<String>
     with_loc(app, root, move |app, loc| {
         let staged = run(loc, &["diff", "--cached", "--quiet"])?;
         if staged.ok {
-            run_ok(loc, &["add", "-A", "--", "."])?;
+            run_ok(loc, &["add", "-A", "--", ".", NOT_SEARCH_INDEX])?;
         }
         let mut args = identity_args(app, loc);
         args.extend(["commit".to_string(), "-q".into(), "-m".into(), message.clone()]);
@@ -505,5 +509,23 @@ mod tests {
         assert!(check_paths(&["-rf".into()]).is_err());
         assert!(check_paths(&["../x".into()]).is_err());
         assert!(check_paths(&["a/b.md".into()]).is_ok());
+    }
+
+    #[test]
+    fn staging_everything_leaves_the_search_index_out() {
+        let dir = std::env::temp_dir().join(format!("nd-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("lib/.notedeck/sidecars")).unwrap();
+        for f in ["a.md", ".notedeck/index.db", ".notedeck/index.db-wal", ".notedeck/sidecars/a.md.notes.md"] {
+            std::fs::write(dir.join("lib").join(f), "x").unwrap();
+        }
+        // The library may be a folder inside the repository.
+        let loc = Loc::Local(dir.join("lib"));
+        if !run(&Loc::Local(dir.clone()), &["init", "-q"]).is_ok_and(|o| o.ok) {
+            return; // no git here
+        }
+        run_ok(&loc, &["add", "-A", "--", ".", NOT_SEARCH_INDEX]).unwrap();
+        let staged = run_ok(&loc, &["ls-files"]).unwrap();
+        assert_eq!(staged.lines().collect::<Vec<_>>(), [".notedeck/sidecars/a.md.notes.md", "a.md"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1321,6 +1321,7 @@ fn entry(state: &AppState, root: u32, path: String) -> Option<Entry> {
             name: path.rsplit('/').next().unwrap_or(&path).to_string(),
             kind: library::kind_of(std::path::Path::new(&path)).to_string(),
             path,
+            opened: 0,
         })
         .filter(|_| lib.id == root);
     }
@@ -1334,6 +1335,7 @@ fn entry(state: &AppState, root: u32, path: String) -> Option<Entry> {
         name: path.rsplit('/').next().unwrap_or(&path).to_string(),
         path,
         kind,
+        opened: 0,
     })
 }
 
@@ -1356,7 +1358,7 @@ pub fn overview(state: State<AppState>) -> Overview {
         favorites.extend(favs.into_iter().filter_map(|p| entry(&state, root.id, p)));
         recent.extend(
             recs.into_iter()
-                .filter_map(|(p, t)| entry(&state, root.id, p).map(|e| (t, e))),
+                .filter_map(|(p, t)| entry(&state, root.id, p).map(|e| (t, Entry { opened: t, ..e }))),
         );
         for (t, c) in tcs {
             *tags.entry(t).or_default() += c;

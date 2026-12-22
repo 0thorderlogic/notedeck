@@ -216,6 +216,9 @@ pub struct Entry {
     pub name: String,
     /// `library::kind_of`, or "folder".
     pub kind: String,
+    /// When it was last opened (unix seconds), for recent files; 0 otherwise.
+    #[serde(default)]
+    pub opened: i64,
 }
 
 /// Everything the sidebar's Favorites / Recent / Tags sections need.
