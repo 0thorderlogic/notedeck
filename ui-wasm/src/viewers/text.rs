@@ -356,6 +356,7 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
                 };
                 *slot_for_save.borrow_mut() = Some(ed.clone());
                 *editor_slot.borrow_mut() = Some(ed.clone());
+                ctx.track_editor(&ed);
 
                 let ed_focus = ed.clone();
                 let d_focus = destroyed.clone();

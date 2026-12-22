@@ -688,6 +688,7 @@ pub fn MarkdownEditor(ctx: ViewerCtx) -> impl IntoView {
                     }
                 };
                 *st.editor.borrow_mut() = Some(ed.clone());
+                ctx.track_editor(&ed);
                 st.refresh_embeds(text);
                 st.clone().update_preview(true).await;
                 if st.destroyed.get() {

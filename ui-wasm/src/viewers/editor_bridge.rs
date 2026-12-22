@@ -48,6 +48,10 @@ extern "C" {
     fn open_search(this: &EditorCore);
     #[wasm_bindgen(method, js_name = setDiagnostics)]
     fn set_diagnostics(this: &EditorCore, items: &JsValue);
+    #[wasm_bindgen(method, js_name = viewState)]
+    fn view_state(this: &EditorCore) -> JsValue;
+    #[wasm_bindgen(method, js_name = restoreView)]
+    fn restore_view(this: &EditorCore, state: &JsValue);
     #[wasm_bindgen(method)]
     fn destroy(this: &EditorCore);
 }
@@ -277,6 +281,21 @@ impl EditorHandle {
             let ser = serde_wasm_bindgen::Serializer::json_compatible();
             if let Ok(val) = items.serialize(&ser) {
                 c.set_diagnostics(&val);
+            }
+        }
+    }
+
+    /// Cursor and scroll position as JSON; None once destroyed.
+    pub fn view_state(&self) -> Option<serde_json::Value> {
+        let core = self.0.core.borrow();
+        serde_wasm_bindgen::from_value(core.as_ref()?.view_state()).ok().flatten()
+    }
+
+    /// Apply a `view_state`.
+    pub fn restore_view(&self, state: &serde_json::Value) {
+        if let Some(c) = self.0.core.borrow().as_ref() {
+            if let Ok(v) = state.serialize(&serde_wasm_bindgen::Serializer::json_compatible()) {
+                c.restore_view(&v);
             }
         }
     }

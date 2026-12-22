@@ -25,6 +25,9 @@ pub struct Root {
 pub struct TabRef {
     pub root: u32,
     pub path: String,
+    /// A preview tab: the next file (or folder) opened from the tree takes its place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
 }
 
 /// A custom UI theme imported from a JSON file (validated by `theme::parse_theme` in the backend).
@@ -649,6 +652,16 @@ mod tests {
         assert!(!c.autosave);
         let v: serde_json::Value = serde_json::from_str(json).unwrap();
         assert_eq!(serde_json::to_value(&c).unwrap(), v);
+    }
+
+    #[test]
+    fn tab_refs_load_with_and_without_the_preview_flag() {
+        let old: TabRef = serde_json::from_str(r#"{"root":1,"path":"a.md"}"#).unwrap();
+        assert!(!old.preview);
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"root":1,"path":"a.md"}"#);
+        let preview = TabRef { preview: true, ..old };
+        let json = serde_json::to_string(&preview).unwrap();
+        assert_eq!(serde_json::from_str::<TabRef>(&json).unwrap(), preview);
     }
 
     #[test]

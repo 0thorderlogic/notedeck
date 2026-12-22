@@ -94,6 +94,25 @@ pub struct ViewerCtx {
     pub set_status: Cb<String>,
     /// Open another file of the same library in the editor at an optional 1-based line.
     pub open_file: Rc<dyn Fn(String, Option<u32>)>,
+    /// What this file's viewer last returned through `keep_view` in the same mode (scroll
+    /// position, cursor ...): apply it when ready. None the first time.
+    pub saved_view: Option<serde_json::Value>,
+    /// Optional: give the shell a function that returns the viewer's state as JSON. It is called
+    /// just before the viewer is unmounted. Without one the shell restores plain scroll
+    /// positions by itself (see `viewstate.rs`).
+    pub keep_view: Cb<Rc<dyn Fn() -> Option<serde_json::Value>>>,
+}
+
+impl ViewerCtx {
+    /// Restore and remember the cursor and scroll position of a CodeMirror editor. Call once,
+    /// after mounting it.
+    pub fn track_editor(&self, ed: &editor_bridge::EditorHandle) {
+        if let Some(v) = &self.saved_view {
+            ed.restore_view(v);
+        }
+        let ed = ed.clone();
+        (self.keep_view)(Rc::new(move || ed.view_state()));
+    }
 }
 
 /// Pick the viewer for a file kind (viewers.js `openViewer`).

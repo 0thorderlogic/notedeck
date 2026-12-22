@@ -355,34 +355,40 @@ body.is-dragging iframe, .split.dragging iframe { pointer-events: none; }
 .tag.active small { color: var(--accent); opacity: 0.85; }
 
 /* ---------------------------------------------------------- multi-tab bar */
-#tab-bar {
+#tab-strip {
   display: flex;
-  align-items: stretch;
-  gap: 0;
+  align-items: center;
   height: 36px;
   padding: 0 8px;
   background: var(--bg-side);
-  border-bottom: 1px solid var(--border);
+  box-shadow: inset 0 -1px var(--border);
+  flex: none;
+}
+#tab-bar {
+  --fade-l: 0px;
+  --fade-r: 0px;
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
-  flex: none;
   scrollbar-width: none;
-  scroll-behavior: smooth;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fade-l), #000 calc(100% - var(--fade-r)), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade-l), #000 calc(100% - var(--fade-r)), transparent);
 }
-#tab-bar.has-overflow {
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
-  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
-}
-#tab-bar:empty { display: none; }
+#tab-bar.more-left { --fade-l: 24px; }
+#tab-bar.more-right { --fade-r: 24px; }
+#tab-list { flex: none; margin-left: 4px; }
 #tab-bar::-webkit-scrollbar { display: none; }
 
 .tab {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  min-width: 124px;
-  max-width: 210px;
-  padding: 0 8px 0 12px;
+  gap: 6px;
+  min-width: 112px;
+  max-width: 220px;
+  padding: 0 6px 0 12px;
   border: 0;
   border-right: 1px solid var(--border);
   background: transparent;
@@ -391,9 +397,15 @@ body.is-dragging iframe, .split.dragging iframe { pointer-events: none; }
   cursor: pointer;
   white-space: nowrap;
   position: relative;
-  flex: 0 0 auto;
+  /* Tabs shrink down to their minimum before the bar scrolls. */
+  flex: 0 1 auto;
   transition: background 0.1s ease, color 0.1s ease;
 }
+.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tab.dragging { background: var(--bg-active); }
+.tab.preview .tab-title { font-style: italic; }
+.tab.gone .tab-title { text-decoration: line-through; }
+.tab.gone { color: var(--fg-faint); }
 .tab:first-child { border-left: 1px solid var(--border); }
 .tab:hover { background: var(--bg-hover); color: var(--fg); }
 .tab.active {
@@ -420,17 +432,28 @@ body.is-dragging iframe, .split.dragging iframe { pointer-events: none; }
   background: var(--accent);
 }
 .tab .ic { width: 14px; height: 14px; }
-.tab-title { flex: 1; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.tab-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.tab-hint {
+  flex: 0 1 auto;
+  min-width: 24px;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--fg-faint);
+  font-size: 11px;
+  font-weight: 400;
+}
+/* The unsaved dot and the close button share one place, so tabs keep their width. */
+.tab-end { display: grid; place-items: center; flex: none; }
+.tab-end > * { grid-area: 1 / 1; }
 .tab-dirty {
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--warn);
-  flex: none;
-  display: none;
+  visibility: hidden;
 }
-.tab.dirty .tab-dirty { display: block; }
-.tab.dirty:hover .tab-dirty { display: none; }
+.tab.dirty:not(:hover) .tab-dirty { visibility: visible; }
 .tab-close {
   display: inline-flex;
   align-items: center;
@@ -448,8 +471,7 @@ body.is-dragging iframe, .split.dragging iframe { pointer-events: none; }
 }
 .tab:hover .tab-close,
 .tab.active .tab-close { opacity: 1; }
-.tab.dirty .tab-close { display: none; }
-.tab.dirty:hover .tab-close { display: inline-flex; opacity: 1; }
+.tab.dirty:not(:hover) .tab-close { opacity: 0; }
 .tab-close:hover { background: var(--bg-hover); color: var(--fg); }
 .tab-close .ic { width: 12px; height: 12px; }
 
@@ -463,6 +485,11 @@ body.is-dragging iframe, .split.dragging iframe { pointer-events: none; }
   border-bottom: 1px solid var(--border);
   background: var(--bg);
   flex: none;
+  /* It adapts to its own width: see the container queries below. The tags popover hangs over
+     the viewer, hence the z-index. */
+  container: toolbar / inline-size;
+  position: relative;
+  z-index: 31;
 }
 .nav-group {
   display: inline-flex;
@@ -505,13 +532,17 @@ body.is-dragging iframe, .split.dragging iframe { pointer-events: none; }
   white-space: nowrap;
   max-width: 220px;
 }
+/* The folders give way first; the file name stays readable. */
+.breadcrumb .crumb:not(.current) { flex-shrink: 1000; min-width: 30px; }
+.crumb-above { display: none; flex: none; }
 .crumb > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 button.crumb:hover { background: var(--bg-hover); color: var(--fg); }
-.crumb.current { color: var(--fg); font-weight: 500; cursor: default; max-width: 340px; flex: 0 1 auto; min-width: 0; }
+.crumb.current { color: var(--fg); font-weight: 500; cursor: default; max-width: none; flex: 0 1 auto; min-width: 0; display: block; }
+.crumb.current .ic { vertical-align: -3px; margin-right: 4px; }
 .crumb-sep { color: var(--fg-faint); font-size: 12px; user-select: none; flex: none; }
 
 .tb-actions {
@@ -526,35 +557,53 @@ button.crumb:hover { background: var(--bg-hover); color: var(--fg); }
   gap: 2px;
   flex: none;
 }
-.tb-save-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--fg-faint);
-  opacity: 0.45;
-  flex: none;
-  margin: 0 4px;
+.tags-edit { position: relative; display: flex; align-items: center; gap: 4px; }
+.tags-inline { display: flex; align-items: center; gap: 4px; }
+.tags-inline .tag { max-width: 110px; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag-count {
+  display: none;
+  position: absolute;
+  top: 1px;
+  right: 0;
+  min-width: 13px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--fg-muted);
+  color: var(--bg);
+  font: 600 9px/13px var(--sans);
+  text-align: center;
 }
-.tb-save-dot.saved { background: var(--ok); opacity: 0.7; }
-.tb-save-dot.dirty { background: var(--warn); opacity: 1; }
-.tags-edit { display: flex; align-items: center; gap: 3px; flex-wrap: nowrap; margin-right: 4px; }
+.tag-count.over { display: block; }
+.tags-pop {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 248px;
+  padding: 8px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+}
+.tags-list { display: flex; flex-wrap: wrap; gap: 4px; }
+.tags-list:not(:empty) { margin-bottom: 8px; }
 .tag.chip { cursor: default; padding: 1px 3px 1px 7px; font-size: 12px; color: var(--fg-muted); }
 .tag.chip button { display: inline-flex; border: 0; background: none; padding: 1px; border-radius: 3px; cursor: pointer; color: var(--fg-faint); }
 .tag.chip button:hover { color: var(--danger); background: var(--danger-soft); }
 .tag.chip .ic { width: 12px; height: 12px; }
 .tag-input {
-  width: 62px;
-  border: 1px dashed var(--border-strong);
+  width: 100%;
+  height: 28px;
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
-  padding: 2px 6px;
+  padding: 0 8px;
   background: transparent;
   font-size: 12px;
   outline: none;
   color: var(--fg);
-  transition: width 0.14s ease, border-color 0.12s ease;
 }
 .tag-input::placeholder { color: var(--fg-faint); }
-.tag-input:focus { width: 108px; border-style: solid; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); background: var(--bg-elev); }
+.tag-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); background: var(--bg-elev); }
 
 .icon-btn {
   display: inline-flex;
@@ -655,6 +704,32 @@ button.crumb:hover { background: var(--bg-hover); color: var(--fg); }
 .seg-btn:hover { color: var(--fg); }
 .seg-btn.active { background: var(--bg-elev); color: var(--fg); box-shadow: var(--shadow-sm); }
 .seg-btn .ic { width: 13px; height: 13px; }
+
+/* A long path would leave stumps of its folders: they go behind one button early. */
+@container toolbar (max-width: 1000px) {
+  .crumb-above.long { display: inline-flex; }
+  span.crumb-above.long { margin: 0 -4px; }
+  .breadcrumb.has-above.long > :not(.current) { display: none; }
+}
+/* The toolbar at narrow widths. Everything hidden here is also in the "More actions" menu. */
+@container toolbar (max-width: 780px) {
+  .tags-inline { display: none; }
+  .tag-count { display: block; }
+  .tb-note-btn > span:not(.note-dot), .tb-actions .btn.small > span { display: none; }
+  .tb-note-btn { border-color: transparent; padding: 0 7px; }
+}
+@container toolbar (max-width: 620px) {
+  .seg-btn > span { display: none; }
+  .crumb-above { display: inline-flex; }
+  span.crumb-above { margin: 0 -4px; }
+  .breadcrumb.has-above > :not(.current) { display: none; }
+  .tb-sep { display: none; }
+}
+@container toolbar (max-width: 480px) {
+  #tb-fav, #tb-ext, #tb-notes { display: none; }
+  /* Only the mode to switch to, so the file name keeps room. */
+  .seg-btn.active { display: none; }
+}
 
 /* ---------------------------------------------------------- viewer wrap, find bar, outline popover */
 #viewer-wrap {
@@ -941,9 +1016,30 @@ html[data-theme="dark"] .kind-markdown .note-frame { background: var(--bg); }
 }
 .status-left, .status-right { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.status-words, .status-note-saved { color: var(--fg-muted); white-space: nowrap; }
-.status-dirty { display: none; color: var(--warn); font-weight: 500; white-space: nowrap; }
-body.dirty .status-dirty { display: inline; }
+.status-words, .status-save { color: var(--fg-muted); white-space: nowrap; }
+.status-right { flex: none; }
+.status-save.unsaved { color: var(--warn); font-weight: 500; }
+.status-save.failed { color: var(--danger); font-weight: 500; }
+
+/* ---------------------------------------------------------- focus mode */
+body.zen #activity-rail, body.zen #sidebar, body.zen #resizer,
+body.zen #tab-strip, body.zen #statusbar, body.zen #tb-sidebar-toggle { display: none; }
+
+/* ---------------------------------------------------------- keyboard shortcuts window */
+.modal.shortcuts { width: min(820px, 94vw); max-height: 88vh; display: flex; flex-direction: column; padding-bottom: 8px; }
+.shortcuts-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.shortcuts-head h2 { margin: 0; }
+.shortcuts-groups { columns: 2; column-gap: 32px; overflow: auto; margin-right: -8px; padding-right: 8px; }
+.shortcuts-groups section { break-inside: avoid; margin-bottom: 16px; }
+.shortcuts-groups h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--fg-muted); }
+.shortcuts-groups dl { margin: 0; }
+.shortcuts-groups dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding: 4px 0; border-bottom: 1px solid var(--border); }
+.shortcuts-groups dl > div:last-child { border-bottom: 0; }
+.shortcuts-groups dd { margin: 0; text-align: right; }
+.shortcuts-groups .combo { display: inline-block; white-space: nowrap; }
+.shortcuts-groups .combo kbd + kbd { margin-left: 2px; }
+.shortcuts-groups .or { margin: 0 4px; font-size: 11px; color: var(--fg-faint); }
+@media (max-width: 760px) { .shortcuts-groups { columns: 1; } }
 
 /* ---------------------------------------------------------- sub-toolbars */
 .sub-toolbar {
@@ -1653,6 +1749,8 @@ mark.nd-find-hit.nd-find-active,
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow);
 }
+/* A long list of tabs scrolls (menus with submenus are short, and clipping would hide those). */
+.ctx-menu:not(:has(.ctx-sub)) { max-height: calc(100vh - 12px); max-width: min(480px, 96vw); overflow-y: auto; }
 .ctx-item {
   display: flex;
   align-items: center;
@@ -1667,7 +1765,7 @@ mark.nd-find-hit.nd-find-active,
   font-size: 13px;
   color: var(--fg);
 }
-.ctx-item span { flex: 1; white-space: nowrap; }
+.ctx-item span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ctx-item .ic { flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
 .ctx-item:hover { background: var(--accent-soft); color: var(--fg); }
 .ctx-item:hover .ic { color: var(--accent); }
@@ -3549,6 +3647,7 @@ pre.git-diff { max-height: 60vh; overflow: auto; font: 12px/1.45 var(--mono, mon
 pre.git-diff .add { color: #46a758; } pre.git-diff .del { color: #e5484d; } pre.git-diff .hunk { color: #0090ff; } pre.git-diff .meta { opacity: .6; }
 
 /* ------------------------------------------------------------------ presence (top right) */
+#toolbar .presence:empty, #toolbar .presence:not(:has(.avatar)) { display: none; }
 #toolbar .presence { margin-left: auto; display: flex; align-items: center; gap: 0; padding-left: 8px; flex: none; }
 .presence .avatar {
   width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--bg-toolbar, var(--bg, #1e1e1e));

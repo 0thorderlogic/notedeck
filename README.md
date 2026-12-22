@@ -184,20 +184,24 @@ JSON themes are built in.
 
 ## Keyboard shortcuts
 
+Press `F1` in the app for this list.
+
 | Keys | Action |
 |---|---|
 | Ctrl+K / Ctrl+P | Search and commands |
-| Ctrl+O / Ctrl+Shift+O | Open a file / add a folder |
-| Ctrl+F | Find in the open document |
-| Ctrl+E | Toggle view / edit; in the Markdown editor, cycle Live / Split / Source |
-| Ctrl+S | Save |
 | Ctrl+N | New note in the current folder |
+| Ctrl+O / Ctrl+Shift+O | Open a file / add a folder |
 | F2 | Rename the open file |
-| Ctrl+W | Close tab |
-| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PageDown / Ctrl+PageUp | Next / previous tab |
+| Ctrl+1 to Ctrl+9 | Go to a tab (9: the last one) |
+| Ctrl+W / Ctrl+Shift+T | Close the tab / reopen the last closed one |
 | Alt+Left / Alt+Right | Back / forward |
-| Ctrl+\\ | Toggle sidebar |
+| Ctrl+E | Toggle view / edit; in the Markdown editor, cycle Live / Split / Source |
+| Ctrl+F | Find in the open document |
 | Alt+N | Toggle the companion note |
+| Ctrl+\\ | Toggle the sidebar (also Ctrl+B while not editing text) |
+| F11 | Focus mode |
+| Ctrl+S | Save |
 | Ctrl+B / Ctrl+I | Bold / italic (Markdown editor) |
 | Ctrl+Enter | Full LaTeX compile; run the notebook cell |
 | Shift+Enter | Run the notebook cell |

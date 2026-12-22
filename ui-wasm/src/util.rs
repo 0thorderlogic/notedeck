@@ -256,6 +256,25 @@ pub fn fmt_date(secs: i64) -> String {
     }
 }
 
+/// A date in a sentence, always with its day: "today at 06:47", "yesterday at 18:02", "3 Dec 2026".
+pub fn fmt_when(secs: i64) -> String {
+    let day = |x: &js_sys::Date| js_call(x, "toDateString", &[]).and_then(|v| v.as_string()).unwrap_or_default();
+    let d = js_sys::Date::new(&JsValue::from_f64(secs as f64 * 1000.0));
+    let yesterday = js_sys::Date::new_0();
+    yesterday.set_date(yesterday.get_date().wrapping_sub(1));
+    let word = if day(&d) == day(&js_sys::Date::new_0()) {
+        "today"
+    } else if day(&d) == day(&yesterday) {
+        "yesterday"
+    } else {
+        return fmt_date(secs);
+    };
+    let time = js_call(&d, "toLocaleTimeString", &[js_sys::Array::new().into(), js_obj(&[("hour", "2-digit"), ("minute", "2-digit")])])
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    format!("{word} at {time}")
+}
+
 /// Display name of a file kind (`KIND_LABEL` in app.js).
 pub fn kind_label(kind: &str) -> &'static str {
     match kind {

@@ -319,10 +319,47 @@ pub fn Home() -> impl IntoView {
     }
 }
 
+/// The open file (or a tab's file) no longer exists.
 #[component]
 pub fn Missing() -> impl IntoView {
-    view! {
-        <div class="empty-state"><h2>"This file was moved or deleted"</h2><p class="muted">"It no longer exists in the library."</p></div>
+    let store = use_store();
+    move || {
+        let Some((t, moved)) = store.missing.get() else { return ().into_any() };
+        let name = crate::util::base_name(&t.path).to_string();
+        let gone = untrack(|| store.is_gone(t.root, &t.path));
+        let (title, text) = if gone {
+            (format!("\u{201c}{name}\u{201d} was moved or deleted"), "It is no longer in the library. If it comes back, it opens here again.".to_string())
+        } else {
+            (format!("\u{201c}{name}\u{201d} is not available"), format!("The library \u{201c}{}\u{201d} is not connected.", store.root_name(t.root)))
+        };
+        let close = {
+            let t = t.clone();
+            move |_| {
+                let i = store.tabs.with_untracked(|v| v.iter().position(|x| x.root == t.root && x.path == t.path));
+                spawn(async move {
+                    match i {
+                        Some(i) => store.close_tab(i).await,
+                        None => store.show_home(),
+                    }
+                });
+            }
+        };
+        let root = t.root;
+        view! {
+            <div class="empty-state">
+                <div class="big-icon">{icon_view("file", "")}</div>
+                <h2>{title}</h2>
+                <p class="muted">{text}</p>
+                <div class="row-btns">
+                    {moved.map(|p| {
+                        let (label, old) = (format!(" Open {p}"), t.path.clone());
+                        view! { <button class="btn primary" id="missing-open" on:click=move |_| store.follow_moved(root, &old, &p)>{icon_view("arrowRight", "")}{label}</button> }
+                    })}
+                    <button class="btn" id="missing-close" on:click=close>"Close tab"</button>
+                </div>
+            </div>
+        }
+        .into_any()
     }
 }
 

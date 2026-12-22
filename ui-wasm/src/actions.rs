@@ -23,8 +23,9 @@ impl Store {
         let is_root = t.path.is_empty();
         if !from_toolbar {
             let tt = t.clone();
-            items.push(CtxItem::new("Open", if t.is_dir { "folderOpen" } else { "eye" }, move || {
+            items.push(CtxItem::new("Open in new tab", if t.is_dir { "folderOpen" } else { "eye" }, move || {
                 self.reveal_in_tree(tt.root, &tt.path);
+                self.pin_tab(tt.root, &tt.path);
                 let tt = tt.clone();
                 spawn(async move { self.open_entry(tt.root, &tt.path, None).await });
             }));
@@ -33,6 +34,7 @@ impl Store {
             let tt = t.clone();
             items.push(
                 CtxItem::new("Edit", "edit", move || {
+                    self.pin_tab(tt.root, &tt.path);
                     let tt = tt.clone();
                     spawn(async move { self.open_entry(tt.root, &tt.path, Some(true)).await });
                 })
@@ -289,6 +291,7 @@ impl Store {
             Ok((r, rel_path)) => {
                 self.refresh_all().await;
                 self.reveal_in_tree(r.id, &rel_path);
+                self.pin_tab(r.id, &rel_path);
                 self.open_entry(r.id, &rel_path, None).await;
             }
             Err(e) => toast_err(e),
@@ -363,6 +366,7 @@ impl Store {
             Ok(path) => {
                 self.load_tree(root).await;
                 self.reveal_in_tree(root, &path);
+                self.pin_tab(root, &path);
                 self.open_entry(root, &path, Some(true)).await;
             }
             Err(e) => toast_err(e),

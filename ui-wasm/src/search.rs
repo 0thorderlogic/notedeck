@@ -5,7 +5,7 @@ use leptos::prelude::*;
 use serde_json::json;
 use wasm_bindgen::JsCast;
 
-use crate::state::{use_store, Current, MainView, SearchRow, Store};
+use crate::state::{use_store, Current, SearchRow, Store};
 use notedeck_types::{MatchLocation, SearchResult};
 use crate::tauri::invoke;
 use crate::util::{by_id, icon_view, kind_icon_static, parent_path, query, sleep, spawn, storage_set, timeout, toast, toast_err};
@@ -97,10 +97,7 @@ fn run_command(store: Store, id: &str) {
             let on = store.toggle_paper_dim();
             toast(if on { "Night Paper enabled" } else { "Night Paper disabled" }, "info");
         }
-        "open-graph" => {
-            store.viewer_class.set("viewer kind-graph".into());
-            store.main.set(MainView::Graph);
-        }
+        "open-graph" => spawn(async move { store.open_graph().await }),
         "open-folder-table" => {
             storage_set("ndFolderMode", "table");
             if let Some((root, dir)) = current_folder(store) {
