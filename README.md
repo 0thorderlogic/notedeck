@@ -135,8 +135,10 @@ sandboxed.
 ![HTML note](docs/screenshots/html.png)
 
 ### LaTeX with live PDF preview
-Type on the left, see the compiled PDF on the right. Multi-file projects, BibTeX and SyncTeX
-(jump between source and PDF) work; *Export PDF* saves the result next to the source.
+Type on the left, see the compiled PDF on the right. A project with many files is one document:
+open any chapter and the same PDF stays where you were reading. The bar names the main file, and
+its menu lets you choose another; a panel shows the contents of the whole document and its files.
+BibTeX and SyncTeX (jump between source and PDF) work; *Save the PDF next to the source* keeps a copy.
 
 ![LaTeX editor and PDF preview](docs/screenshots/latex.png)
 
@@ -165,7 +167,7 @@ JSON themes are built in.
 | **`html-live` blocks** | A fenced block that runs as a small offline HTML/JavaScript widget in a sandbox. |
 | **Folder views** | Files, Table, Kanban and Gallery, with sorting, filters and inline editing of tags and properties. Markdown properties go in the note's frontmatter; other files keep theirs in `.notedeck/meta.json`. |
 | **HTML notes** | Rendered exactly, with their own CSS, images and JavaScript, in a sandbox. |
-| **LaTeX (.tex)** | Editor with live PDF preview, compiled by the bundled Tectonic or an installed pdflatex/xelatex/lualatex. SyncTeX, *Export PDF*, and tables filled from a spreadsheet range. |
+| **LaTeX (.tex)** | Editor with live PDF preview, compiled by the bundled Tectonic or an installed pdflatex/xelatex/lualatex. SyncTeX, and tables filled from a spreadsheet range. |
 | **Jupyter notebooks (.ipynb)** | View, edit and run. Uses the project's virtual environment or an installed kernel, or sets up a managed Python with [uv](https://docs.astral.sh/uv/). |
 | **PDF** | pdf.js viewer with page navigation, zoom, find, text selection, highlights with comments, and a Night Paper mode for dark theme. |
 | **Word (.docx)** | Rendered in Rust (headings, lists, tables, images, headers/footers, footnotes) with outline, word count and find. Read-only. |
@@ -202,6 +204,9 @@ JSON themes are built in.
 | Ctrl+Enter | Full LaTeX compile; run the notebook cell |
 | Shift+Enter | Run the notebook cell |
 | Ctrl+J | Jump from LaTeX source to the PDF |
+| F12, Ctrl+click | Open the file, label or citation of a LaTeX `\input`, `\ref` or `\cite` |
+| Ctrl+Alt+1 / 2 / 3 | LaTeX: source only, both, PDF only |
+| Ctrl+Alt+O | Contents and files of the LaTeX document |
 
 ## Where data lives
 
