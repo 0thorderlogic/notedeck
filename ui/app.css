@@ -1977,6 +1977,7 @@ body.is-dragging, body.is-dragging * { cursor: grabbing !important; }
   background: none;
   color: var(--fg);
   align-items: baseline;
+  flex-wrap: wrap;
   text-align: left;
   font: 13px/1.45 var(--sans);
   cursor: pointer;
@@ -1987,8 +1988,8 @@ body.is-dragging, body.is-dragging * { cursor: grabbing !important; }
 .tex-problem .sev { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--fg-faint); }
 .tex-problem.error .sev { background: var(--danger); }
 .tex-problem.warning { color: var(--fg-muted); }
-.tex-problem .msg { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: text; }
-.tex-problem .where { flex: none; max-width: 45%; color: var(--fg-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; text-align: right; }
+.tex-problem .msg { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; user-select: text; }
+.tex-problem .where { flex: 0 1 auto; max-width: calc(100% - 15px); margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
 .tex-log {
   margin: 0;
   padding: 8px 12px;
