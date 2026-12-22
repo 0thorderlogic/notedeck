@@ -1,11 +1,13 @@
 //! Where the user was in each file, for the session: view or edit mode, scroll position, cursor.
 //!
 //! The shell asks for it just before a viewer is unmounted and gives it back when the same file
-//! opens again in the same mode. A viewer takes part in one of two ways:
+//! opens again in the same mode. A viewer takes part in one of these ways:
 //! - It calls `ctx.keep_view` with a function returning its state as JSON, and applies
 //!   `ctx.saved_view` when it is ready (CodeMirror editors: `ctx.track_editor(&editor)`).
+//! - It remembers its place itself (Markdown view, PDF): `ctx.keep_view` with `|| None`, or
+//!   nothing for a `.pdf-container`.
 //! - It does nothing: the shell restores the scroll position of the elements inside `#viewer`,
-//!   the main text area's selection, and the scroll position of a preview frame.
+//!   and the scroll position of a preview frame.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,7 +17,7 @@ use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{Element, HtmlIFrameElement, HtmlTextAreaElement};
+use web_sys::{Element, HtmlIFrameElement};
 
 use crate::state::{key, Current, MainView, Store};
 use crate::util::{by_id, document, query, sleep, spawn};
@@ -72,7 +74,10 @@ pub fn cancel_restore() {
 
 /// A viewer registered its own state function.
 pub fn set_getter(f: GetState) {
-    LIVE.with_borrow_mut(|l| l.getter = Some(f));
+    LIVE.with_borrow_mut(|l| {
+        l.getter = Some(f);
+        l.frame_until = 0.0; // it scrolls its preview frame itself, too
+    });
 }
 
 /// Start tracking a viewer that is about to mount; returns the state it left last time.
@@ -122,28 +127,19 @@ fn nth(sel: &str, i: u64) -> Option<Element> {
     document().query_selector_all(sel).ok()?.item(i as u32)?.dyn_into().ok()
 }
 
-fn main_textarea() -> Option<HtmlTextAreaElement> {
-    query("#viewer textarea.editor, #viewer textarea.tex-input")?.dyn_into().ok()
-}
-
 fn ratio(el: &Element) -> f64 {
     let max = el.scroll_height() - el.client_height();
     if max > 0 { el.scroll_top() as f64 / max as f64 } else { 0.0 }
 }
 
-/// Scroll positions (and the selection of the main text area) read from the page.
+/// Scroll positions read from the page.
 fn capture_dom() -> Value {
-    if let Some(ta) = main_textarea() {
-        return json!({
-            "text": [ta.selection_start().ok().flatten(), ta.selection_end().ok().flatten()],
-            "top": ta.scroll_top(), "ratio": ratio(&ta),
-        });
-    }
     let mut list = Vec::new();
     let mut biggest = (0, 0.0);
     for el in scrollers() {
         let (top, left) = (el.scroll_top(), el.scroll_left());
-        if top == 0 && left == 0 {
+        // PDF panes remember their page themselves (`PdfHandle::remember_place`).
+        if (top == 0 && left == 0) || el.class_list().contains("pdf-container") {
             continue;
         }
         let area = el.client_width() * el.client_height();
@@ -156,7 +152,7 @@ fn capture_dom() -> Value {
             .ok()
             .and_then(|l| (0..l.length()).find(|i| l.item(*i).is_some_and(|n| n.is_same_node(Some(&el)))))
             .unwrap_or(0);
-        list.push(json!({"sel": sel, "i": idx, "top": top, "left": left, "h": el.scroll_height()}));
+        list.push(json!({"sel": sel, "i": idx, "top": top, "left": left}));
     }
     json!({ "scroll": list, "ratio": biggest.1 })
 }
@@ -218,24 +214,14 @@ impl Store {
         spawn(async move {
             let until = js_sys::Date::now() + RESTORE_MS;
             let mut left: Vec<Value> = state.get("scroll").and_then(Value::as_array).cloned().unwrap_or_default();
-            let mut text = state.get("text").is_some();
-            let place = state.get("place").and_then(Value::as_f64);
-            text |= place.is_some();
             loop {
                 sleep(if epoch.is_some() { 40 } else { 0 }).await;
                 if !live() {
                     return;
                 }
                 let last = js_sys::Date::now() > until;
-                left.retain_mut(|e| !scroll_back(e, last));
-                if text && main_textarea().is_some_and(|ta| text_back(&ta, &state, place)) {
-                    text = false;
-                    sleep(60).await; // after the editor focused itself, which scrolls to the caret
-                    if let Some(ta) = main_textarea().filter(|_| live()) {
-                        text_back(&ta, &state, place);
-                    }
-                }
-                if last || (left.is_empty() && !text) {
+                left.retain(|e| !scroll_back(e, last));
+                if last || left.is_empty() {
                     return;
                 }
             }
@@ -244,54 +230,16 @@ impl Store {
 }
 
 /// Scroll one element back; false while it is missing or still too short.
-fn scroll_back(e: &mut Value, last: bool) -> bool {
+fn scroll_back(e: &Value, last: bool) -> bool {
     let num = |k: &str| e.get(k).and_then(Value::as_f64).unwrap_or(0.0);
     let left = num("left") as i32;
     let Some(el) = e.get("sel").and_then(Value::as_str).and_then(|s| nth(s, num("i") as u64)) else { return false };
-    let mut top = num("top");
-    // PDF pages may be shown at another zoom than last time.
-    if el.class_list().contains("pdf-container") && num("h") > 0.0 {
-        if el.scroll_height() <= el.client_height() {
-            return false;
-        }
-        top *= el.scroll_height() as f64 / num("h");
-        // pdf.js scrolls to its first page while it starts: done once our position has held.
-        let held = if (el.scroll_top() as f64 - top).abs() < 2.0 { num("held") + 1.0 } else { 0.0 };
-        if held == 0.0 {
-            el.set_scroll_top(top.round() as i32);
-            el.set_scroll_left(left);
-        }
-        e["held"] = json!(held);
-        return held > 10.0;
-    }
+    let top = num("top");
     if !last && ((el.scroll_height() - el.client_height()) as f64) < top - 1.0 {
         return false;
     }
     el.set_scroll_top(top.round() as i32);
     el.set_scroll_left(left);
-    true
-}
-
-/// Selection and scroll position of a text area; false while its text has not loaded.
-fn text_back(ta: &HtmlTextAreaElement, state: &Value, place: Option<f64>) -> bool {
-    if ta.has_attribute("readonly") || ta.text_length() == 0 {
-        return false;
-    }
-    let at = |i: usize| state.get("text").and_then(|t| t.get(i)).and_then(Value::as_u64).map(|v| v as u32);
-    if let (Some(a), Some(b)) = (at(0), at(1)) {
-        let _ = ta.set_selection_range(a, b);
-    }
-    let same = state.get("ratio").and_then(Value::as_f64);
-    match place {
-        Some(p) if same.is_none_or(|r| (r - p).abs() > 0.02) => {
-            ta.set_scroll_top((p * (ta.scroll_height() - ta.client_height()) as f64).round() as i32)
-        }
-        _ => {
-            if let Some(top) = state.get("top").and_then(Value::as_i64) {
-                ta.set_scroll_top(top as i32);
-            }
-        }
-    }
     true
 }
 

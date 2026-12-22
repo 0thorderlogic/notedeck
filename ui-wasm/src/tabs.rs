@@ -233,8 +233,11 @@ fn open_tab_menu(store: Store, ev: web_sys::MouseEvent, idx: usize, t: Target) {
         }).hint("Ctrl+F"));
     }
 
-    let has_new_window = last > 0 || crate::tauri::window_target().is_none();
-    if last > 0 || !t.path.is_empty() || has_new_window {
+    // SSH libraries stay in one window (see `open_tab_window`).
+    let remote = store.config.with_untracked(|c| c.roots.iter().any(|r| r.id == t.root && r.path.starts_with("ssh://")));
+    let has_new_window = !remote && (last > 0 || crate::tauri::window_target().is_none());
+    // A library tab has nothing to rename or find: don't stack two separators.
+    if (last > 0 || !t.path.is_empty() || has_new_window) && items.last().is_some_and(|i| !i.sep) {
         items.push(CtxItem::sep());
     }
     if last > 0 {
@@ -268,7 +271,9 @@ fn open_tab_menu(store: Store, ev: web_sys::MouseEvent, idx: usize, t: Target) {
         }));
     }
 
-    items.push(CtxItem::sep());
+    if items.last().is_some_and(|i| !i.sep) {
+        items.push(CtxItem::sep());
+    }
     items.push(CtxItem::new("Copy relative path", "file", move || {
         copy_to_clipboard(rel_path.clone());
     }));

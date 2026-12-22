@@ -195,6 +195,14 @@ pub struct Store {
     pub opened_ms: StoredValue<f64>,
     /// The last file status line written to the status bar.
     pub file_status: StoredValue<String>,
+    // --- sidebar area: file tree, folder view, search palette
+    /// Show LaTeX build files (.aux, .log …) in the file lists.
+    pub show_build: RwSignal<bool>,
+    pub tree_filter_open: RwSignal<bool>,
+    pub tree_filter: RwSignal<String>,
+    pub folder_mode: RwSignal<crate::folder_views::FolderMode>,
+    /// The search in the palette is still running.
+    pub search_busy: RwSignal<bool>,
 }
 
 /// Not the older "paperDim": that one was easy to switch on by accident and stuck, so
@@ -247,7 +255,7 @@ impl Store {
             history: RwSignal::new(Vec::new()),
             hist_idx: RwSignal::new(-1),
             navigating: StoredValue::new(false),
-            folder_sort: RwSignal::new((SortCol::Name, true)),
+            folder_sort: RwSignal::new(crate::folder::sort_from_storage()),
             folder_filter: RwSignal::new(String::new()),
             words: RwSignal::new(None),
             find_open: RwSignal::new(false),
@@ -286,6 +294,11 @@ impl Store {
             saved_ms: StoredValue::new(0.0),
             opened_ms: StoredValue::new(0.0),
             file_status: StoredValue::new(String::new()),
+            show_build: RwSignal::new(ls_flag("ndShowBuild")),
+            tree_filter_open: RwSignal::new(false),
+            tree_filter: RwSignal::new(String::new()),
+            folder_mode: RwSignal::new(crate::folder_views::FolderMode::from_storage()),
+            search_busy: RwSignal::new(false),
         }
     }
 

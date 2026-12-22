@@ -74,6 +74,7 @@ export function startCollab(view, opts) {
   let ready = false;
   let syncTimer = null;
   let rejoinTimer = null;
+  let drops = 0; // lets a join notice the connection dropped again while it waited
 
   const badge = document.createElement('div');
   badge.className = 'nd-collab-badge';
@@ -201,7 +202,12 @@ export function startCollab(view, opts) {
     const p = ev.payload || {};
     if (p.root !== root) return;
     if (p.t === 'down') {
+      drops++;
       status('offline', 'offline');
+      // No 'left' will come for the old connection, and ids are new after a rejoin.
+      const gone = [...peerClients.values()].flatMap((ids) => [...ids]);
+      awarenessProtocol.removeAwarenessStates(awareness, gone, 'remote');
+      peerClients.clear();
       renderPresence();
       scheduleRejoin();
       return;
@@ -220,6 +226,7 @@ export function startCollab(view, opts) {
   }
 
   async function join(rejoin) {
+    const dropsBefore = drops;
     const res = await t.core.invoke('collab_join', { root, path });
     if (destroyed) return;
     const id = res.identity || {};
@@ -251,6 +258,11 @@ export function startCollab(view, opts) {
     const queued = pending;
     pending = [];
     for (const p of queued) handle(p.from, p.data);
+    // attach() does this the first time only.
+    if (rejoin && attached && drops === dropsBefore) {
+      status('live', 'live');
+      renderPresence();
+    }
   }
 
   function scheduleRejoin() {

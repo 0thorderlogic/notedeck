@@ -102,6 +102,26 @@ export class EditorCore {
     this.handle?.replaceSelection(String(text ?? ""));
   }
 
+  getTopLine() {
+    return this.handle ? this.handle.getTopLine() : 1;
+  }
+
+  scrollToLine(line) {
+    this.handle?.scrollToLine(line);
+  }
+
+  setCursorLine(line) {
+    this.handle?.setCursorLine(line);
+  }
+
+  format(name) {
+    this.handle?.format(name);
+  }
+
+  setBaseUrl(url) {
+    this.handle?.setBaseUrl(url);
+  }
+
   openSearch() {
     this.handle?.openSearch();
   }
