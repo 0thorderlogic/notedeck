@@ -244,10 +244,10 @@ fn EditorPage() -> impl IntoView {
     view! {
         <SetRow label="Text size" hint="Used where you edit notes, LaTeX and text files.">
             <div class="stepper">
-                <button class="icon-btn small" title="Smaller" aria-label="Smaller text" disabled=move || size() <= *FONT_SIZES.start()
+                <button class="icon-btn small" title="Smaller" aria-label="Smaller text" disabled={move || size() <= *FONT_SIZES.start()}
                     on:click=move |_| set_size(store.config.with_untracked(|c| c.font_size) - 1)>{icon_view("minus", "")}</button>
                 <span>{move || format!("{} px", size())}</span>
-                <button class="icon-btn small" title="Larger" aria-label="Larger text" disabled=move || size() >= *FONT_SIZES.end()
+                <button class="icon-btn small" title="Larger" aria-label="Larger text" disabled={move || size() >= *FONT_SIZES.end()}
                     on:click=move |_| set_size(store.config.with_untracked(|c| c.font_size) + 1)>{icon_view("plus", "")}</button>
             </div>
         </SetRow>

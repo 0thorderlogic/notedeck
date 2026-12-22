@@ -394,7 +394,12 @@ fn TreeFilter() -> impl IntoView {
             <input id="tree-filter" placeholder="Filter files" spellcheck="false" autocomplete="off" aria-label="Filter files by name"
                 on:input=move |ev| {
                     let v = event_target_value(&ev);
-                    timer.with_value(|t| t.set(100, move || store.tree_filter.set(v)));
+                    timer.with_value(|t| t.set(100, move || {
+                        store.tree_filter.set(v);
+                        if let Some(area) = by_id("side-scroll") {
+                            area.set_scroll_top(0);
+                        }
+                    }));
                 }
                 on:keydown=move |ev: web_sys::KeyboardEvent| match ev.key().as_str() {
                     "Escape" => {

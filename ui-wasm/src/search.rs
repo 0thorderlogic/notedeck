@@ -256,6 +256,8 @@ impl Store {
     pub fn open_search(self) {
         if !self.search_open.get_untracked() {
             OPENER.with(|o| *o.borrow_mut() = focused());
+            // A new search starts from the recent files.
+            self.search_query.set(String::new());
         }
         self.search_open.set(true);
         timeout(0, move || {
@@ -274,8 +276,14 @@ impl Store {
         }
     }
 
-    /// Debounced (120 ms) search of the current input value.
+    /// Debounced (120 ms) search of the current input value; recent files and commands need no
+    /// waiting.
     pub fn run_search(self) {
+        if self.search_query.with_untracked(|q| q.trim().is_empty() || q.starts_with('>')) {
+            self.search_timer.with_value(|t| t.clear());
+            spawn(async move { self.search_now().await });
+            return;
+        }
         self.search_busy.set(true);
         self.search_timer.with_value(|t| {
             t.set(120, move || spawn(async move { self.search_now().await }))
