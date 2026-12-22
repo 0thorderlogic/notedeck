@@ -1096,7 +1096,12 @@ mark.nd-find-hit.nd-find-active,
   inset: 0;
   overflow: auto;
   display: flex;
-  background: repeating-conic-gradient(var(--bg-sunken) 0 25%, var(--bg) 0 50%) 0 0 / 20px 20px;
+  /* Checkerboard from linear gradients: a conic gradient crashes the web process of
+     WebKitGTK 2.52 (Skia shader error), which took the whole window down with it. */
+  background:
+    linear-gradient(45deg, var(--bg-sunken) 25%, transparent 25% 75%, var(--bg-sunken) 75%) 0 0 / 20px 20px,
+    linear-gradient(45deg, var(--bg-sunken) 25%, transparent 25% 75%, var(--bg-sunken) 75%) 10px 10px / 20px 20px,
+    var(--bg);
 }
 .image-view img { margin: auto; cursor: zoom-in; }
 .image-view.fit img { max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-out; }
