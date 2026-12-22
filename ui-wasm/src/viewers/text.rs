@@ -14,7 +14,7 @@ use serde::Serialize;
 use wasm_bindgen::JsCast;
 use web_sys::Element;
 
-use super::common::DomFinder;
+use super::common::{show_load_error, show_message, DomFinder};
 use super::editor_bridge::{EditorCallbacks, ensure_editor_loaded, EditorConfig, EditorHandle};
 use super::text_util::{read_text, word_stats, write_text, Debounce, Local};
 use super::{FindCount, LocalFuture, ViewerApi, ViewerCtx};
@@ -101,6 +101,10 @@ fn TextReader(ctx: ViewerCtx) -> impl IntoView {
             spawn_local(async move {
                 let p = path.borrow().clone();
                 let t = text.borrow().clone();
+                if t.is_empty() {
+                    show_message(&el, "text", "This file is empty", "Press Ctrl+E to write in it.");
+                    return;
+                }
                 if is_code_file(&p) {
                     let theme = theme_sig.get_untracked();
                     if let Ok(html) = highlight(&p, &t, &theme).await {
@@ -165,7 +169,7 @@ fn TextReader(ctx: ViewerCtx) -> impl IntoView {
                 let t = match read_text(ctx.root, &p).await {
                     Ok(t) => t,
                     Err(e) => {
-                        (ctx.set_status)(format!("Cannot open: {e}"));
+                        show_load_error(&el, &e);
                         return;
                     }
                 };
@@ -230,7 +234,6 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
     let original = Rc::new(RefCell::new(String::new()));
     let editor_slot: Rc<RefCell<Option<EditorHandle>>> = Rc::new(RefCell::new(None));
     let stats_debounce = Rc::new(Debounce::default());
-    let autosave_debounce = Rc::new(Debounce::default());
     let refresher = StatsRefresher { ctx: ctx.clone(), seq: Rc::new(Cell::new(0)), destroyed: destroyed.clone() };
 
     {
@@ -244,7 +247,7 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
     }
 
     {
-        let (destroyed, path, original, editor_slot, ctx, refresher, stats_debounce, autosave_debounce) = (
+        let (destroyed, path, original, editor_slot, ctx, refresher, stats_debounce) = (
             destroyed.clone(),
             path.clone(),
             original.clone(),
@@ -252,7 +255,6 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
             ctx.clone(),
             refresher.clone(),
             stats_debounce.clone(),
-            autosave_debounce.clone(),
         );
         host_ref.on_load(move |el| {
             let el: Element = el.unchecked_into();
@@ -261,7 +263,7 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
                 let t = match read_text(ctx.root, &p).await {
                     Ok(t) => t,
                     Err(e) => {
-                        (ctx.set_status)(format!("Cannot open: {e}"));
+                        show_load_error(&el, &e);
                         return;
                     }
                 };
@@ -288,16 +290,12 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
                     collab: ctx.remote.then(|| (ctx.root, p.clone())),
                 };
 
-                let (orig_c, ctx_c, ref_c, sdb_c, adb_c, path_c) = (
+                let (orig_c, ctx_c, ref_c, sdb_c) = (
                     original.clone(),
                     ctx.clone(),
                     refresher.clone(),
                     stats_debounce.clone(),
-                    autosave_debounce.clone(),
-                    path.clone(),
                 );
-                let slot_for_save: Rc<RefCell<Option<EditorHandle>>> = Rc::new(RefCell::new(None));
-                let save_slot_cb = slot_for_save.clone();
                 let do_save = {
                     let (orig_s, path_s, ctx_s, slot_s) =
                         (original.clone(), path.clone(), ctx.clone(), editor_slot.clone());
@@ -314,7 +312,6 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
                         })
                     })
                 };
-                let save_on_key = do_save.clone();
                 let cbs = EditorCallbacks {
                     on_change: Some(Rc::new(move |value: String| {
                         let dirty = value != *orig_c.borrow();
@@ -322,27 +319,6 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
                         let r = ref_c.clone();
                         let v_stats = value.clone();
                         sdb_c.call(180, move || r.refresh(v_stats));
-                        if ctx_c.autosave && dirty {
-                            let (orig_a, path_a, ctx_a, sl_a) =
-                                (orig_c.clone(), path_c.clone(), ctx_c.clone(), save_slot_cb.clone());
-                            adb_c.call(900, move || {
-                                spawn_local(async move {
-                                    let Some(ed) = sl_a.borrow().clone() else { return };
-                                    let content = ed.get_value();
-                                    let p = path_a.borrow().clone();
-                                    if write_text(ctx_a.root, &p, &content).await.is_ok() {
-                                        *orig_a.borrow_mut() = content;
-                                        (ctx_a.on_dirty)(ed.get_value() != *orig_a.borrow());
-                                    }
-                                });
-                            });
-                        }
-                    })),
-                    on_save: Some(Rc::new(move || {
-                        let s = save_on_key.clone();
-                        spawn_local(async move {
-                            let _ = s().await;
-                        });
                     })),
                     ..Default::default()
                 };
@@ -354,7 +330,6 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
                         return;
                     }
                 };
-                *slot_for_save.borrow_mut() = Some(ed.clone());
                 *editor_slot.borrow_mut() = Some(ed.clone());
 
                 let ed_focus = ed.clone();
@@ -389,12 +364,11 @@ fn TextEditor(ctx: ViewerCtx) -> impl IntoView {
     }
 
     {
-        let cleanup = Local::new((destroyed, stats_debounce, autosave_debounce, editor_slot));
+        let cleanup = Local::new((destroyed, stats_debounce, editor_slot));
         on_cleanup(move || {
-            let (d, sdb, adb, slot) = cleanup.take();
+            let (d, sdb, slot) = cleanup.take();
             d.set(true);
             sdb.cancel();
-            adb.cancel();
             let ed = slot.borrow_mut().take();
             if let Some(ed) = ed {
                 ed.destroy();

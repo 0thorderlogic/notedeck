@@ -1135,6 +1135,8 @@ mark.nd-find-hit.nd-find-active,
 }
 .split-gutter:hover { background: var(--border-strong); }
 .split-preview { display: flex; min-width: 0; min-height: 0; background: var(--bg); }
+.split-preview { position: relative; }
+.split-preview > .loading-behind { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
 .edit-tools {
   display: flex;
   align-items: center;
@@ -1155,7 +1157,12 @@ mark.nd-find-hit.nd-find-active,
   inset: 0;
   overflow: auto;
   display: flex;
-  background: repeating-conic-gradient(var(--bg-sunken) 0 25%, var(--bg) 0 50%) 0 0 / 20px 20px;
+  /* Checkerboard from linear gradients: a conic gradient crashes the web process of
+     WebKitGTK 2.52 (Skia shader error), which took the whole window down with it. */
+  background:
+    linear-gradient(45deg, var(--bg-sunken) 25%, transparent 25% 75%, var(--bg-sunken) 75%) 0 0 / 20px 20px,
+    linear-gradient(45deg, var(--bg-sunken) 25%, transparent 25% 75%, var(--bg-sunken) 75%) 10px 10px / 20px 20px,
+    var(--bg);
 }
 .image-view img { margin: auto; cursor: zoom-in; }
 .image-view.fit img { max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-out; }
@@ -2203,11 +2210,29 @@ body.is-dragging, body.is-dragging * { cursor: grabbing !important; }
 .md-editor-wrap.mode-raw > .split-preview {
   display: none;
 }
-.md-editor-wrap.mode-live .cm-content {
-  max-width: 780px;
-  margin: 0 auto;
-  padding: 32px 40px;
-  line-height: 1.7;
+.md-editor-wrap.wide.mode-live .cm-content { max-width: none; }
+.md-editor-wrap .split-edit { container: mdedit / inline-size; }
+.nd-md-fmt-bar { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.nd-md-fmt-bar .sep:first-child { margin-left: 8px; }
+@container mdedit (max-width: 430px) {
+  .nd-md-fmt-bar { display: none; }
+}
+/* Rendered note, with a button for the line length in the corner. */
+.md-view { position: relative; flex: 1; display: flex; min-width: 0; min-height: 0; height: 100%; container: mdview / inline-size; }
+.md-view > .nd-host { display: flex; flex: 1; min-width: 0; }
+.md-wide-btn {
+  position: absolute;
+  top: 8px;
+  right: 18px;
+  opacity: 0;
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-sm);
+  transition: opacity 0.12s ease;
+}
+.md-view:hover .md-wide-btn, .md-wide-btn:focus-visible { opacity: 1; }
+.md-wide-btn.active { color: var(--accent); }
+@container mdview (max-width: 860px) {
+  .md-wide-btn { display: none; }
 }
 .nd-mode-toggle {
   display: inline-flex;
@@ -3011,81 +3036,6 @@ html[data-theme="dark"] .nd-hl-swatch {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
   background: var(--bg-elev);
-}
-
-/* Cross-format live embeds strip */
-.nd-embeds-strip {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-height: 36%;
-  overflow: auto;
-  padding: 8px 12px;
-  border-top: 1px solid var(--border);
-  background: var(--bg-side);
-  flex: none;
-}
-.nd-embed-card {
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-elev);
-  padding: 8px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.nd-embed-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-}
-.nd-embed-title {
-  font-weight: 500;
-  color: var(--fg);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.nd-embed-table {
-  overflow: auto;
-  font-size: 12px;
-}
-.nd-embed-table table {
-  border-collapse: collapse;
-  width: 100%;
-}
-.nd-embed-table th,
-.nd-embed-table td {
-  border: 1px solid var(--border);
-  padding: 3px 6px;
-  text-align: left;
-}
-.nd-embed-latex {
-  margin: 0;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-sunken);
-  font: 12px/1.45 var(--mono);
-  overflow: auto;
-}
-.nd-embed-pdf {
-  border: 0;
-  background: transparent;
-  padding: 0;
-  text-align: left;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  color: var(--fg);
-}
-.nd-embed-frame {
-  width: 100%;
-  height: 180px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
 }
 
 /* ---------------------------------------------------------- Phase 6: Faceted search chips & badges */

@@ -86,6 +86,8 @@ pub fn icon_paths(name: &str) -> &'static str {
         "collapseAll" => r##"<path d="m7 20 5-5 5 5M7 4l5 5 5-5"/>"##,
         "undo" => r##"<path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-4"/>"##,
         "copy" => r##"<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>"##,
+        "width" => r##"<path d="M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4"/>"##,
+        "alert" => r##"<path d="m21.7 18-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3Z"/><path d="M12 9v4M12 17h.01"/>"##,
         _ => icon_paths("file"),
     }
 }

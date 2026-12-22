@@ -366,7 +366,8 @@ pub struct PdfAnnotation {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct EmbedContent {
-    /// `"sheet"` | `"latex"` | `"pdf"` | `"html"` | `"missing"`
+    /// `"sheet"` | `"latex"` | `"pdf"` | `"html"` | `"image"` | `"markdown"` | `"missing"`
+    /// (images and notes only say which file it is; the UI loads them)
     pub kind: String,
     pub target: String,
     pub fragment: Option<String>,

@@ -31,6 +31,7 @@ mod latex_doc;
 mod latex_keys;
 mod latex_ui;
 pub mod markdown;
+pub mod note_links;
 pub mod notebook;
 pub mod office;
 pub mod pdf;

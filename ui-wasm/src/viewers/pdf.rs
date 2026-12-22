@@ -38,6 +38,8 @@ extern "C" {
     fn new(area: &web_sys::Element, cb: &JsValue) -> PdfCore;
     #[wasm_bindgen(method, js_name = reload)]
     fn reload_promise(this: &PdfCore, bytes: &js_sys::Uint8Array) -> js_sys::Promise;
+    #[wasm_bindgen(method, js_name = rememberPlace)]
+    fn remember_place(this: &PdfCore, key: &str);
     #[wasm_bindgen(method, js_name = reloadUrl)]
     fn reload_url_promise(this: &PdfCore, url: &str) -> js_sys::Promise;
     #[wasm_bindgen(method, js_name = numPages)]
@@ -270,6 +272,15 @@ impl PdfHandle {
     /// Ok(None) when a newer reload superseded this one.
     pub async fn reload(&self, bytes: &js_sys::Uint8Array) -> Result<Option<u32>, String> {
         self.open(|core| core.reload_promise(bytes)).await
+    }
+
+    /// Open the document where `key` was left last time (page, position, zoom). Call before loading.
+    pub async fn remember_place(&self, key: &str) {
+        if self.wait_core().await.is_ok() {
+            if let Some(core) = self.0.core.borrow().as_ref() {
+                core.remember_place(key);
+            }
+        }
     }
 
     /// Like `reload`, but pdf.js reads the parts it needs from `url`, and the current document is
@@ -761,6 +772,7 @@ pub fn PdfFileView(ctx: ViewerCtx) -> impl IntoView {
     {
         let (handle, ctx, refresh_hl) = (handle.clone(), ctx.clone(), refresh_hl.clone());
         spawn_local(async move {
+            handle.remember_place(&format!("{}:{}", ctx.root, ctx.path)).await;
             let mut res = handle.reload_url(&crate::util::file_url(ctx.root, &ctx.path, "")).await;
             if res.is_err() && !handle.0.destroyed.get() {
                 // The webview refused the range requests, or the PDF is damaged: try the whole file.

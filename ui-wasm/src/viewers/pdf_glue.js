@@ -101,6 +101,16 @@ const FIND_PENDING = 3;
  * element: the LaTeX preview outlives the editor of one file that way. `cb.onView(json)`
  * (optional) reports where the reader is; `setView(json)` opens the next document there.
  */
+/** [key, place] of the PDFs read last, oldest first. */
+function readPlaces() {
+  try {
+    const v = JSON.parse(localStorage.getItem("ndPdfPlaces"));
+    return Array.isArray(v) ? v.filter((e) => Array.isArray(e) && e[1]?.page > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
 export class PdfCore {
   constructor(area, cb) {
     this.area = area;
@@ -233,14 +243,26 @@ export class PdfCore {
     const b = { container, eventBus, linkService, findController, pdfViewer, task: null, doc: null, view: null, ready: null };
     container.addEventListener("scroll", () => { if (this.cur === b) this.viewChanged(); }, { passive: true });
     eventBus.on("pagesinit", () => {
-      pdfViewer.currentScaleValue = b.view?.scale || "page-width";
-      this.restoreView(b, b.view);
+      pdfViewer.currentScaleValue = b.view?.scale || b.place?.scale || "page-width";
+      if (b.view || !b.place) {
+        this.restoreView(b, b.view);
+      } else {
+        const { page, left, top } = b.place;
+        const n = Math.min(pdfViewer.pagesCount, page);
+        pdfViewer.scrollPageIntoView({ pageNumber: n, destArray: [null, { name: "XYZ" }, left, n === page ? top : null, null], allowNegativeOffset: true });
+      }
       this.paintHighlights();
       b.ready?.();
     });
     eventBus.on("pagerendered", () => { if (this.cur === b) this.paintHighlights(); });
     eventBus.on("pagechanging", (e) => { if (this.cur === b) this.cb.onPage(e.pageNumber); });
     eventBus.on("scalechanging", (e) => { if (this.cur === b) { this.cb.onScale(e.presetValue || "", e.scale); this.viewChanged(); } });
+    eventBus.on("updateviewarea", ({ location }) => {
+      if (this.cur !== b || !this.placeKey || !location) return;
+      this.place = { page: location.pageNumber, left: location.left, top: location.top, scale: pdfViewer.currentScaleValue };
+      clearTimeout(this.placeTimer);
+      this.placeTimer = setTimeout(() => this.savePlace(), 400);
+    });
     eventBus.on("updatefindmatchescount", ({ matchesCount }) => {
       if (this.cur !== b) return;
       this.cb.onFind(matchesCount.current || 0, matchesCount.total || 0);
@@ -270,6 +292,17 @@ export class PdfCore {
     // WebKit keeps a removed canvas's bitmap until the next GC; an empty canvas has none.
     for (const c of canvases) c.width = c.height = 0;
     b.container.remove();
+  }
+
+  /** Open documents where `key` was left last time (page, position, zoom), and keep that up to date. */
+  rememberPlace(key) { this.placeKey = key; }
+
+  savePlace() {
+    clearTimeout(this.placeTimer);
+    if (!this.placeKey || !this.place) return;
+    const all = readPlaces().filter(([k]) => k !== this.placeKey);
+    all.push([this.placeKey, this.place]);
+    try { localStorage.setItem("ndPdfPlaces", JSON.stringify(all.slice(-200))); } catch { /* full */ }
   }
 
   /** Resolves with the page count, or 0 when a newer reload (or destroy) superseded this one. */
@@ -311,6 +344,7 @@ export class PdfCore {
       this.cur = null;
       this.disposeBundle(old);
     }
+    if (!b.view && this.placeKey) b.place = readPlaces().find(([k]) => k === this.placeKey)?.[1];
     const ready = new Promise((r) => { b.ready = r; });
     try {
       await this.openDoc(lib, b, await getSource(lib, b));
@@ -515,6 +549,7 @@ export class PdfCore {
   }
 
   destroy() {
+    this.savePlace();
     this.destroyed = true;
     this.resized.disconnect();
     clearTimeout(this.fitTimer);
