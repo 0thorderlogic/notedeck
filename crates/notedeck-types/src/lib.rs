@@ -71,6 +71,19 @@ pub struct Config {
     pub git_auto_sync: Vec<u32>,
     /// Seconds between automatic git syncs.
     pub git_sync_interval: u32,
+    /// Main documents chosen for LaTeX projects or files (latex).
+    pub latex_mains: Vec<LatexMain>,
+}
+
+/// A main document chosen by hand in the LaTeX editor.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct LatexMain {
+    pub root: u32,
+    /// A project folder with a trailing slash ("Thesis/", "/" for the library root), or one file.
+    pub scope: String,
+    /// Library-relative path of the main file; empty: the file itself is compiled.
+    pub main: String,
 }
 
 impl Default for Config {
@@ -89,6 +102,7 @@ impl Default for Config {
             adjacent_sidecars: false,
             git_auto_sync: Vec::new(),
             git_sync_interval: 60,
+            latex_mains: Vec::new(),
         }
     }
 }
@@ -510,6 +524,70 @@ pub struct CompileResult {
     pub log: String,
     /// A one-line note for the status bar (e.g. Tectonic's first-run download).
     pub notice: Option<String>,
+    /// Identifies the PDF of this job (its modification time in ms); 0 when there is none.
+    pub stamp: u64,
+}
+
+/// `latex_project`: the document a `.tex` file belongs to, and its last build.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct LatexProject {
+    /// Library-relative path of the main file; None when no document can be shown for this file.
+    pub main: Option<String>,
+    /// Why this main file: "magic" (`% !TEX root`), "file" or "project" (chosen by hand), "auto".
+    pub how: String,
+    /// The main file automatic detection finds.
+    pub auto_main: Option<String>,
+    /// False when the main document doesn't include this file.
+    pub included: bool,
+    /// The file can be compiled on its own.
+    pub standalone: bool,
+    /// Other main files of the project.
+    pub candidates: Vec<String>,
+    /// Files of the document, in document order (the main file first).
+    pub files: Vec<String>,
+    /// The `\input`/`\include` line that would add this file to the main file.
+    pub include_line: Option<String>,
+    pub job: String,
+    pub has_pdf: bool,
+    pub stamp: u64,
+    /// The PDF was built from the files as they are on disk: nothing to compile.
+    pub fresh: bool,
+    /// Result of the last successful build, when `fresh`.
+    pub result: Option<CompileResult>,
+}
+
+/// `latex_outline`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct LatexOutline {
+    pub items: Vec<LatexHeading>,
+    pub files: Vec<LatexFile>,
+}
+
+/// A sectioning command of a LaTeX document.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct LatexHeading {
+    /// 0 part, 1 chapter, 2 section, 3 subsection, 4 subsubsection, 5 paragraph.
+    pub level: u8,
+    pub text: String,
+    pub path: String,
+    /// 1-based.
+    pub line: u32,
+}
+
+/// A file of a LaTeX project.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct LatexFile {
+    pub path: String,
+    /// Nesting of the includes (0 for the main file).
+    pub depth: u8,
+    /// "tex", "bib" or "unused" (a `.tex` file of the folder that the document doesn't include).
+    pub kind: String,
+    /// Included, but there is no such file.
+    pub missing: bool,
 }
 
 /// `latex_engines`: one TeX engine and whether it is installed.
@@ -694,7 +772,7 @@ mod tests {
 
     #[test]
     fn latex_compile_result_round_trips() {
-        let json = r#"{"ok":false,"cancelled":false,"job":"j1","engine":"tectonic","ms":1200,"has_pdf":true,"main":"thesis/main.tex","redirected":false,"diagnostics":[{"severity":"error","path":"thesis/main.tex","file":"main.tex","line":12,"message":"Undefined control sequence."},{"severity":"warning","path":null,"file":"","line":null,"message":"Overfull hbox"}],"log":"...","notice":null}"#;
+        let json = r#"{"ok":false,"cancelled":false,"job":"j1","engine":"tectonic","ms":1200,"has_pdf":true,"main":"thesis/main.tex","redirected":false,"diagnostics":[{"severity":"error","path":"thesis/main.tex","file":"main.tex","line":12,"message":"Undefined control sequence."},{"severity":"warning","path":null,"file":"","line":null,"message":"Overfull hbox"}],"log":"...","notice":null,"stamp":0}"#;
         let r: CompileResult = serde_json::from_str(json).unwrap();
         assert_eq!(r.diagnostics.len(), 2);
         assert_eq!(r.diagnostics[0].line, Some(12));
