@@ -78,6 +78,8 @@ pub fn icon_paths(name: &str) -> &'static str {
         "sync" => r##"<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>"##,
         "sortAsc" => r##"<path d="m18 15-6-6-6 6"/>"##,
         "sortDesc" => r##"<path d="m6 9 6 6 6-6"/>"##,
+        "width" => r##"<path d="M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4"/>"##,
+        "alert" => r##"<path d="m21.7 18-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3Z"/><path d="M12 9v4M12 17h.01"/>"##,
         _ => icon_paths("file"),
     }
 }
