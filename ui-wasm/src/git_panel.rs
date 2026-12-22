@@ -165,10 +165,12 @@ pub fn GitPanel() -> impl IntoView {
         });
     };
 
+    // The commit button and Ctrl+Enter. The typed message is kept unless the commit happens.
     let commit = move || {
         let Some(r) = root.get_untracked() else { return };
         let m = message.get_untracked();
-        if m.trim().is_empty() || busy.get_untracked() || status.with_untracked(|s| s.as_ref().is_none_or(|s| s.files.is_empty())) {
+        let (nothing, outside) = status.with_untracked(|s| s.as_ref().map_or((true, Vec::new()), |s| (s.files.is_empty(), s.outside_staged.clone())));
+        if busy.get_untracked() || m.trim().is_empty() || (nothing && outside.is_empty()) {
             return;
         }
         busy.set(true);
@@ -178,10 +180,21 @@ pub fn GitPanel() -> impl IntoView {
                 busy.set(false);
                 return;
             }
-            match invoke::<_, String>("git_commit", &json!({"root": r, "message": m})).await {
+            let include = !outside.is_empty();
+            // `confirm_box` escapes the message itself.
+            let question = format!(
+                "These files outside this library are staged and would be committed too: {}",
+                outside.join(", ")
+            );
+            if include && !confirm_box("Commit files outside this library?", &question, "Commit them too", false).await {
+                busy.set(false);
+                return;
+            }
+            match invoke::<_, String>("git_commit", &json!({"root": r, "message": m.clone(), "includeOutside": include})).await {
                 Ok(head) => {
-                    // Kept when the commit failed.
-                    message.set(String::new());
+                    if message.get_untracked() == m {
+                        message.set(String::new());
+                    }
                     toast(format!("Committed: {head}"), "info");
                 }
                 Err(e) => toast_err(e),
@@ -300,10 +313,12 @@ pub fn GitPanel() -> impl IntoView {
         let push_title = if has_remote { "Send commits to the remote" } else { no_remote };
         let auto = st.auto_sync;
         let last = st.last_sync.clone().map(|m| (m, st.last_sync_ok));
+        let n_outside = st.outside_staged.len();
         let n_staged = staged.len();
         let n_unstaged = unstaged.len();
         let clean = n_staged + n_unstaged == 0;
-        let commit_title = if clean {
+        let nothing = clean && n_outside == 0;
+        let commit_title = if nothing {
             "There is nothing to commit"
         } else if n_staged > 0 {
             "Commit the staged files (Ctrl+Enter)"
@@ -355,9 +370,14 @@ pub fn GitPanel() -> impl IntoView {
                         commit();
                     }
                 }></textarea>
-            <button class="btn small primary git-commit" disabled=move || busy.get() || clean || message.with(|m| m.trim().is_empty())
+            <button class="btn small primary git-commit" disabled=move || busy.get() || nothing || message.with(|m| m.trim().is_empty())
                 title=commit_title
                 on:click=move |_| commit()>{if n_staged > 0 { format!("Commit {n_staged} staged file{}", if n_staged == 1 { "" } else { "s" }) } else { "Commit all changes".to_string() }}</button>
+            {(n_outside > 0).then(|| view! {
+                <p class="git-last muted">
+                    {format!("Also staged outside this library: {n_outside} file{}", if n_outside == 1 { "" } else { "s" })}
+                </p>
+            })}
             {(n_staged > 0).then(|| view! {
                 <h4 class="git-sub">"Staged "<small>{n_staged}</small>
                     <button class="icon-btn small" title="Unstage all" aria-label="Unstage all" disabled=move || busy.get() on:click=move |_| run("", "git_unstage", json!({"root": r, "paths": []}))>{icon_view("minus", "")}</button>

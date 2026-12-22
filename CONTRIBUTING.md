@@ -24,7 +24,7 @@ Tauri 2), the WebAssembly target, the Tauri CLI and Trunk.
 
 ```bash
 sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32-unknown-unknown x86_64-unknown-linux-musl aarch64-unknown-linux-musl  # musl: collaboration relay
 cargo install tauri-cli --version "^2" --locked
 cargo install trunk --version 0.22.2 --locked
 ```

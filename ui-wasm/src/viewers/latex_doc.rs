@@ -470,7 +470,18 @@ impl Doc {
         let me = self.clone();
         spawn_local(async move {
             let job = me.project.with_untracked(|p| p.as_ref().map(|p| p.job.clone())).filter(|j| !j.is_empty());
-            match invoke::<_, u32>("latex_purge", &json!({ "root": me.ctx.root, "path": me.path(), "main": me.main(), "job": job })).await {
+            let (root, path, main) = (me.ctx.root, me.path(), me.main());
+            let files = match invoke::<_, Vec<String>>("latex_aux_files", &json!({ "root": root, "path": path, "main": main })).await {
+                Ok(f) => f,
+                Err(e) => return toast(&format!("Can't list the temporary files: {e}"), "error"),
+            };
+            if !files.is_empty() {
+                let msg = format!("These files will be permanently deleted: {}", files.join(", "));
+                if !crate::dialogs::confirm_box("Delete temporary files?", &msg, "Delete files", true).await {
+                    return;
+                }
+            }
+            match invoke::<_, u32>("latex_purge", &json!({ "root": root, "path": path, "main": main, "job": job, "files": files })).await {
                 Ok(n) => {
                     toast(&format!("Removed {n} temporary file{}", if n == 1 { "" } else { "s" }), "info");
                     me.compile(true).await;

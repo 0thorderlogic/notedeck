@@ -250,7 +250,7 @@ cargo tauri dev                             # development build (rebuilds the UI
 ### Windows
 
 Install [Rust](https://rustup.rs) and the *Microsoft C++ Build Tools*. WebView2 is
-already part of Windows 10/11. Then run `rustup target add wasm32-unknown-unknown`,
+already part of Windows 10/11. Then run `rustup target add wasm32-unknown-unknown x86_64-unknown-linux-musl aarch64-unknown-linux-musl`,
 `cargo install tauri-cli --version "^2" --locked`, `cargo install trunk --version 0.22.2 --locked`
 and `cargo tauri build` inside `src-tauri`. The `.msi` and `.exe` installers are in
 `src-tauri\target\release\bundle\`.

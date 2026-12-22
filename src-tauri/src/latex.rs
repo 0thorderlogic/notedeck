@@ -233,10 +233,13 @@ pub fn valid_job(job: &str) -> bool {
 }
 
 /// Auxiliary files TeX tools leave next to `name.tex` (purged by the "Clean" button).
+/// Not listed, because people write or keep them: `.bbl`, `.ind`, `.gls`, `.acr`, `.nls`
+/// (submitted with the sources, e.g. to arXiv), `.ist` (index styles), `.thm` and `.spl`
+/// (also hand-made formats) and `.dvi` (a finished document, like the PDF).
 pub const AUX_EXTS: &[&str] = &[
     "aux", "log", "out", "toc", "lof", "lot", "loa", "fls", "fdb_latexmk", "synctex.gz", "synctex", "synctex(busy)",
-    "bbl", "blg", "bcf", "run.xml", "nav", "snm", "vrb", "idx", "ilg", "ind", "glo", "gls", "glg", "ist", "acn", "acr",
-    "alg", "xdv", "dvi", "thm", "spl", "brf", "nlo", "nls", "loe", "lol", "maf", "mtc", "upa", "upb", "auxlock",
+    "blg", "bcf", "run.xml", "nav", "snm", "vrb", "idx", "ilg", "glo", "glg", "acn",
+    "alg", "xdv", "brf", "nlo", "loe", "lol", "maf", "mtc", "upa", "upb", "auxlock",
 ];
 
 /// `dir/stem.ext` paths ('/'-separated) of the auxiliary files of `tex_rel`.
@@ -244,6 +247,22 @@ pub fn aux_files(tex_rel: &str) -> Vec<String> {
     let (dir, file) = tex_rel.rsplit_once('/').map(|(d, f)| (format!("{d}/"), f)).unwrap_or((String::new(), tex_rel));
     let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
     AUX_EXTS.iter().map(|e| format!("{dir}{stem}.{e}")).collect()
+}
+
+/// The auxiliary files of `tex_rel` and of its root file `main`, each once.
+pub fn aux_candidates(tex_rel: &str, main: Option<&str>) -> Vec<String> {
+    let mut out = aux_files(tex_rel);
+    for f in main.map(aux_files).unwrap_or_default() {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// The `candidates` the user was shown. Paths in `shown` are only compared, never used.
+pub fn confirmed_aux(candidates: Vec<String>, shown: &[String]) -> Vec<String> {
+    candidates.into_iter().filter(|c| shown.contains(c)).collect()
 }
 
 pub fn build_dir(cache_dir: &Path, job: &str) -> PathBuf {
@@ -1453,6 +1472,22 @@ mod tests {
         assert!(f.contains(&"thesis/main.synctex.gz".to_string()));
         assert!(f.iter().all(|p| p.starts_with("thesis/main.") && !p.ends_with(".tex") && !p.ends_with(".pdf")));
         assert!(aux_files("a.tex").contains(&"a.log".to_string()));
+    }
+
+    #[test]
+    fn clean_never_lists_sources_or_kept_files() {
+        for ext in ["tex", "bib", "sty", "cls", "bst", "pdf", "bbl", "ist", "ind", "gls", "acr", "nls", "thm", "spl", "dvi"] {
+            assert!(!AUX_EXTS.contains(&ext), "{ext}");
+        }
+    }
+
+    #[test]
+    fn clean_deletes_only_shown_candidates() {
+        let candidates = aux_candidates("t/ch1.tex", Some("t/main.tex"));
+        assert!(candidates.contains(&"t/main.aux".to_string()));
+        assert_eq!(aux_candidates("a.tex", Some("a.tex")), aux_files("a.tex"));
+        let shown = ["t/main.aux", "t/ch1.log", "t/main.tex", "t/main.bbl", "../x.aux", "other.aux"].map(String::from);
+        assert_eq!(confirmed_aux(candidates, &shown), ["t/ch1.log", "t/main.aux"]);
     }
 
     #[test]

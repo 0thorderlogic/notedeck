@@ -80,7 +80,6 @@ pub fn icon_paths(name: &str) -> &'static str {
         "sortAsc" => r##"<path d="m18 15-6-6-6 6"/>"##,
         "sortDesc" => r##"<path d="m6 9 6 6 6-6"/>"##,
         // sidebar, dialogs and git panel
-        "tick" => r##"<path d="M20 6 9 17l-5-5"/>"##,
         "minus" => r##"<path d="M5 12h14"/>"##,
         "filter" => r##"<path d="M3 6h18M7 12h10M10 18h4"/>"##,
         "collapseAll" => r##"<path d="m7 20 5-5 5 5M7 4l5 5 5-5"/>"##,
